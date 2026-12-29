@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -23,7 +24,9 @@ import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/c
 import {
   type HomeInstallationBinding,
   appendConnection,
+  changeConnections,
   connectionBindingsFileOf,
+  connectionLineFrom,
   connectionSubjectDigest,
   controlPaths,
   foldConnections,
@@ -1971,6 +1974,105 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
     );
   }
 
+  slow(
+    "while Home cannot read its whole list, nothing it says puts a folder on it or ends another's access",
+    () =>
+      on(async (w) => {
+        await w.refresh();
+        const list = join(w.r.hangarRoot, "harnesses.json");
+        const lost: ConnectionHome = {
+          ...homeOf(w.r),
+          registeredDirs: () => [],
+          listUnreadable: () => list,
+          paths: true,
+        };
+        const refusal = {
+          code: "unavailable",
+          reason: "registry_unreadable",
+          message: `Home cannot read its list of harnesses (${list}). Repair it, or move it away to start a new list.`,
+          verb: null,
+        };
+        const through = { name: "app", connection: w.home.repo.con, scope: "read" as const };
+        const moved = {
+          ...lost,
+          registeredDirs: () => [{ id: HRN, dir: join(w.r.harness, "gone") }],
+        };
+        for (const plan of [
+          w.work.bind(lost, w.head, MANAGER, through),
+          w.work.bind(moved, w.head, MANAGER, through),
+          w.work.unbind(lost, w.head, "app"),
+        ]) {
+          expect(!plan.ok && plan.refusal).toEqual(refusal as never);
+        }
+        const told = w.work.unbind({ ...lost, paths: false }, w.head, "app");
+        expect(!told.ok && told.refusal.message).toBe(
+          "Home cannot read its list of harnesses. Repair it, or move it away to start a new list.",
+        );
+        // A listed folder beside the row that was lost: the lost one's access is named alone.
+        const mine = realpathSync(mkdtempSync(join(tmpdir(), "creation-own-")));
+        writeFileSync(join(mine, "crewhaus.yaml"), "name: own\n");
+        const beside = { ...lost, registeredDirs: () => [{ id: OTHER, dir: mine }] };
+        const plan = w.work.unbind(beside, { harnessDir: mine, harness: OTHER }, "app");
+        expect(!plan.ok && plan.refusal).toEqual({
+          code: "not_found",
+          reason: "binding_unknown",
+          message: `No repository is bound as app. Home still has GitHub access on record as app, to propose changes, for ${HRN}. Home cannot read its whole list of harnesses, so it may be a harness that is there.`,
+        });
+        expect(w.fake.revokedTokens()).toEqual([]);
+        // By its id, access is ended from Home's own record alone.
+        const ended = await w.change(
+          "connections.unbind",
+          w.work.unbind(lost, { harness: HRN }, "app"),
+        );
+        expect(ended.value?.["did"]).toBe(
+          `Ended app for ${HRN}. Home cannot read its list of harnesses, so a folder that lists app still does.`,
+        );
+        expect(w.fake.revokedTokens()).toEqual([w.fake.issuedTokens()[0]?.token as string]);
+      }),
+  );
+
+  slow(
+    "an unbind by an id on no list goes by this Home's record, and names what another still has",
+    () =>
+      on(async (w) => {
+        const other = realpathSync(mkdtempSync(join(tmpdir(), "creation-home-")));
+        const kept = readHomeInstallationBindings(w.r.hangarRoot);
+        if (kept.state !== "present") throw new Error("recorded");
+        const binding = kept.bindings[HRN]?.["app"] ?? null;
+        const home: ConnectionHome = {
+          ...homeOf(w.r),
+          paths: true,
+          registeredDirs: () => [],
+          homes: () => [w.r.hangarRoot, other],
+        };
+        const unbind = () => w.work.unbind(home, { harness: HRN }, "app");
+        await writeHomeInstallationBinding(other, { harness: HRN, name: "app", binding });
+        const first = await w.change("connections.unbind", unbind());
+        expect(first.receipt?.state).toBe("succeeded");
+        expect(first.value?.["stands"]).toEqual([
+          expect.stringContaining(`To end it: ${unbindCommand("app", HRN, other)}`),
+        ]);
+        expect(unfinishedLines(first.receipt?.effects)).toEqual([
+          "1 record of GitHub access that may be this harness's still stands.",
+        ]);
+        // The other Home's record cannot be read, and this Home's is and holds the name.
+        await writeHomeInstallationBinding(w.r.hangarRoot, { harness: HRN, name: "app", binding });
+        writeFileSync(join(other, "connections", "installation-bindings.json"), "{");
+        const done = await w.change("connections.unbind", unbind());
+        expect(done.receipt?.state).toBe("succeeded");
+        expect(w.recorded()).toBeUndefined();
+        expect(done.value?.["stands"]).toEqual([
+          expect.stringContaining(join(other, "connections")),
+        ]);
+        // With nothing of its own to end, it may be the other's, so nothing is taken for done.
+        const none = unbind();
+        expect(!none.ok && none.refusal).toMatchObject({
+          reason: "bindings_unreadable",
+          message: expect.stringContaining("Repair it first."),
+        });
+      }),
+  );
+
   slow("a token that is out counts as access on record, without a binding", () =>
     on(async (w) => {
       await w.refresh();
@@ -2435,19 +2537,60 @@ describe("a binding through a GitHub App, and the token Home issued for it", () 
   );
 
   slow(
-    "a sync that failed leaves the connection unreachable, and the next refresh still mints",
+    "a sync of one harness's own never says whether the app covers the repository, and the next refresh still mints",
     () =>
       on(async (w) => {
-        const work = projectCommands({
-          sync: async () => ({ ok: false, code: "unavailable", message: "no answer" }),
-        });
-        const done = await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
-        expect(done.receipt?.state).toBe("failed");
-        const fold = foldConnections(w.r.hangarRoot);
-        expect(fold.ok && fold.connections.find((c) => c.id === w.home.repo.con)?.state).toBe(
-          "unreachable",
-        );
+        const { con } = w.home.repo;
+        let answer: { ok: true } | { ok: false; code: string; message: string } = { ok: true };
+        const work = projectCommands({ sync: async () => answer });
+        const stateNow = () => {
+          const fold = foldConnections(w.r.hangarRoot);
+          return fold.ok ? fold.connections.find((c) => c.id === con)?.state : fold.reason;
+        };
+        const stateAfter = async (ok: boolean) => {
+          answer = ok ? { ok } : { ok, code: "unavailable", message: "no answer" };
+          const done = await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
+          expect(done.receipt?.state).toBe(ok ? "succeeded" : "failed");
+          // The harness's own log says the state it stays in.
+          expect(eventsOf(w.r).at(-1)).toMatchObject({
+            type: "connection.synced",
+            sync: ok ? "ok" : "failed",
+            state: stateNow(),
+          });
+          return stateNow();
+        };
+        expect(stateNow()).toBe("pending");
+        expect(await stateAfter(false)).toBe("pending");
         expect(await w.refresh()).toMatchObject({ minted: 1, failed: [] });
+        expect(await stateAfter(true)).toBe("connected");
+        expect(await stateAfter(false)).toBe("connected");
+        // Nor when the harness's own file no longer says that an app reaches it.
+        rewrite(w, (b) => {
+          Reflect.deleteProperty(b["app"] as object, "credentialRef");
+        });
+        expect(await stateAfter(false)).toBe("connected");
+        // One GitHub took off the installation stays off it, whatever a sync could still read.
+        await changeConnections(w.r.hangarRoot, (held) => {
+          const found = held.records.get(con);
+          if (found === undefined) throw new Error("no record");
+          const at = new Date(NOW).toISOString();
+          held.append(connectionLineFrom(found, { event: "state", state: "unreachable", at }));
+        });
+        expect(await stateAfter(true)).toBe("unreachable");
+        // A file that names another kind of connection moves none.
+        rewrite(w, (b) => {
+          (b["app"] as { connection: string }).connection = w.home.installation.con;
+        });
+        const text = () => {
+          const folder = join(w.r.hangarRoot, "connections");
+          const logs = readdirSync(folder).filter((name) => name.endsWith(".jsonl"));
+          expect(logs.length).toBeGreaterThan(0);
+          return logs.map((name) => readFileSync(join(folder, name), "utf8")).join("");
+        };
+        const before = text();
+        answer = { ok: true };
+        await w.change("connections.sync", work.sync(homeOf(w.r), w.head, "app"));
+        expect(text()).toBe(before);
       }),
   );
 });

@@ -685,10 +685,10 @@ describe("the choices", () => {
   test("a person's merge choice is announced as an approval: Home merges it later, and may not", () => {
     expect(acts.doneWords("merge")).not.toContain("Merged");
     expect(acts.doneWords("merge")).toBe(
-      "Approved. Home merges it at the checked commit and reports here if it can't.",
+      "Approved. Home merges it at exactly this commit and reports here if it can't.",
     );
     expect(acts.choiceRow("merge-ready", "merge")?.effect).toBe(
-      "Approves the merge. Home merges it at the exact commit that was checked.",
+      "Approves the merge. Home merges it at exactly this commit.",
     );
   });
 

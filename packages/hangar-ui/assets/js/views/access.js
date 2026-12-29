@@ -821,9 +821,9 @@ export function yourListWords(title, answer) {
 }
 
 /**
- * Your account's access part: the caller's own grants from `me.get`, and for the owner
- * this Home's devices, tokens and links that are theirs, each with Revoke. Anyone else
- * hears who revokes one.
+ * Your account's access part: the caller's own grants from `me.get`; their linked accounts,
+ * GitHub's with the way to link it; and for the owner this Home's devices and tokens that are
+ * theirs, each with Revoke. Anyone else hears who revokes one of those.
  */
 export async function renderYourAccess(root) {
   const me = await call("me.get");
@@ -834,55 +834,58 @@ export async function renderYourAccess(root) {
   const self = me.body?.principal?.id;
   const grants = Array.isArray(me.body?.grants) ? me.body.grants : [];
   const children = [el("p", { text: `Your access: ${accessWords(grants, false)}.` })];
-  if (me.body?.can?.["home.access.manage"] === true && canSeal()) {
-    const [devices, tokens, links] = await Promise.all([
+  const manages = me.body?.can?.["home.access.manage"] === true && canSeal();
+  const [links, github] = await Promise.all([
+    call("access.links.list", { query: { limit: "500" } }),
+    me.body?.can?.["home.read"] === true ? call("github.status") : null,
+  ]);
+  const mine = (answer) =>
+    (Array.isArray(answer.body?.items) ? answer.body.items : []).filter(
+      (row) => row?.principal === self && isLive(row),
+    );
+  /** The caller's rows of one list, each with the button that revokes it. */
+  const revocable = (rows, label, op, param) =>
+    el(
+      "ul",
+      { class: "home-list" },
+      rows.map((row) =>
+        el("li", null, [
+          el("span", { text: label(row) }),
+          el("button", {
+            class: "btn btn-ghost",
+            type: "button",
+            text: "Revoke",
+            onClick: async (event) => {
+              const answer = await createAction(op, {
+                params: { [param]: row.id },
+                body: {},
+              }).run();
+              event.target.replaceWith(
+                el("span", {
+                  class: "muted",
+                  text: answer.ok ? "Revoked." : (answer.error?.message ?? "Not revoked."),
+                }),
+              );
+            },
+          }),
+        ]),
+      ),
+    );
+  const list = (title, answer, label, op, param) => {
+    const said = yourListWords(title, answer);
+    const rows = said === null ? mine(answer) : [];
+    return el("div", null, [
+      el("h3", { text: title }),
+      rows.length > 0
+        ? revocable(rows, label, op, param)
+        : el("p", { class: "muted", text: said ?? "None." }),
+    ]);
+  };
+  if (manages) {
+    const [devices, tokens] = await Promise.all([
       call("access.devices.list", { query: { limit: "500" } }),
       call("access.tokens.list", { query: { limit: "500" } }),
-      call("access.links.list", { query: { limit: "500" } }),
     ]);
-    const mine = (answer) =>
-      (Array.isArray(answer.body?.items) ? answer.body.items : []).filter(
-        (row) => row?.principal === self && isLive(row),
-      );
-    const list = (title, answer, label, op, param) => {
-      const said = yourListWords(title, answer);
-      const rows = said === null ? mine(answer) : [];
-      return el("div", null, [
-        el("h3", { text: title }),
-        said !== null
-          ? el("p", { class: "muted", text: said })
-          : rows.length === 0
-            ? el("p", { class: "muted", text: "None." })
-            : el(
-                "ul",
-                { class: "home-list" },
-                rows.map((row) =>
-                  el("li", null, [
-                    el("span", { text: label(row) }),
-                    el("button", {
-                      class: "btn btn-ghost",
-                      type: "button",
-                      text: "Revoke",
-                      onClick: async (event) => {
-                        const answer = await createAction(op, {
-                          params: { [param]: row.id },
-                          body: {},
-                        }).run();
-                        event.target.replaceWith(
-                          el("span", {
-                            class: "muted",
-                            text: answer.ok
-                              ? "Revoked."
-                              : (answer.error?.message ?? "Not revoked."),
-                          }),
-                        );
-                      },
-                    }),
-                  ]),
-                ),
-              ),
-      ]);
-    };
     children.push(
       list("Devices", devices, (d) => String(d.label ?? d.id), "access.devices.revoke", "dev"),
       list(
@@ -892,15 +895,36 @@ export async function renderYourAccess(root) {
         "access.tokens.revoke",
         "crd",
       ),
-      list(
-        "Linked accounts",
-        links,
-        (l) => String(l.provider ?? l.id),
-        "access.links.revoke",
-        "lnk",
-      ),
     );
-  } else {
+  }
+  // GitHub's row is the GitHub page's own, for every member; the others are listed before it.
+  const unread = yourListWords("Linked accounts", links);
+  const others = unread === null ? mine(links).filter((l) => l.provider !== "github") : [];
+  const { githubAccount } = await import("./github.js");
+  children.push(
+    el("div", null, [
+      el("h3", { id: "your-linked-accounts", tabindex: "-1", text: "Linked accounts" }),
+      others.length > 0
+        ? revocable(others, (l) => String(l.provider ?? l.id), "access.links.revoke", "lnk")
+        : null,
+      unread !== null
+        ? el("p", { class: "muted", text: unread })
+        : await githubAccount({
+            me,
+            links,
+            apps: github?.ok === true ? github.body?.apps : null,
+            again: async () => {
+              await renderYourAccess(root);
+              // Focus was on Unlink, which is gone. Someone who has gone on is left there.
+              const active = document.activeElement;
+              if (active === null || active === document.body) {
+                document.getElementById("your-linked-accounts")?.focus();
+              }
+            },
+          }),
+    ]),
+  );
+  if (!manages) {
     children.push(
       el("p", { class: "muted", text: "Ask the owner of this Home to revoke a device or token." }),
     );

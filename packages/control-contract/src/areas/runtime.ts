@@ -37,6 +37,7 @@ import {
   WORKSPACE_OPERATIONS,
   WORKSPACE_RAW_EXCLUSIONS,
   WORKSPACE_REASON_CODES,
+  WORKSPACE_REF_KINDS,
 } from "./runtime-workspace.js";
 import type { AreaModule } from "./types.js";
 
@@ -51,7 +52,7 @@ export const RUNTIME_MODULE = {
 
     ...RECOVERY_OPERATIONS,
   ],
-  refKinds: [],
+  refKinds: [...WORKSPACE_REF_KINDS],
   eventFamilies: [
     ...WORK_EVENT_FAMILIES,
 

@@ -90,15 +90,29 @@ const GATE_WORDS = Object.freeze({
 });
 
 /** Why a merge gate did not pass, in words. */
-const GATE_REASON_WORDS = Object.freeze({
+export const GATE_REASON_WORDS = Object.freeze({
   checks_failed: "checks failed",
   checks_missing: "no checks ran",
-  protected_path: "it changes a protected path",
+  not_listed: "it changes a file that isn't on the rule's list",
+  protected_path: "it changes a file that always waits for a person",
+  test_or_setup: "it changes a test, a setup file or a file its checks use",
+  unusual_file:
+    "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
   review_required: "a review is required",
   over_limit: "it is too large",
   stale: "the base or the branch moved",
   no_evidence: "nothing to check it against",
 });
+
+/** A gate that kept a rule from merging, in words, with why and on which base. */
+function gateWords(gate, reason, base) {
+  const why = [
+    Object.hasOwn(GATE_REASON_WORDS, reason) ? GATE_REASON_WORDS[reason] : null,
+    base === "earlier" ? "on an earlier base" : null,
+  ].filter((part) => part !== null);
+  const said = GATE_WORDS[gate] ?? "a check did not pass";
+  return why.length === 0 ? said : `${said} (${why.join(", ")})`;
+}
 
 /** Why a rule paused, in words. */
 const SUSPEND_WORDS = Object.freeze({
@@ -190,8 +204,8 @@ export const ATTENTION_TEXT = Object.freeze({
       ? `A pull request in ${word(p.binding, "its repository")} is ready to merge`
       : `Pull request ${prWord(p.pr)} in ${word(p.binding, "its repository")} is ready to merge`,
   "why.merge-not-applied": (p) =>
-    `Not merged automatically: ${GATE_WORDS[p.gate] ?? "a check did not pass"}${
-      Object.hasOwn(GATE_REASON_WORDS, p.reason) ? ` (${GATE_REASON_WORDS[p.reason]})` : ""
+    `Not merged automatically: ${gateWords(p.gate, p.reason, p.base)}${
+      p.alsoGate !== undefined ? `, and ${gateWords(p.alsoGate, p.alsoReason, p.alsoBase)}` : ""
     }.`,
   "delegation-alert.rolled-back": (p) =>
     `The base's checks failed after the merge of pull request ${prWord(p.pr)}, so it was reverted. The merge rule is paused until its owner resumes it.`,

@@ -14,20 +14,20 @@ const OWNER_TEXT = {
 } as const;
 
 /** Why replacing a key has no twin: a key never goes in a command line. */
-export const GITHUB_KEY_NO_TWIN = "Upload the key in Home; a key never goes in argv.";
+export const GITHUB_KEY_NO_TWIN =
+  "There is no command for this, so that the key stays out of your shell's history.";
 
 /** Why linking has no twin: GitHub signs the person in, in a browser. */
 export const GITHUB_LINK_NO_TWIN = "Linking needs a browser sign-in to GitHub.";
 
-/** Why creating the app has no twin: GitHub asks a person to confirm it, in a browser. */
-export const GITHUB_CREATE_NO_TWIN = "Creating the app needs a browser sign-in to GitHub.";
-
-/** Why installing has no twin: a person picks the repositories on GitHub, in a browser. */
-export const GITHUB_INSTALL_NO_TWIN =
-  "Picking the app's repositories needs a browser sign-in to GitHub.";
-
+/**
+ * `connect` and `install` answer the address of Home's GitHub page: creating the app and
+ * picking its repositories need a browser sign-in to GitHub, which starts there.
+ */
 export const GITHUB_TWINS = {
   status: { argv: ["github", "status"] },
+  connect: { argv: ["github", "connect"] },
+  install: { argv: ["github", "install", "{con}"] },
   sync: { argv: ["github", "sync", "{con}"] },
   refresh: { argv: ["github", "refresh", "--harness", "{hrn}"] },
   disconnect: { argv: ["github", "disconnect", "{con}", "--confirm", "{appName}"] },
@@ -40,7 +40,7 @@ export const GITHUB_OPERATIONS = [
     method: "GET",
     path: GITHUB,
     permission: "home.read",
-    request: "noBody",
+    request: "githubStatusQuery",
     response: "githubStatus",
     cliTwin: GITHUB_TWINS.status,
     qualifiers: [],
@@ -53,8 +53,7 @@ export const GITHUB_OPERATIONS = [
     permission: "home.settings.manage",
     request: "githubAppStartRequest",
     response: "githubAppStartAnswer",
-    cliTwin: null,
-    noTwinReason: GITHUB_CREATE_NO_TWIN,
+    cliTwin: GITHUB_TWINS.connect,
     qualifiers: ["human-only"],
     modelBound: { org: OWNER_TEXT, host: OWNER_TEXT },
   },
@@ -66,8 +65,7 @@ export const GITHUB_OPERATIONS = [
     permission: "home.settings.manage",
     request: "emptyRequest",
     response: "githubUrlAnswer",
-    cliTwin: null,
-    noTwinReason: GITHUB_INSTALL_NO_TWIN,
+    cliTwin: GITHUB_TWINS.install,
     qualifiers: ["human-only"],
   },
   {
@@ -149,14 +147,14 @@ export const GITHUB_COMMAND_KINDS = [
     permission: "home.settings.manage",
     idempotent: true,
     effect: "local",
-    cliTwin: null,
+    cliTwin: GITHUB_TWINS.connect,
   },
   {
     id: "github.installations.start",
     permission: "home.settings.manage",
     idempotent: true,
     effect: "local",
-    cliTwin: null,
+    cliTwin: GITHUB_TWINS.install,
   },
   {
     id: "github.installations.sync",

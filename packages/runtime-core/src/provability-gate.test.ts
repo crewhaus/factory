@@ -3762,7 +3762,7 @@ describe("provability gate — the runtime-state floor reads where a call writes
     }
   });
 
-  test("a plugin-shaped tool that acts beneath the directory holding the workspace and Hangar's root is refused, and writes nothing", async () => {
+  test("a tool that acts on everything beneath the directory holding the workspace and Hangar's root is refused, and writes nothing", async () => {
     // Ten single-turn runs in real loops: slow by construction on CI runners.
     // Hangar's root beside the workspace: both sit directly under the system tmpdir.
     const hangar = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-floor-hangar-")));
@@ -3770,8 +3770,8 @@ describe("provability gate — the runtime-state floor reads where a call writes
     process.env["CREWHAUS_HANGAR_ROOT"] = hangar;
     // The directory both lie in, as the workspace is made (realpath'd, under the system tmpdir).
     const parent = realpathSync(tmpdir());
-    // Each declares a walked field and confines nothing itself, as a plugin tool may: alone,
-    // `within` a directory field, and left out with a default of every path in that directory.
+    // Declares a walked field and checks no target itself: the field alone, `within` a
+    // directory field, and left out with a default of every path in that directory.
     const walker = (operativeArgs: OperativeArg[]) =>
       buildTool({
         name: "TreeSeed",

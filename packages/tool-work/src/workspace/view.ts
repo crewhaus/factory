@@ -10,6 +10,16 @@ import type {
   WorkspaceSummaryView,
   WorkspaceView,
 } from "@crewhaus/control-contract";
+import { effectiveRuleState } from "@crewhaus/control-contract/delegation";
+import {
+  actionDecisionState,
+  claimedLog,
+  readActionDecisions,
+  readDelegationLog,
+  readDelegations,
+  readDeployments,
+  ruleUses,
+} from "@crewhaus/control-records";
 import {
   type FoldedAttempt,
   type FoldedWorkspace,
@@ -20,7 +30,7 @@ import {
 } from "../work-items/index";
 import type { BindingsFile, RepositoryBinding } from "./bindings";
 import { checkName } from "./checks";
-import { readCheckFile } from "./records";
+import { JUDGED_BY, mergeFilesNote, mergeJudgeDigest, readCheckFile } from "./records";
 
 /** The most of one log or reasons file a view carries, its end kept. */
 const VIEW_TEXT_MAX = 16 * 1024;
@@ -119,6 +129,52 @@ function tail(text: string): string {
   return text.length <= VIEW_TEXT_MAX ? text : `…${text.slice(text.length - VIEW_TEXT_MAX)}`;
 }
 
+/**
+ * The note of the files that wait at a head, while it says what is in force: the item's merge
+ * decision waits, and a rule that is on would put the change to the very lists and limits the note
+ * was judged by. Otherwise it is as if it were not there.
+ */
+function filesNoteOf(
+  harnessDir: string,
+  wi: string,
+  headSha: string,
+  binding: RepositoryBinding | undefined,
+): string | undefined {
+  const written = readCheckFile(harnessDir, wi, mergeFilesNote(headSha));
+  const at = written?.lastIndexOf(JUDGED_BY) ?? -1;
+  if (written === undefined || at < 0 || binding === undefined) return undefined;
+  const judgedBy = written.slice(at + JUDGED_BY.length).trimEnd();
+  const now = Date.now();
+  const decisions = readActionDecisions(harnessDir);
+  const isWaiting =
+    decisions.state === "present" &&
+    decisions.rows.some(
+      (row) =>
+        row.kind === "merge" &&
+        row.subject.ref.endsWith(`/work/${wi}`) &&
+        actionDecisionState(row, now) === "pending",
+    );
+  const deployed = readDeployments(harnessDir);
+  const active = deployed.state === "present" ? deployed.active : undefined;
+  const ceiling = objectOf(objectOf(active?.["delegation"])?.["merge"]);
+  const rules = readDelegations(harnessDir);
+  if (!isWaiting || ceiling === undefined || rules.state !== "present") return undefined;
+  const log = readDelegationLog(harnessDir);
+  const uses = claimedLog(log.state === "present" ? log.lines : []);
+  const isInForce = rules.rows.some(
+    (rule) =>
+      rule.action === "merge" &&
+      effectiveRuleState(rule, now, ruleUses(uses, rule.id)).state === "active" &&
+      mergeJudgeDigest({ ceiling, checks: binding.checks, scope: rule.terms.scope }) === judgedBy,
+  );
+  return isInForce ? written.slice(0, at) : undefined;
+}
+
+const objectOf = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : undefined;
+
 /** One item's workspace, or `undefined` when it has none. */
 export function workspaceView(
   harnessDir: string,
@@ -143,7 +199,7 @@ export function workspaceView(
     };
   });
   const attemptNumber = newest?.attempt ?? 1;
-  const logs = !opts.content
+  const logs: NonNullable<WorkspaceView["logs"]>[number][] | undefined = !opts.content
     ? undefined
     : (recorded ?? []).flatMap((r, i) => {
         const text =
@@ -153,6 +209,15 @@ export function workspaceView(
           ? []
           : [{ name: checks?.[i]?.name ?? `check ${r.k + 1}`, text: tail(text) }];
       });
+  // What waits for a person at the newest published head, while its pull request is open.
+  const isOver = (pullOf(attempts, outcome, binding)?.state ?? "open") !== "open";
+  const published = newest?.pushedSha ?? newest?.headSha;
+  if (logs !== undefined && !isOver && published !== undefined) {
+    const text = filesNoteOf(harnessDir, wi, published, binding);
+    if (text !== undefined) {
+      logs.push({ name: "merge-files", title: "Files that wait for a person", text: tail(text) });
+    }
+  }
   const reasons =
     opts.content && newest?.reasons !== undefined
       ? readCheckFile(harnessDir, wi, newest.reasons)

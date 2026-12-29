@@ -271,11 +271,7 @@ import {
   attachRoutingPersistence,
   attachWatchmeCapture,
 } from "./observability";
-import {
-  ANYWHERE_PLACE,
-  placeRecordingCanonicalizer,
-  workspaceRootSpellings,
-} from "./path-canonical";
+import { ANYWHERE_PLACE, placeRecordingCanonicalizer, textReadingOptions } from "./path-canonical";
 import {
   PEOPLE_TOOL_REFUSED,
   type PeopleGuardPlaces,
@@ -7539,7 +7535,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         protectedRoots,
         ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
         ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-        workspaceRoots: workspaceRootSpellings(),
+        ...textReadingOptions(),
       },
     );
     const decision = decisionDetails.decision;
@@ -7822,7 +7818,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                     protectedRoots,
                     ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
                     ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-                    workspaceRoots: workspaceRootSpellings(),
+                    ...textReadingOptions(),
                   },
                 )
               : { decision: "deny" as const, reason: approvedSubject.reason };

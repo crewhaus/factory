@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type AttentionItem, attentionRef, mintId, mintRunId } from "@crewhaus/control-contract";
+import type { GateReason } from "@crewhaus/control-contract/delegation";
 import {
   append,
   appendDelegationLog,
@@ -49,6 +50,7 @@ import {
   producerOf,
   registerProducer,
 } from "./producers";
+import { sentenceOf } from "./sentences";
 
 const HRN = "hrn_0123456789abcdef";
 
@@ -393,43 +395,115 @@ describe("a merge decision is a merge-ready item", () => {
     expect(after?.record).toMatchObject({ state: "granted", decision: "grant" });
   });
 
-  test("why a rule did not merge it: the first gate that did not pass, in closed words", async () => {
+  test("why a rule did not merge it: a failed check first, else the first gate, in closed words", async () => {
     const f = fixture("merge-why");
     const row = await merge(f, "maintainer");
+    const why = async (
+      ...gates: readonly (readonly ["scope" | "host" | "held_out", "pass" | "fail", GateReason?])[]
+    ) => {
+      await appendDelegationLog(f.dir, {
+        v: 1,
+        at: iso(NOW),
+        event: gates.length === 0 ? "not-applied" : "refused",
+        rule: mintId("rule"),
+        revision: 1,
+        decision: row.id,
+        subject: row.subject,
+        reason: gates.length === 0 ? "out-of-scope" : "gates-refused",
+        ...(gates.length === 0
+          ? {}
+          : {
+              gates: gates.map(([gate, outcome, reason]) => ({
+                gate,
+                outcome,
+                boundTo: row.subject.revision,
+                evidence: [],
+                at: iso(NOW),
+                freshUntil: iso(NOW + HOUR),
+                ...(reason !== undefined ? { reason } : {}),
+              })),
+            }),
+      });
+      return one(f.items(), "merge-ready").whyNow;
+    };
+    const because = (gate: string, reason: string, also?: readonly [string, string]) => ({
+      template: "why.merge-not-applied",
+      params: {
+        gate,
+        reason,
+        ...(also !== undefined ? { alsoGate: also[0], alsoReason: also[1] } : {}),
+      },
+    });
+    const failed = because("held_out", "checks_failed");
+    expect(await why(["scope", "pass"], ["held_out", "fail", "checks_failed"])).toEqual(failed);
+    // Then the gate that stops the rule.
+    expect(
+      await why(["scope", "fail", "over_limit"], ["held_out", "fail", "checks_failed"]),
+    ).toEqual(because("held_out", "checks_failed", ["scope", "over_limit"]));
+    const review = because("held_out", "checks_failed", ["host", "review_required"]);
+    expect(
+      await why(["host", "fail", "review_required"], ["held_out", "fail", "checks_failed"]),
+    ).toEqual(review);
+    // A pass that asks no gate takes nothing back.
+    expect(await why()).toEqual(review);
+    const large = because("scope", "over_limit");
+    expect(await why(["scope", "fail", "over_limit"], ["held_out", "pass"])).toEqual(large);
+    expect(await why()).toEqual(large);
+  });
+
+  test("until a pass looks at a new base, what the last one said of the same commit, and that it was an earlier base", async () => {
+    const f = fixture("merge-rebased");
+    const row = await merge(f, "maintainer");
+    const head = "c".repeat(40);
     await appendDelegationLog(f.dir, {
       v: 1,
       at: iso(NOW),
       event: "refused",
       rule: mintId("rule"),
       revision: 1,
-      decision: row.id,
-      subject: row.subject,
+      decision: mintId("dec"),
+      subject: { ...row.subject, revision: `sha256:${"b".repeat(64)}` },
       reason: "gates-refused",
-      gates: [
-        {
-          gate: "scope",
-          outcome: "pass",
-          boundTo: row.subject.revision,
-          evidence: [],
-          at: iso(NOW),
-          freshUntil: iso(NOW + HOUR),
-        },
-        {
-          gate: "held_out",
-          outcome: "fail",
-          boundTo: row.subject.revision,
-          evidence: [],
-          at: iso(NOW),
-          freshUntil: iso(NOW + HOUR),
-          reason: "checks_failed",
-        },
-      ],
+      gates: (
+        [
+          ["host", "review_required"],
+          ["held_out", "checks_failed"],
+        ] as const
+      ).map(([gate, reason]) => ({
+        gate,
+        outcome: "fail",
+        boundTo: `sha256:${"b".repeat(64)}`,
+        evidence: [row.subject.ref, `${HRN}/commit/${head}`],
+        at: iso(NOW),
+        freshUntil: iso(NOW + HOUR),
+        reason,
+      })),
     });
-    const item = one(f.items(), "merge-ready");
-    expect(item.whyNow).toEqual({
+    const why = (published: string) => {
+      const facts = {
+        ...testFacts(),
+        mergeItem: () => ({ pr: 7, binding: "app", head: published }),
+      };
+      const inbox = foldHarness(f.dir, facts, NOW, { harness: HRN, content: true });
+      const { items } = assembleInbox([inbox], NOW, { state: "all" });
+      return one(items as AttentionItem[], "merge-ready").whyNow;
+    };
+    const said = why(head);
+    expect(said).toEqual({
       template: "why.merge-not-applied",
-      params: { gate: "held_out", reason: "checks_failed" },
+      params: {
+        gate: "held_out",
+        reason: "checks_failed",
+        base: "earlier",
+        alsoGate: "host",
+        alsoReason: "review_required",
+        alsoBase: "earlier",
+      },
     });
+    expect(sentenceOf(said)).toBe(
+      "Not merged automatically: the held-out checks did not pass (checks failed, on an earlier base), and the code host is not ready to merge it (a review is required, on an earlier base).",
+    );
+    expect(why("d".repeat(40)).template).toBe("why.decision-open");
   });
 
   test("put off in the inbox, it is deferred in attention's own fold", async () => {

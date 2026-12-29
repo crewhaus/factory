@@ -96,7 +96,9 @@ function factsFor(hangarRoot: string, hrn: string, dir: string): HarnessFacts {
     mergeItem: (d, ref) => {
       if (d !== dir) return undefined;
       const item = mergeItemOf(d, ref, records);
-      return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
+      return item === undefined
+        ? undefined
+        : { pr: item.pr, binding: item.binding.name, head: item.published };
     },
   };
 }

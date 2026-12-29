@@ -171,6 +171,40 @@ export type GithubDisconnectRequest = { readonly confirmName: string };
 /** `me.links.github.start`: which app's sign-in links the account; the only one when absent. */
 export type GithubLinkStartRequest = { readonly app?: string };
 
+/** How a way back from GitHub ended: what the page reads to word and place its result. */
+export const GITHUB_FLOW_OUTCOMES = deepFreeze([
+  "app-created",
+  "app-pending",
+  "app-failed",
+  "installed",
+  "waiting",
+  "install-failed",
+  "linked",
+  "already-linked",
+  "link-failed",
+] as const);
+export type GithubFlowOutcome = (typeof GITHUB_FLOW_OUTCOMES)[number];
+
+/** `github.status`: with `flow`, the result of one way back from GitHub too. */
+export type GithubStatusQuery = {
+  /** The `github.callback` receipt the way back ran under. */
+  readonly flow?: string;
+};
+
+/**
+ * What one way back from GitHub came to. Home holds it for an hour, in memory, and answers
+ * it only to the person who started the flow.
+ */
+export type GithubFlowResult = {
+  readonly ref: string;
+  readonly outcome: GithubFlowOutcome;
+  /** The app the flow was started from; null when it was started from none. */
+  readonly connection: string | null;
+  readonly heading: string;
+  /** What to do next, in one or two sentences. */
+  readonly next: string;
+};
+
 /** Which of an app's secrets Home holds. Booleans only: a value is never read back. */
 export type GithubConfigured = {
   readonly pem: boolean;
@@ -187,6 +221,13 @@ export type GithubInstallationView = {
   readonly selection: "all" | "selected";
   readonly repositories: number;
   readonly permissions: Readonly<Record<string, string>>;
+  /**
+   * What the app asks for and this account has not granted, each `<permission>:<level>`.
+   * Empty while it waits for approval.
+   */
+  readonly lacks: readonly string[];
+  /** Where its owner accepts permissions and picks repositories on GitHub. */
+  readonly settingsUrl: string | null;
 };
 
 /** One app, as `github.status` reads it. */
@@ -205,18 +246,27 @@ export type GithubAppView = {
   readonly configured: GithubConfigured;
   /** Where its owner manages the app on GitHub. */
   readonly settingsUrl: string | null;
+  /** It was installed, and is on no account any more. */
+  readonly uninstalled: boolean;
+  /** GitHub created it and Home holds its key; Home finishes its record by itself. */
+  readonly recording: boolean;
   readonly installations: readonly GithubInstallationView[];
 };
 
-/** One harness binding a repository an installation backs, and how long its access lasts. */
+/**
+ * One harness's access to a repository an installation backs, as Home's own records have it.
+ * What the harness's files say of it is only ever a `why` or a `note`.
+ */
 export type GithubBoundView = {
   readonly harness: string;
   readonly binding: string;
   readonly repo: string;
-  /** When its current access ends; null when it has none. */
+  /** Until when the access Home issued for it stands on GitHub; null when none does. */
   readonly leaseUntil: string | null;
-  /** Why it has no access now: `absent`, `unreadable` or `expired`; null when it has. */
+  /** Why the harness cannot use it now: `absent`, `unreadable` or `expired`; null when it can. */
   readonly why: string | null;
+  /** What Home's records and the harness's folder or files do not agree on; null for nothing. */
+  readonly note: string | null;
   readonly verb: string | null;
 };
 
@@ -229,7 +279,14 @@ export type GithubStatus = {
   readonly store: "keychain" | "file" | null;
   readonly apps: readonly GithubAppView[];
   readonly bound: readonly GithubBoundView[];
+  /**
+   * With no app connected, where `note` says how to connect one: why `bound` may not hold
+   * every harness that still has access. With an app connected, `note` itself says it.
+   */
+  readonly boundNote?: string;
   readonly truncated: boolean;
+  /** The flow the query named; null when Home holds no result of it for this caller. */
+  readonly flow?: GithubFlowResult | null;
 };
 
 const ULID = "ulid";

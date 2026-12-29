@@ -2217,8 +2217,14 @@ describe("credential files (credentialRoots)", () => {
     expect(kept.decision).toBe("deny");
     expect(kept.reason).toContain("`SomeTool` names a credential file");
     // Each spelling of the working directory reads it, a link's target included.
-    expect(at("../harness.env", ["/home/me/ws", "/srv/ws"]).decision).toBe("deny");
-    expect(at("../../srv/harness.env", ["/srv/ws"]).decision).toBe("deny");
+    for (const [text, workspaceRoots] of [
+      ["../harness.env", ["/home/me/ws", "/srv/ws"]],
+      ["../../srv/harness.env", ["/srv/ws"]],
+    ] as const) {
+      const { decision, reason } = at(text, [...workspaceRoots]);
+      expect({ text, decision }).toEqual({ text, decision: "deny" });
+      expect(reason).toContain("names a credential file");
+    }
     expect(at("../other/harness.env", ["/srv/ws"]).decision).toBe("allow");
     expect(at("../harness.env", ["/home/me/ws"]).decision).toBe("allow");
     // Without the working directory's spellings, a relative path is read as written alone.
@@ -2228,8 +2234,14 @@ describe("credential files (credentialRoots)", () => {
       expect(at("/srv/harness.env", workspaceRoots).decision).toBe("deny");
       expect(at("../.env", workspaceRoots).decision).toBe("deny");
     }
-    // The text is read as written: a link along it is not followed.
-    expect(at("up/harness.env", ["/srv/ws"]).decision).toBe("allow");
+    // It is compared where it lands, a link along it followed: `up` leads to `/srv`.
+    const landed = evaluateWithReason(undeclared("up/harness.env"), "auto", emptyRuleSet, {
+      credentialRoots: roots,
+      workspaceRoots: ["/srv/ws"],
+      textLanding: (text) => (text === "up/harness.env" ? ["/srv/harness.env"] : []),
+    });
+    expect(landed.decision).toBe("deny");
+    expect(landed.reason).toContain("names a credential file");
   });
 });
 
@@ -2409,12 +2421,13 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
       }).decision,
     ).toBe("allow");
     // A credential file beside the workspace, on a read-only walk of the parent.
-    expect(
-      evaluateWithReason(typecheckUp(true), "auto", allowAll, {
-        ...opts,
-        credentialRoots: ["/w/.env", "/w/ws/.env", ".env"],
-      }).decision,
-    ).toBe("deny");
+    const credential = evaluateWithReason(typecheckUp(true), "auto", allowAll, {
+      ...opts,
+      credentialRoots: ["/w/.env", "/w/ws/.env", ".env"],
+    });
+    expect(credential.decision).toBe("deny");
+    expect(credential.reason).toContain("names a credential file");
+    expect(credential.reason).toContain("no rule can allow that");
     // A store's own file beside the workspace.
     const store = evaluateWithReason(typecheckUp(), "auto", allowAll, {
       ...opts,
@@ -2437,14 +2450,17 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
 
   test("without the workspace root's spellings, every absolute root is compared (fail closed)", () => {
     for (const protectedRoots of [["/w/hangar"], ["/w/ws/.crewhaus/run"]]) {
-      expect(evaluateWithReason(typecheckUp(), "auto", allowAll, { protectedRoots }).decision).toBe(
-        "deny",
-      );
+      const verdict = evaluateWithReason(typecheckUp(), "auto", allowAll, { protectedRoots });
+      expect(verdict.decision).toBe("deny");
+      expect(verdict.reason).toContain("acts on everything beneath `/w`");
+      expect(verdict.reason).toContain("no rule can allow that");
     }
-    expect(
-      evaluateWithReason(typecheckUp(true), "auto", allowAll, { credentialRoots: ["/w/.env"] })
-        .decision,
-    ).toBe("deny");
+    const credential = evaluateWithReason(typecheckUp(true), "auto", allowAll, {
+      credentialRoots: ["/w/.env"],
+    });
+    expect(credential.decision).toBe("deny");
+    expect(credential.reason).toContain("names a credential file");
+    expect(credential.reason).toContain("no rule can allow that");
   });
 
   /** A tool that declares no paths: its strings are read as written. */
@@ -2455,19 +2471,25 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
     destructive: false,
   });
 
-  test("ordinary text from a tool that declares no paths decides the same with the workspace root's spellings", () => {
+  test("ordinary text from a tool that declares no paths decides the same with the places it names", () => {
     const floor = {
       protectedRoots: ["dist", "/srv/ws/dist", "/srv/hangar"],
     };
     const credentials = { credentialRoots: [".env", "/srv/ws/.env", "/srv/harness.env"] };
-    const ws = { workspaceRoots: ["/srv/ws"] };
+    const ws = {
+      workspaceRoots: ["/srv/ws"],
+      homeRoots: ["/home/me"],
+      textLanding: (text: string) => [text.startsWith("/") ? text : `/srv/ws/${text}`],
+    };
     for (const text of [
       "hello world",
       "https://example.com/a",
+      "https://example.com/%zz",
       "src/x.ts",
       "**/*.ts",
       "dist/app.js",
       "../notes.txt",
+      "~/notes.txt",
     ]) {
       const written = (opts: EvaluateOptions) =>
         evaluateWithReason(undeclared(text, false), "auto", allowAll, opts).decision;
@@ -2754,6 +2776,72 @@ describe("the floor: a directory outside the workspace that a call acts beneath"
       }
     }
   });
+
+  test("of the roots a call meets the first is reported, and at one root its name before a walk", () => {
+    const value = {
+      kind: "path" as const,
+      canonical: ["a/b", "app"],
+      beneath: ["app/", "a/"],
+    };
+    const { workspaceRoots } = ws;
+    for (const [protectedRoots, why] of [
+      [["app/run", "a/b"], "acts on everything beneath `app`"],
+      [["a/b", "app/run"], "names a path where"],
+      [["a/b"], "names a path where"],
+      [["other", " ", "a/c", "a/b", "app/run"], "acts on everything beneath `a`"],
+    ] as const) {
+      const verdict = evaluateWithReason(seed(value, false), "auto", allowAll, {
+        workspaceRoots,
+        protectedRoots,
+      });
+      expect(verdict.decision).toBe("deny");
+      expect(verdict.reason).toContain(why);
+      expect(verdict.reason).toContain("no rule can allow that");
+    }
+    // A walk that skips hidden names meets the first root that is behind none.
+    const skipping = { ...value, canonical: [], beneathSkipsHidden: true };
+    for (const [protectedRoots, decision] of [
+      [["app/.run", "a/.b/c"], "allow"],
+      [["app/.run", "a/b"], "deny"],
+    ] as const) {
+      const opts = { workspaceRoots, protectedRoots };
+      expect(evaluateWithReason(seed(skipping, false), "auto", allowAll, opts).decision).toBe(
+        decision,
+      );
+      expect(
+        evaluateWithReason(
+          { ...seed(skipping, false), operativeValues: [skipping, { ...value, canonical: [] }] },
+          "auto",
+          allowAll,
+          opts,
+        ).reason,
+      ).toContain("acts on everything beneath `app`");
+    }
+  });
+
+  test("a call that carries a path many times is decided in the time of one, however many roots there are", () => {
+    const written = "lnk/'x'/*";
+    const value = {
+      ...pattern(written),
+      spellings: [written, "/w/inner/'x'/*"],
+      outsideWorkspace: true,
+    };
+    const call = {
+      ...seed(value, false),
+      operativeValues: Array.from({ length: 20_000 }, () => ({ ...value })),
+    };
+    const protectedRoots = Array.from({ length: 76 }, (_, i) =>
+      i % 2 === 0 ? `.crewhaus/kept${i}` : `/w/kept${i}/a`,
+    );
+    // The time this process works, not the time that passes, with a wide margin: it is a
+    // fraction of a second.
+    const before = process.cpuUsage();
+    const verdict = evaluateWithReason(call, "auto", allowAll, { ...ws, protectedRoots });
+    const { user, system } = process.cpuUsage(before);
+    expect(verdict.decision).toBe("allow");
+    expect((user + system) / 1e6).toBeLessThan(10);
+    // Slow by construction: twenty thousand values, on a machine that may be busy.
+  }, 60_000);
 
   test("a place inside the workspace is checked for git's own directory wherever it is named from", () => {
     const landing = (place: string, beneath: boolean, relocates = false) => ({

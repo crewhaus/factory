@@ -482,28 +482,32 @@ export async function endLeases(
   const dirOf = (id: string): string | undefined => harnesses.find((h) => h.id === id)?.dir;
 
   // Decide and mark, with the records held: a mint under way sees the same records.
-  const marked = await whileHeld(hangarRoot, (): Decided & { readonly problem?: string } => {
-    const read = readIssued(hangarRoot);
-    if (read.state === "unreadable") {
-      return { spent: [], ending: [], passed: [], problem: read.reason };
-    }
-    const decided = decide(read.tokens, scope, hangarRoot, now);
-    const ends = new Set(decided.ending.map((t) => t.id));
-    const kept = read.tokens.map((t) => (ends.has(t.id) ? { ...t, ending: true as const } : t));
-    const changed = decided.ending.some((t) => t.ending !== true);
-    const stored = !changed || storeIssued(hangarRoot, kept);
-    for (const t of decided.ending) {
-      const dir = dirOf(t.harness);
-      const held = kept.some(
-        (k) => k.ending !== true && k.harness === t.harness && k.binding === t.binding,
-      );
-      if (dir !== undefined && !held) deleteLease(dir, t.binding);
-    }
-    return {
-      ...decided,
-      ...(stored ? {} : { problem: "Home's record of its GitHub tokens cannot be written." }),
-    };
-  });
+  const marked = await whileHeld(
+    hangarRoot,
+    (): Decided & { readonly problem?: string } => {
+      const read = readIssued(hangarRoot);
+      if (read.state === "unreadable") {
+        return { spent: [], ending: [], passed: [], problem: read.reason };
+      }
+      const decided = decide(read.tokens, scope, hangarRoot, now);
+      const ends = new Set(decided.ending.map((t) => t.id));
+      const kept = read.tokens.map((t) => (ends.has(t.id) ? { ...t, ending: true as const } : t));
+      const changed = decided.ending.some((t) => t.ending !== true);
+      const stored = !changed || storeIssued(hangarRoot, kept);
+      for (const t of decided.ending) {
+        const dir = dirOf(t.harness);
+        const held = kept.some(
+          (k) => k.ending !== true && k.harness === t.harness && k.binding === t.binding,
+        );
+        if (dir !== undefined && !held) deleteLease(dir, t.binding);
+      }
+      return {
+        ...decided,
+        ...(stored ? {} : { problem: "Home's record of its GitHub tokens cannot be written." }),
+      };
+    },
+    home.ports.onWarn,
+  );
   if (!marked.ok) {
     // Nothing was decided with the records held, so each token that was to end still stands.
     const read = readIssued(hangarRoot);
@@ -532,21 +536,27 @@ export async function endLeases(
     }
   }
   if (over.size > 0 || forgotten.size > 0 || ending.length > 0) {
-    await whileHeld(hangarRoot, () => {
-      const read = readIssued(hangarRoot);
-      if (read.state === "unreadable") return;
-      // A token another step ended meanwhile is off the record already: GitHub confirmed it.
-      if (problem === undefined) {
-        for (const t of ending) if (!read.tokens.some((r) => r.id === t.id)) over.add(t.id);
-      }
-      if (over.size === 0 && forgotten.size === 0) return;
-      storeIssued(
-        hangarRoot,
-        read.tokens
-          .filter((t) => !forgotten.has(t.id))
-          .map((t) => (over.has(t.id) ? { ...t, ending: true as const, over: true as const } : t)),
-      );
-    });
+    await whileHeld(
+      hangarRoot,
+      () => {
+        const read = readIssued(hangarRoot);
+        if (read.state === "unreadable") return;
+        // A token another step ended meanwhile is off the record already: GitHub confirmed it.
+        if (problem === undefined) {
+          for (const t of ending) if (!read.tokens.some((r) => r.id === t.id)) over.add(t.id);
+        }
+        if (over.size === 0 && forgotten.size === 0) return;
+        storeIssued(
+          hangarRoot,
+          read.tokens
+            .filter((t) => !forgotten.has(t.id))
+            .map((t) =>
+              over.has(t.id) ? { ...t, ending: true as const, over: true as const } : t,
+            ),
+        );
+      },
+      home.ports.onWarn,
+    );
   }
   return {
     ended: ending.filter((t) => over.has(t.id)).map((t) => endedOf(t)),
@@ -651,7 +661,7 @@ export async function mintLease(opts: MintOptions): Promise<MintAnswer> {
   const placing: IssuedToken = { ...issued, ending: true, placing: true };
   const UNWRITTEN = "Home's record of its GitHub tokens cannot be written.";
   const step = async (work: () => string | undefined): Promise<string | undefined> => {
-    const held = await whileHeld(hangarRoot, work);
+    const held = await whileHeld(hangarRoot, work, ports.onWarn);
     return held.ok ? held.value : held.why;
   };
   let why = await step(() => {
@@ -745,15 +755,20 @@ async function restoreLease(
   const secrets = await openSecrets(home);
   const token = secrets === undefined ? undefined : await keptToken(secrets, issued);
   if (token === undefined) return false;
-  const wrote = await whileHeld(home.hangarRoot, () => {
-    const read = readIssued(home.hangarRoot);
-    const current = read.state === "read" ? read.tokens.find((t) => t.id === issued.id) : undefined;
-    return (
-      current !== undefined &&
-      stands(current, homeRecords(home.hangarRoot).right(issued.harness, issued.binding)) &&
-      writeLease(harness.dir, issued.binding, leaseOfIssued(issued, token))
-    );
-  });
+  const wrote = await whileHeld(
+    home.hangarRoot,
+    () => {
+      const read = readIssued(home.hangarRoot);
+      const current =
+        read.state === "read" ? read.tokens.find((t) => t.id === issued.id) : undefined;
+      return (
+        current !== undefined &&
+        stands(current, homeRecords(home.hangarRoot).right(issued.harness, issued.binding)) &&
+        writeLease(harness.dir, issued.binding, leaseOfIssued(issued, token))
+      );
+    },
+    home.ports.onWarn,
+  );
   return wrote.ok && wrote.value;
 }
 
