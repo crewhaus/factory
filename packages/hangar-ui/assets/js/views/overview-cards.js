@@ -200,6 +200,29 @@ export function runsModel(list) {
   };
 }
 
+/**
+ * What the running build went without when it was activated, from its record, or `null` when it
+ * went without nothing: each with what ends it. Pure.
+ */
+export function activationNotice(deployment) {
+  const gates = deployment?.gates;
+  if (gates === undefined || deployment?.state !== "active") return null;
+  if (gates === "not-run") {
+    return {
+      title: "Activated without checks",
+      text: "The build that runs was started without the checks an activation has. Build it, rehearse it and activate it to have them.",
+    };
+  }
+  const results = Array.isArray(deployment.gateResults) ? deployment.gateResults : [];
+  const isSkipped = results.some((r) => r?.gate === "rehearsal" && r.result === "acknowledged");
+  return isSkipped
+    ? {
+        title: "Rehearsal skipped",
+        text: "The owner activated this build without a rehearsal. One that is rehearsed and activated ends this.",
+      }
+    : null;
+}
+
 const RUN_WORDS = Object.freeze({
   queued: "Waiting to start",
   starting: "Starting",
@@ -232,6 +255,11 @@ export async function v1OverviewCards(ctx) {
     call("delegations.list", { params }),
     call("budget.get", { params }),
   ]);
+  const running = harness.ok ? harness.body?.activeDeployment : undefined;
+  const deployment =
+    typeof running === "string"
+      ? await call("deployments.get", { params: { h: ctx.id, dep: running } })
+      : null;
   const cards = [];
   const loopback =
     typeof window === "undefined" ||
@@ -258,6 +286,19 @@ export async function v1OverviewCards(ctx) {
       ]),
     );
     cards.push(card("Purpose", el("p", { text: purposeWords(harness.body) })));
+    const notice = deployment?.ok === true ? activationNotice(deployment.body) : null;
+    if (notice !== null) {
+      cards.push(
+        card(notice.title, [
+          el("p", { text: notice.text }),
+          el("a", {
+            class: "btn",
+            href: hrefHarness(ctx.id, "setup", "deployment"),
+            text: "Open its deployments",
+          }),
+        ]),
+      );
+    }
     const saved = harness.body?.savedSpecHash;
     const deployed = harness.body?.deployedSpecHash;
     if (typeof saved === "string" && typeof deployed === "string" && saved !== deployed) {

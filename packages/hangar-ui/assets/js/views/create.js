@@ -1,8 +1,9 @@
 /**
- * New harness (`#/harnesses/new`): from "what would you like help with?" to a harness on
- * this computer, in a creation session Home keeps (#515). Four pages: what it works from,
- * the questions, what it may do, and the summary. `?session=<id>` opens a session at the
- * first page that is not done, so a setup picked up later continues where it stopped.
+ * New harness (`#/harnesses/new`): from "what would you like help with?" to a harness that
+ * runs, in a creation session Home keeps (#515). Six pages: what it works from, the questions,
+ * what it may do, the summary, and then building and rehearsing the harness and activating it
+ * (`create-build.js`). `?session=<id>` opens a session at the first page that is not done, so a
+ * setup picked up later continues where it stopped.
  *
  * Everything a source or a model said is drawn as text, never markup, and a link is shown
  * in full and cannot be followed from here. A session answers what its caller may see, and
@@ -18,6 +19,7 @@ import { hrefFleet, hrefHarness, hrefInspect } from "../router.js";
 import { announce } from "../ui/live.js";
 import { call, createAction, discover } from "../v1.js";
 import { PRESET_WORDS } from "./authority.js";
+import { activatePage, buildPage, isWorking } from "./create-build.js";
 import { settingLabel } from "./decision-card.js";
 
 /** The words the screen says, in one place. */
@@ -37,8 +39,7 @@ export const CREATE_COPY = Object.freeze({
   ownerWaiting:
     "It starts with the safer settings. The owner was asked to approve the ones you chose.",
   ship: "Merging, deploying and new permissions always ask a person.",
-  next: "Build and rehearse arrive with the next update. Finish now with the CLI:",
-  compile: "crewhaus compile crewhaus.yaml -o dist",
+  made: "Nothing runs yet. Build it and try one job, then activate it.",
   cancelled: "This setup was cancelled",
   removed: "This harness was removed",
   again: "Start a new harness",
@@ -81,6 +82,8 @@ export const PAGES = Object.freeze([
   Object.freeze({ id: "questions", title: "A few questions" }),
   Object.freeze({ id: "agreement", title: CREATE_COPY.agreement }),
   Object.freeze({ id: "summary", title: "Check and create" }),
+  Object.freeze({ id: "build", title: "Build and rehearse" }),
+  Object.freeze({ id: "activate", title: "Activate" }),
 ]);
 
 /**
@@ -256,11 +259,19 @@ export function stuckQuestion(session) {
 }
 
 /**
- * The page a session opens at: the first that is not done. A finished or cancelled session
- * opens at its summary. Pure.
+ * The page a session opens at: the first that is not done. One whose harness is made opens at
+ * its summary until its build was begun; a cancelled one, and one whose harness is gone, at
+ * what became of it. Pure.
  */
 export function firstOpenPage(session, jobs = []) {
-  if (session?.state !== "open") return "summary";
+  if (session?.state !== "open") {
+    if (session?.state === "cancelled" || session?.removed === true) return "summary";
+    if ((session?.built ?? null) === null) return "summary";
+    if (session.state === "activated") return "activate";
+    const isBegun = session.built.build !== null || isWorking(session);
+    if (!isBegun) return "summary";
+    return session.next === "activate" ? "activate" : "build";
+  }
   const rows = sourceRows(session);
   if (isReading(session, jobs) || rows.some((row) => row.waiting)) return "context";
   const questions = list(session.questions);
@@ -317,7 +328,14 @@ export function fileRefusal(name, { error }, more = false) {
 /** The steps that stopped, with what each needs. Pure. */
 export function stoppedSteps(session) {
   const words = { context: "Adding sources", discover: "Reading your sources" };
-  const more = { reflect: "Understanding them", agreement: "The agreement", generate: "Creating" };
+  const more = {
+    reflect: "Understanding them",
+    agreement: "The agreement",
+    generate: "Creating",
+    build: "Building",
+    rehearse: "Rehearsing",
+    activate: "Activating",
+  };
   return list(session?.steps)
     .filter((s) => ["failed", "needs-user-action", "unknown"].includes(s.state))
     .map((s) => ({
@@ -622,7 +640,7 @@ function errorLine(id, owner, hints, focusOn) {
 }
 
 /** One labelled input with its hint and its own error line, tied to it for a screen reader. */
-function field(id, label, input, hint) {
+export function field(id, label, input, hint) {
   input.id = id;
   const hints =
     hint === undefined ? null : el("p", { class: "muted", id: `${id}-hint`, text: hint });
@@ -678,7 +696,7 @@ function madeRow(item) {
 }
 
 /** One radio group: each choice a real label, with what it means under it, and one error line. */
-function radios(legend, name, choices, chosen) {
+export function radios(legend, name, choices, chosen) {
   const inputs = choices.map((choice) =>
     el("input", {
       type: "radio",
@@ -830,7 +848,7 @@ export async function renderCreate(root, ctx) {
       const session = await read();
       if (session === null) return null;
       if (session.state !== "open") {
-        summary(session, true);
+        turnTo(session, firstOpenPage(session), true);
         return null;
       }
     }
@@ -927,7 +945,7 @@ export async function renderCreate(root, ctx) {
       tell(error);
     });
     if (session !== null) {
-      turnTo(session, page ?? firstOpenPage(session, state.jobs), moved);
+      await turnTo(session, page ?? firstOpenPage(session, state.jobs), moved);
     } else if (state.page === null && failed !== null) {
       // One that is not there has nothing to leave: the start is what is left.
       if (failed.code === "not_found") await start(false);
@@ -952,6 +970,9 @@ export async function renderCreate(root, ctx) {
     );
 
   const turnTo = (session, page, moved) => {
+    const isMade = (session.built ?? null) !== null && session.state !== "cancelled";
+    if (isMade && page === "build") return buildPage(kit, session, moved);
+    if (isMade && page === "activate") return activatePage(kit, session, moved);
     const to = session.state === "open" ? page : "summary";
     if (to === "context") context(session, moved);
     else if (to === "questions") questions(session, moved);
@@ -985,7 +1006,8 @@ export async function renderCreate(root, ctx) {
     state.catalog = catalog.ok ? catalog.body : null;
     const may = typeof state.catalog?.needs !== "string";
     const unfinished = (sessions.ok ? list(sessions.body?.items) : []).filter(
-      (row) => row.state === "open" && row.mine,
+      (row) =>
+        row.mine && (row.state === "open" || (row.state !== "cancelled" && row.next !== null)),
     );
     const lines = sessionLines(unfinished, state.catalog);
     const templates = templateRows(state.catalog);
@@ -1914,18 +1936,25 @@ export async function renderCreate(root, ctx) {
                 text: "See the request",
               }),
             ]),
-        el("p", {}, [
+        model.folder === null
+          ? null
+          : el("p", {}, ["Its folder: ", el("code", { text: model.folder })]),
+        session.next === null ? null : el("p", { text: CREATE_COPY.made }),
+        el("div", { class: "modal-actions" }, [
+          session.next === null
+            ? null
+            : button(
+                "create-go",
+                session.next === "activate" ? "Go on to activate it" : "Build and rehearse it",
+                () => show(session.next === "activate" ? "activate" : "build"),
+                PRIMARY,
+              ),
           el("a", {
-            class: "btn btn-primary",
+            class: session.next === null ? "btn btn-primary" : "btn",
             href: hrefHarness(model.harness),
             text: "Open the harness",
           }),
         ]),
-        model.folder === null
-          ? null
-          : el("p", {}, ["Its folder: ", el("code", { text: model.folder })]),
-        el("p", { text: CREATE_COPY.next }),
-        twin(CREATE_COPY.compile),
         undoIt,
         slot,
       ]);
@@ -2002,6 +2031,29 @@ export async function renderCreate(root, ctx) {
       slot,
       footer([twin(`crewhaus create generate ${state.crs}`)]),
     ]);
+  };
+
+  /** What the pages after the summary use of this one: its session, its commands, its controls. */
+  const kit = {
+    crs: () => state.crs,
+    params,
+    gone,
+    isBusy: () => sending !== null,
+    read,
+    show,
+    act,
+    tell,
+    draw,
+    land,
+    button,
+    PRIMARY,
+    keep,
+    kept,
+    saved,
+    field,
+    tickRow,
+    twin,
+    footer: (twins) => el("div", { class: "create-foot" }, [technical(twins)]),
   };
 
   if (state.crs === null) await start(false);

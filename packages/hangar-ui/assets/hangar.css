@@ -3640,6 +3640,24 @@ dialog.assistant-full .assistant-body {
   display: grid;
   gap: 12px;
 }
+.create-page [hidden] {
+  display: none;
+}
+.create-gates {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.create-gates p {
+  margin: 0 0 4px;
+}
+.create-page p.wrap,
+.create-page pre.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .create-foot {
   display: grid;
   gap: 10px;

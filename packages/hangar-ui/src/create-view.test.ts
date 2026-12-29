@@ -168,7 +168,28 @@ describe("where a session opens", () => {
       "questions",
       "agreement",
       "summary",
+      "build",
+      "activate",
     ]);
+  });
+
+  test("a made one at its summary until its build was begun, then where it stopped", () => {
+    const built = { build: null, rehearsal: null };
+    const made = (over: object) => session({ state: "generated", built, ...over });
+    const build = { deployment: "dep_1", state: "prepared", stale: false };
+    for (const [over, page] of [
+      [{ next: "build" }, "summary"],
+      [{ next: "build", steps: [{ step: "build", state: "working" }] }, "build"],
+      [{ next: "rehearse", built: { ...built, build } }, "build"],
+      [{ next: "activate", built: { ...built, build } }, "activate"],
+      [{ state: "ready", next: "build", built: { ...built, build } }, "build"],
+      [{ state: "activated", next: null, built: { ...built, build } }, "activate"],
+      [{ state: "activated", next: null, built: null }, "summary"],
+      [{ state: "cancelled", next: null, built: { ...built, build } }, "summary"],
+      [{ removed: true, next: null, built: { ...built, build } }, "summary"],
+    ] as const) {
+      expect([over, firstOpenPage(made(over))]).toEqual([over, page]);
+    }
   });
 
   test("sources are being read while the job waits its turn, and a job that could not run says why", () => {
@@ -303,9 +324,23 @@ describe("a setup in the list of unfinished ones", () => {
   test("a setup with no questions skips that page, and one with some is done with it", () => {
     const words = (over: Record<string, unknown>, at: number) =>
       PAGES.map((p: { id: string }) => pageWord(p.id, at, session(over)));
-    expect(words({}, 2)).toEqual(["done", "done", "now", "later"]);
-    expect(words({ questions: [] }, 2)).toEqual(["done", "skipped", "now", "later"]);
-    expect(words({ questions: [] }, 0)).toEqual(["now", "skipped", "later", "later"]);
+    expect(words({}, 2)).toEqual(["done", "done", "now", "later", "later", "later"]);
+    expect(words({ questions: [] }, 2)).toEqual([
+      "done",
+      "skipped",
+      "now",
+      "later",
+      "later",
+      "later",
+    ]);
+    expect(words({ questions: [] }, 0)).toEqual([
+      "now",
+      "skipped",
+      "later",
+      "later",
+      "later",
+      "later",
+    ]);
   });
 });
 
@@ -574,7 +609,6 @@ describe("the screen", () => {
     }
     // A source's link is shown in full and is not a link here.
     expect(SOURCE).toContain('el("code", { text: row.label })');
-    expect(CREATE_COPY.compile).toBe("crewhaus compile crewhaus.yaml -o dist");
   });
 
   test("the first-boot card links to it only when the server says this caller may", () => {
@@ -2397,7 +2431,7 @@ describe("the screen, used", () => {
       const removed = () => {
         expect(title()).toBe("This harness was removed");
         expect([link("Open the harness"), find("create-undo")]).toEqual([undefined, null]);
-        expect(text()).not.toContain(CREATE_COPY.compile);
+        expect(find("create-go")).toBeNull();
         expect(link("Start a new harness")?.attrs["href"]).toBe("#/harnesses/new");
       };
       removed();
