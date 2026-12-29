@@ -137,6 +137,10 @@ const ORIGIN_DEFAULT_POLICY: SeverityMatrix = {
   // `override` (a warn) only for a tool that every grant the conversation used
   // names.
   people: { "external-configured": "block", "external-dynamic": "block" },
+  // A harness's stored records read back into a model call outside the run that
+  // wrote them. The tool / memory tier: a configured sink warns, and a sink the
+  // model reached on its own blocks.
+  record: { "external-configured": "warn", "external-dynamic": "block" },
 };
 
 /**

@@ -61,6 +61,7 @@ import {
   peopleArtifactsIn,
   peopleArtifactsOf,
   removePeopleArtifacts,
+  removeRehearsalCopies,
   removeRunTokens,
 } from "./state-backup";
 
@@ -332,6 +333,12 @@ export async function retireCommand(o: RetireCommandOptions): Promise<DaemonComm
           if (removed.length > 0) {
             lines.push(
               `  left ${removed.length} run token file(s) out of the archived state (a daemon makes each again at start)`,
+            );
+          }
+          const copies = removeRehearsalCopies(join(plan.archiveDir, "crewhaus-state"));
+          if (copies.length > 0) {
+            lines.push(
+              `  left ${copies.length} ${copies.length === 1 ? "rehearsal's copy" : "rehearsals' copies"} out of the archived state`,
             );
           }
           lines.push(...peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople));

@@ -68,6 +68,7 @@ export {
   type LimitsPort,
   type OpenAnswer,
   type OverLimits,
+  type PreviewAnswer,
   type PublishAnswer,
   type PublishInput,
   type SyncBinding,

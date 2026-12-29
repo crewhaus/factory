@@ -50,7 +50,17 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { specRevision } from "@crewhaus/ir/policy";
 import { RECORD_MAX_BYTES, readRegularText, replaceFile } from "@crewhaus/tool-safety/regular-file";
-import { activeDeployment, verifyActiveBuild } from "./active-build";
+import { activeDeployment, artifactOf, verifyActiveBuild } from "./active-build";
+import {
+  beginInstall,
+  installOwed,
+  installSettled,
+  keepLockfile,
+  materializeBuild,
+  needsInstall,
+  restorable,
+} from "./artifacts";
+import { bundleDirOf } from "./build-inputs";
 import { type BundleFreshness, bundleFreshness } from "./bundle-freshness";
 import { readSpecText } from "./env-read";
 import {
@@ -69,8 +79,8 @@ import { type Clock, systemClock } from "./types";
 // Outcomes
 // ---------------------------------------------------------------------------
 
-/** Which step refused. Named, because the three have different remedies. */
-export type PrepareStage = "compile" | ManagerHookName;
+/** Which step refused. Named, because each has its own remedy. */
+export type PrepareStage = "compile" | "restore" | ManagerHookName;
 
 export type PrepareRefusal = {
   readonly stage: PrepareStage;
@@ -388,7 +398,13 @@ const STALE_STATES: ReadonlySet<BundleFreshness["state"]> = new Set(["stale", "a
 export async function compileIfStale(deps: PrepareDeps): Promise<PrepareOutcome> {
   const freshness = bundleStaleness(deps.harnessDir, deps.target);
   if (!STALE_STATES.has(freshness.state)) {
-    return { ok: true, replan: false, notes: [`bundle: ${freshness.label}`] };
+    const notes = [`bundle: ${freshness.label}`];
+    if (installOwed(deps.harnessDir, "")?.begun !== true) return { ok: true, replan: false, notes };
+    // The bundle is fresh, and an install in it never succeeded.
+    const installed = await installCompiled(deps, compileOutDir(deps.harnessDir, deps.target));
+    return "refusal" in installed
+      ? { ok: false, refusal: installed.refusal }
+      : { ok: true, replan: false, notes: [...notes, ...installed.notes] };
   }
   return compileBundle(deps, freshness.label);
 }
@@ -402,13 +418,13 @@ export const SPEC_UNREAD_NOTE =
   "crewhaus.yaml can't be read whole (a regular file of at most 16 MiB), so nothing was compiled";
 
 /**
- * `manager.autoCompile`'s compile: it rebuilds only the active revision. With an active
- * deployment, a saved spec whose revision is not the active one, or can't be told because
- * the file can't be read, compiles nothing (the start goes on to the build check with the
- * active build); an active build whose files hold a link compiles nothing, and the build
- * check refuses it, naming the link; the active revision whose build is missing or does not
- * match recompiles, and the build check then decides. With no deployment record it compiles
- * a stale bundle, and the start's admission decides.
+ * `manager.autoCompile`'s compile: it runs only the active revision. With an active
+ * deployment whose build is not in place, its kept copy is put back. When none is kept, a
+ * saved spec whose revision is not the active one, or can't be told because the file can't be
+ * read, compiles nothing (the build check then refuses), and the active revision recompiles.
+ * An active build whose files hold a link compiles nothing, and the build check refuses it,
+ * naming the link. With no deployment record it compiles a stale bundle, and the start's
+ * admission decides.
  */
 export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareOutcome> {
   const decision = activeRevisionDecision(deps);
@@ -416,11 +432,11 @@ export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareO
     case "no-active":
       return compileIfStale(deps);
     case "saved-not-active":
-      return { ok: true, replan: false, notes: [SAVED_NOT_ACTIVE_NOTE], activeOnly: true };
+      return (await putActiveBack(deps, SAVED_NOT_ACTIVE_NOTE)).outcome;
     case "spec-unread":
-      return { ok: true, replan: false, notes: [SPEC_UNREAD_NOTE], activeOnly: true };
+      return (await putActiveBack(deps, SPEC_UNREAD_NOTE)).outcome;
     case "active-build":
-      return { ok: true, replan: false, notes: ["bundle: the active build"], activeOnly: true };
+      return (await putActiveBack(deps, "bundle: the active build")).outcome;
     case "link":
       return {
         ok: true,
@@ -429,10 +445,116 @@ export async function compileActiveRevision(deps: PrepareDeps): Promise<PrepareO
         activeOnly: true,
       };
     case "rebuild": {
+      // The build a person activated is put back, and compiled again only when no copy of it
+      // is kept.
+      const restored = await putActiveBack(deps);
+      if (!restored.missing) return restored.outcome;
       const compiled = await compileBundle(deps, decision.was);
       return compiled.ok ? { ...compiled, activeOnly: true } : compiled;
     }
   }
+}
+
+/** A start that runs only the active build, its kept copy put back when another is in place. */
+async function putActiveBack(
+  deps: PrepareDeps,
+  note?: string,
+): Promise<{ readonly missing: boolean; readonly outcome: PrepareOutcome }> {
+  const restored = await restoreActiveBuild(deps);
+  if (restored.state === "refused") {
+    return { missing: false, outcome: { ok: false, refusal: restored.refusal } };
+  }
+  const did = restored.state === "restored" ? restored.notes : [];
+  const notes = [...(note !== undefined ? [note] : []), ...did];
+  const replan = restored.state === "restored";
+  return {
+    missing: restored.state === "no-copy",
+    outcome: { ok: true, replan, notes, activeOnly: true },
+  };
+}
+
+/** What a start found of the active build, and did about it. */
+export type RestoreOutcome =
+  /** The bundle directory holds it, or no build is active. */
+  | { readonly state: "as-is" }
+  | { readonly state: "restored"; readonly notes: readonly string[] }
+  /** The bundle directory holds another build, and no copy of the active one is kept. */
+  | { readonly state: "no-copy" }
+  | { readonly state: "refused"; readonly refusal: PrepareRefusal };
+
+/**
+ * Put the active deployment's kept build back when the bundle directory holds another.
+ *
+ * | Found | Answer |
+ * |---|---|
+ * | no active deployment, or its build in place | `as-is`; nothing is looked at further |
+ * | its build in place, put back by a start or an activation that did not see its packages there, or with an install that never succeeded | they are installed now |
+ * | no kept copy | `no-copy`; the build check then decides |
+ * | a kept copy | `restored`, with its packages installed when they are not the ones it names |
+ * | a kept copy that cannot be used, or an install that failed | `refused`, with the reason |
+ *
+ * Runs inside the start slot. A start that puts nothing back, and finds no such install owed,
+ * installs nothing.
+ *
+ * First consumers: the supervisor's automatic starts and `manager.autoCompile`.
+ */
+export async function restoreActiveBuild(deps: PrepareDeps): Promise<RestoreOutcome> {
+  const active = activeDeployment(deps.harnessDir);
+  if (active === undefined) return { state: "as-is" };
+  if (verifyActiveBuild(deps.harnessDir).ok) return finishInstall(deps, active);
+  const answer = await materializeBuild(deps.harnessDir, active.digest);
+  switch (answer.state) {
+    case "as-is":
+      return finishInstall(deps, active);
+    case "not-kept":
+      return { state: "no-copy" };
+    case "refused":
+      return {
+        state: "refused",
+        refusal: { stage: "restore", message: answer.message, output: [] },
+      };
+    case "restored": {
+      const notes = ["put the active build back"];
+      return installFor(deps, active.digest, answer.bundleDir, notes);
+    }
+  }
+}
+
+/** The active build is in place: install its packages when that is still owed, else nothing. */
+async function finishInstall(
+  deps: PrepareDeps,
+  active: NonNullable<ReturnType<typeof activeDeployment>>,
+): Promise<RestoreOutcome> {
+  const entry = artifactOf(active.record)?.entry;
+  if (installOwed(deps.harnessDir, active.digest) === undefined || entry === undefined) {
+    return { state: "as-is" };
+  }
+  const bundleDir = join(deps.harnessDir, bundleDirOf(entry));
+  const done = await installFor(deps, active.digest, bundleDir, []);
+  return done.state === "restored" && done.notes.length === 0 ? { state: "as-is" } : done;
+}
+
+/** Install a build's packages where that is needed, and note that they are there. */
+async function installFor(
+  deps: PrepareDeps,
+  digest: string,
+  bundleDir: string,
+  notes: readonly string[],
+): Promise<Extract<RestoreOutcome, { readonly state: "restored" | "refused" }>> {
+  if (!needsInstall(deps.harnessDir, digest, bundleDir)) {
+    // One that was begun stays noted: this build names no package, and the next one may.
+    if (installOwed(deps.harnessDir, digest)?.begun === false) {
+      await installSettled(deps.harnessDir, digest);
+    }
+    return { state: "restored", notes };
+  }
+  const ran = await installPackages(deps, bundleDir, digest);
+  if (!ran.ok) return { state: "refused", refusal: { ...ran.refusal, stage: "restore" } };
+  if (!ran.frozen) await keepLockfile(deps.harnessDir, digest);
+  const how = ran.frozen
+    ? "installed its packages"
+    : "installed its packages; it was kept with no lockfile, so theirs may be newer than before";
+  return { state: "restored", notes: [...notes, how] };
 }
 
 /** What `manager.autoCompile`'s compile decides, read without compiling. */
@@ -465,6 +587,8 @@ export type CompileForecast = {
   readonly compileMayRun: boolean;
   /** True when the start runs only the active deployment's build. */
   readonly activeOnly: boolean;
+  /** The active build is not in place: whether the start puts its kept copy back, or why not. */
+  readonly restore?: { readonly ok: true } | { readonly ok: false; readonly message: string };
 };
 
 /**
@@ -480,7 +604,83 @@ export function forecastCompile(deps: PrepareDeps, mode: CompileMode): CompileFo
   if (mode === "explicit") return { compileMayRun: stale(), activeOnly: false };
   const decision = activeRevisionDecision(deps);
   if (decision.kind === "no-active") return { compileMayRun: stale(), activeOnly: false };
-  return { compileMayRun: decision.kind === "rebuild", activeOnly: true };
+  if (decision.kind === "active-build" || decision.kind === "link") {
+    return { compileMayRun: false, activeOnly: true };
+  }
+  const active = activeDeployment(deps.harnessDir);
+  if (active === undefined || verifyActiveBuild(deps.harnessDir).ok) {
+    return { compileMayRun: decision.kind === "rebuild", activeOnly: true };
+  }
+  const kept = restorable(deps.harnessDir, active.digest);
+  switch (kept.state) {
+    case "not-kept":
+      return { compileMayRun: decision.kind === "rebuild", activeOnly: true };
+    case "refused":
+      return {
+        compileMayRun: false,
+        activeOnly: true,
+        restore: { ok: false, message: kept.message },
+      };
+    default:
+      return { compileMayRun: false, activeOnly: true, restore: { ok: true } };
+  }
+}
+
+/**
+ * Install what a bundle's `package.json` names, beside it; the refusal when that fails. A
+ * kept build that has a lockfile gets exactly what it says, or nothing. `digest` is the build
+ * the install is for, `""` for one just compiled. It is noted before it starts, and only one
+ * that succeeds takes the note away, so one that failed or was stopped is run again.
+ *
+ * First consumers: a compile a start ran, and a start that put a build back.
+ */
+export async function installPackages(
+  deps: PrepareDeps,
+  bundleDir: string,
+  digest: string,
+): Promise<
+  | { readonly ok: true; readonly frozen: boolean }
+  | { readonly ok: false; readonly refusal: PrepareRefusal }
+> {
+  const begun = await beginInstall(deps.harnessDir, digest);
+  if ("why" in begun) {
+    const message = `its packages can't be installed: ${begun.why}`;
+    return { ok: false, refusal: { stage: "compile", message, output: [] } };
+  }
+  const frozen = begun.frozen ? ["--frozen-lockfile"] : [];
+  const install = await runPrepareCommand({
+    argv: [deps.bunBin ?? "bun", "install", ...frozen, "--cwd", bundleDir],
+    cwd: deps.harnessDir,
+    env: deps.env,
+    ops: deps.ops,
+    ...(deps.clock !== undefined ? { clock: deps.clock } : {}),
+    timeoutMs: deps.settings?.hooks.timeoutMs ?? 120_000,
+  });
+  if (install.exitCode === 0) {
+    await installSettled(deps.harnessDir, digest);
+    return { ok: true, frozen: begun.frozen };
+  }
+  const named = relative(deps.harnessDir, bundleDir) || ".";
+  return {
+    ok: false,
+    refusal: {
+      stage: "compile",
+      message: `bun install ${[...frozen, "--cwd", named].join(" ")} failed — the fresh bundle cannot resolve its @crewhaus/* imports`,
+      ...(install.exitCode !== null ? { exitCode: install.exitCode } : {}),
+      output: install.output,
+    },
+  };
+}
+
+/** Install what a compiled bundle names, when compile gave it a manifest: the refusal, or a note. */
+async function installCompiled(
+  deps: PrepareDeps,
+  outDir: string,
+): Promise<{ readonly refusal: PrepareRefusal } | { readonly notes: readonly string[] }> {
+  const bundleDir = outDir === "." ? deps.harnessDir : join(deps.harnessDir, outDir);
+  if (!existsSync(join(bundleDir, "package.json"))) return { notes: [] };
+  const ran = await installPackages(deps, bundleDir, "");
+  return ran.ok ? { notes: [`installed ${outDir}/ dependencies`] } : { refusal: ran.refusal };
 }
 
 /** Compile the bundle and install its dependencies. */
@@ -529,29 +729,9 @@ async function compileBundle(deps: PrepareDeps, was: string): Promise<PrepareOut
   // manifest that declares them; without the install the entry dies on its
   // first import. Skipped when the compile emitted no manifest (a bundle
   // that sits in an already-installed tree).
-  const bundleDir = outDir === "." ? deps.harnessDir : join(deps.harnessDir, outDir);
-  if (existsSync(join(bundleDir, "package.json"))) {
-    const install = await runPrepareCommand({
-      argv: [deps.bunBin ?? "bun", "install", "--cwd", bundleDir],
-      cwd: deps.harnessDir,
-      env: deps.env,
-      ops: deps.ops,
-      ...(deps.clock !== undefined ? { clock: deps.clock } : {}),
-      timeoutMs: deps.settings?.hooks.timeoutMs ?? 120_000,
-    });
-    if (install.exitCode !== 0) {
-      return {
-        ok: false,
-        refusal: {
-          stage: "compile",
-          message: `bun install --cwd ${outDir} failed — the fresh bundle cannot resolve its @crewhaus/* imports`,
-          ...(install.exitCode !== null ? { exitCode: install.exitCode } : {}),
-          output: install.output,
-        },
-      };
-    }
-    notes.push(`installed ${outDir}/ dependencies`);
-  }
+  const installed = await installCompiled(deps, outDir);
+  if ("refusal" in installed) return { ok: false, refusal: installed.refusal };
+  notes.push(...installed.notes);
   // The bundle moved under the plan's feet — whoever asked for this has to
   // rebuild the plan before spawning, or it launches the entry it resolved
   // BEFORE the compile.
@@ -582,6 +762,9 @@ export type PrepareRunner = {
   preSpawn(): Promise<PrepareOutcome>;
   /** What `prepare()`'s compile step would decide, without compiling or writing. */
   forecast(): CompileForecast;
+  /** Put the active build back when the bundle directory holds another: an automatic start's
+   *  first step ({@link restoreActiveBuild}). */
+  restore(): Promise<RestoreOutcome>;
   /** Whether either step would do anything, so a caller can skip the wiring
    *  (and a UI can say "no prep configured") without running it. */
   readonly configured: {
@@ -652,6 +835,7 @@ export function createPrepareRunner(options: PrepareRunnerOptions): PrepareRunne
     },
     preSpawn: () => runManagerHook("preSpawn", hooks.preSpawn, deps, hooks.timeoutMs),
     forecast: () => forecastCompile(deps, compileMode),
+    restore: () => restoreActiveBuild(deps),
   };
 }
 

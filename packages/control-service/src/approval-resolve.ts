@@ -204,6 +204,10 @@ const runRule = (
 ): Promise<RuleWriteAnswer> =>
   hooks?.ruleCommand !== undefined ? hooks.ruleCommand(run) : run(undefined);
 
+/** What allowing a request about people from now on answers: a rule holds the call's words. */
+export const PEOPLE_ONCE =
+  "A request from a conversation that used private notes is allowed once, never from now on.";
+
 /** What a standing rule made from a decision that does not stand answers. */
 export const APPROVAL_GONE =
   "the approval this rule comes from does not stand (withdrawn, ended or not granted), so no standing rule was made";
@@ -288,6 +292,9 @@ export async function resolveToolApproval(
     if (daysProblem !== undefined) return { outcome: "invalid", record: null, reason: daysProblem };
     const record = found;
     if (record === undefined) return { outcome: "not-found", record: null };
+    if (record.sensitivity === "people") {
+      return { outcome: "invalid", record, reason: PEOPLE_ONCE };
+    }
     owner = mayManage(harnessDir, who, judged);
     if (request.pattern !== undefined) {
       if (!owner) return { outcome: "forbidden", record, reason: needsClassReason("owner") };

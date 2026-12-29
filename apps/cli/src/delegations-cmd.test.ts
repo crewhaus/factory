@@ -38,6 +38,7 @@ import {
 } from "@crewhaus/control-service";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { CLI_FAMILY, runDelegationsCommand } from "./delegations-cmd";
 
 const HRN = "hrn_00000000000000d1";
@@ -154,11 +155,13 @@ async function world() {
     HOME: hangarRoot,
   };
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runDelegationsCommand(argv, {
-      env: { ...env, ...extra },
-      control: () => service,
-      identity: IDENTITY,
-    });
+    atDispatch(["delegations", ...argv], { ...env, ...extra }, () =>
+      runDelegationsCommand(argv, {
+        env: { ...env, ...extra },
+        control: () => service,
+        identity: IDENTITY,
+      }),
+    );
   return { harness, service, run, counts, dep };
 }
 

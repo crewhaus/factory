@@ -16,11 +16,12 @@
  * | `revoke <rule>` · `revoke --all` | the owner | turns it off |
  * | `apply [--harness <h>]` | an operator | one pass of what Home's sweep runs every minute |
  *
- * Every write refuses when the command was started by an agent's tool, and every write but
- * `apply` in a command Home runs for someone it did not decide is the owner. `apply` is the
- * one write that takes the harness's mutating lease: a pass waits for nothing a person is
- * doing, and a refusal names who holds it. On a computer without Home's service, a cron
- * line running `crewhaus delegations apply --harness <h>` applies the rules.
+ * A rule is a person's to change: every write but `apply` is a person's verb in
+ * `./verb-starters`, which the dispatch asks. `apply` carries out the rules that stand, for
+ * Home too, and refuses only when an agent's tool started the command. It is the one write
+ * that takes the harness's mutating lease: a pass waits for nothing a person is doing, and a
+ * refusal names who holds it. On a computer without Home's service, a cron line running
+ * `crewhaus delegations apply --harness <h>` applies the rules.
  */
 import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
@@ -43,10 +44,9 @@ import {
   currentLocalIdentity,
 } from "@crewhaus/control-service";
 import { HARNESS_ID_RE, openHangarRegistry, slugOf } from "@crewhaus/harness-registry";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { notAPerson } from "./owner-check";
+import { fromAgentTool } from "./graph-resume";
 import { exitLines, jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
 
@@ -123,17 +123,6 @@ const USAGE = [
   "  Rules are applied while Home is running and whenever `crewhaus delegations apply` runs.",
   "  Without Home's service, a cron line applies them: crewhaus delegations apply --harness <h>",
 ];
-
-/** The sub-verbs that change something, and so refuse under an agent's tool. */
-const WRITES: ReadonlySet<Sub> = new Set([
-  "enable",
-  "propose",
-  "change",
-  "pause",
-  "resume",
-  "revoke",
-  "apply",
-]);
 
 const KIND: Readonly<Record<string, string>> = {
   enable: "delegations.enable",
@@ -399,21 +388,11 @@ async function delegationsCommand(
     );
   }
   const verb = sub as Sub;
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
+  if (verb === "apply" && fromAgentTool(deps.env ?? process.env)) {
     return {
       lines: [
         `delegations ${verb}: this command was started by an agent's tool; a person does this`,
       ],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
-  // A rule is an owner's or a maintainer's to change; `apply` only carries out what stands.
-  const notPerson = WRITES.has(verb) && verb !== "apply" ? notAPerson(env) : undefined;
-  if (notPerson !== undefined) {
-    return {
-      lines: [`delegations ${verb}: ${notPerson}`],
       exitCode: EXIT_FOR_ERROR.forbidden,
     };
   }

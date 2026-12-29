@@ -73,9 +73,11 @@ import {
   readRunLedgerView,
   readRunfile,
 } from "@crewhaus/harness-supervisor";
+import { currentRequestAccess } from "./access";
 import { HttpError } from "./http";
 import type { M3Context, M3Handler } from "./m3";
 import { jobArg } from "./m3";
+import { type RunRowShown, peopleMarksOf, runRowsShown } from "./people-marks";
 import { isSupervisorRunId } from "./runs";
 import { readSpecYaml } from "./schedulers";
 import { keyedScalar } from "./spec-lines";
@@ -245,13 +247,21 @@ function ledgerRows(
   return { rows, truncated: view.truncated };
 }
 
-/** A panel's `ledger` rows and whether the ledger read stopped short (`ledgerTruncated`). */
+/** A panel's `ledger` rows, as this request's caller may read them, and whether the ledger
+ *  read stopped short (`ledgerTruncated`). */
 function ledgerFields(
-  harnessDir: string,
+  ctx: M3Context,
   kind: RunKind,
-): { readonly ledger: RunLedgerEntry[]; readonly ledgerTruncated: boolean } {
-  const read = ledgerRows(harnessDir, kind);
-  return { ledger: read.rows, ledgerTruncated: read.truncated };
+): { readonly ledger: readonly RunRowShown[]; readonly ledgerTruncated: boolean } {
+  const { entry, harnessDir } = ctx;
+  if (entry === null || harnessDir === null) return { ledger: [], ledgerTruncated: false };
+  const { rows, truncated } = ledgerRows(harnessDir, kind);
+  const deps = { hangarRoot: ctx.hangarRoot ?? "", now: ctx.now };
+  const ledger =
+    rows.length === 0
+      ? []
+      : runRowsShown(rows, peopleMarksOf(deps, currentRequestAccess(), entry.id, harnessDir));
+  return { ledger, ledgerTruncated: truncated };
 }
 
 /** One job rendered for a runtime panel. */
@@ -539,7 +549,7 @@ export const mcpServers: M3Handler = async (ctx) => {
     port,
     health,
     runs: [...live, ...past].map(runtimeRun),
-    ...ledgerFields(dir, "mcp-server"),
+    ...ledgerFields(ctx, "mcp-server"),
     supervision: supervisionOf(live),
     cliTwin:
       specFile === null
@@ -768,7 +778,7 @@ export const dev: M3Handler = (ctx) => {
     blocked: daemon.held,
     blockedReason: daemon.reason,
     runs: [...live, ...past].map(runtimeRun),
-    ...ledgerFields(dir, "job"),
+    ...ledgerFields(ctx, "job"),
     supervision: supervisionOf(live),
     cliTwin: specFile === null ? null : runtimeOpTwin(dir, devArgv(specFile, false)),
   };

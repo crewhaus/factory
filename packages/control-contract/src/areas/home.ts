@@ -14,10 +14,15 @@
  * envelopes the browser saves, so every one passes the same masker as any other answer;
  * the archive is never sent to a browser.
  *
+ * The assistant (#523; `crewhaus/docs` `module-briefs/301-hangar-server.md`): a member asks about
+ * the object they are viewing, and Home answers from what that member may read there. It
+ * reads and suggests; a suggestion is an ordinary operation the member then takes with its
+ * own button. A conversation is kept in memory only, under a `cnv_` id.
+ *
  * The core declares the `harness`, `evalrun` and `session` ref kinds and every permission
- * used here; this module declares none of them again.
+ * used here but one: `home.assistant.use`, who may ask, is this module's own.
  */
-import { TWINS } from "../operations/shared.js";
+import { READ, TWINS, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule } from "./types.js";
 
@@ -88,7 +93,8 @@ export type HomeStatusCounts = {
 /** `home.status`: Home's host, its version, its service, and its harnesses by state. */
 export type HomeStatus = {
   readonly host: {
-    readonly name: string;
+    /** For a caller who manages Home's settings. */
+    readonly name?: string;
     readonly loopback: boolean;
     readonly reachedBy: HomeReachedBy;
   };
@@ -146,6 +152,8 @@ export type HomeSpend = {
 
 /** One of a member's grants that covers a harness, in plain terms. */
 export type HarnessAccessGrant = {
+  /** On a grant for this harness alone, and only for a caller who manages access. */
+  readonly id?: string;
   readonly role: string;
   /** Where the grant applies: the whole Home, a group, or this harness. */
   readonly scope: "home" | "group" | "harness";
@@ -165,6 +173,142 @@ export type HarnessAccess = {
   readonly harness: string;
   readonly members: readonly HarnessAccessMember[];
   readonly note: string;
+};
+
+/** What Home's assistant can do now. Anything but `on` answers no question. */
+export const ASSISTANT_STATES = deepFreeze([
+  "on",
+  "off",
+  "no-model",
+  "no-credential",
+  "provider-changed",
+  "unavailable",
+] as const);
+
+export type AssistantState = (typeof ASSISTANT_STATES)[number];
+
+/** The longest question the assistant takes, in characters. */
+export const ASSISTANT_QUESTION_MAX = 4_000;
+
+/** The most one member may use the assistant in a day (UTC). */
+export type AssistantCaps = {
+  /** Over answers whose cost is known. */
+  readonly dailyCapUsd: number;
+  /** Over answers whose cost is unknown. */
+  readonly dailyCapAnswers: number;
+};
+
+/** What the caller used today: priced answers by cost, the others counted. */
+export type AssistantUsedToday = {
+  readonly costUsdMicros: number;
+  readonly unpricedAnswers: number;
+};
+
+/** `assistant.status`: whether the assistant answers, and for whom. */
+export type AssistantStatus = {
+  readonly state: AssistantState;
+  /** The provider and the model that answer: for someone who may ask or set this up. */
+  readonly provider?: string;
+  readonly model?: string;
+  readonly caps?: AssistantCaps;
+  /** The caller's own use. */
+  readonly usedToday?: AssistantUsedToday;
+  /** Whether the caller may ask about at least one harness they can see. */
+  readonly mayAsk: boolean;
+  readonly note: string;
+};
+
+/** `assistant.ask`: one question about one object, in a conversation or starting one. */
+export type AssistantAskRequest = {
+  readonly question: string;
+  /** The object asked about, as a ref. */
+  readonly about: string;
+  readonly conversation?: string;
+};
+
+/** Why something the assistant looked at was not shown to the model. */
+export const ASSISTANT_WITHHELD_REASONS = deepFreeze([
+  "instructions",
+  "people",
+  "too-large",
+] as const);
+
+export type AssistantWithheldReason = (typeof ASSISTANT_WITHHELD_REASONS)[number];
+
+/** Something the answer was made from: where it is, and what it is. */
+export type AssistantUsed = {
+  readonly ref: string;
+  readonly operation: string;
+  readonly label: string;
+};
+
+export type AssistantWithheld = {
+  readonly ref?: string;
+  readonly operation: string;
+  readonly reason: AssistantWithheldReason;
+};
+
+/** One value a suggested action would send, in Home's words. */
+export type AssistantSuggestionDetail = {
+  readonly label: string;
+  readonly text: string;
+  /** The moment a date in `text` names, for a page that shows it in its reader's time. */
+  readonly at?: string;
+};
+
+/** An action the member may take: an ordinary operation, never one already done. */
+export type AssistantSuggestion = {
+  readonly operation: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly title: string;
+  readonly consequence: string;
+  /** All it would act on and send, what it acts on first. A member confirms these. */
+  readonly details: readonly AssistantSuggestionDetail[];
+  /** How the member confirms it: a dialog, or by typing the harness's name. */
+  readonly rung: "confirm" | "typed";
+  /** The command that does exactly the same, when there is one. */
+  readonly twin: string | null;
+  /** Whether the caller holds the permission it needs. */
+  readonly mayRun: boolean;
+  /** The role that holds it, when the caller does not. */
+  readonly needs?: string;
+  /** The model's own words for why. They may be wrong. */
+  readonly reason: string;
+};
+
+/** `assistant.ask`: the answer, what it was made from, and what it cost. */
+export type AssistantAnswer = {
+  readonly conversation: string;
+  /** Which question of the conversation this answers, from 1. */
+  readonly turn: number;
+  readonly kind: "answer" | "suggestion";
+  readonly text: string;
+  readonly used: readonly AssistantUsed[];
+  readonly withheld: readonly AssistantWithheld[];
+  /** Records that read suspiciously, and were shown to the model all the same. */
+  readonly warned: number;
+  readonly suggestions: readonly AssistantSuggestion[];
+  /** Suggestions the model made that Home does not offer. */
+  readonly dropped: number;
+  readonly usage: {
+    readonly in: number;
+    readonly out: number;
+    /** `null` when the model has no known price: unknown, never zero. */
+    readonly costUsdMicros: number | null;
+    readonly model: string;
+    readonly provider: string;
+  };
+  readonly usedToday: AssistantUsedToday;
+};
+
+/** `assistant.settings.set`: the owner's switch, who it sends questions to, and the caps. */
+export type AssistantSettingsRequest = {
+  readonly enabled?: boolean;
+  /** Turning it on names the provider the owner was shown. */
+  readonly provider?: string;
+  readonly dailyCapUsd?: number;
+  readonly dailyCapAnswers?: number;
 };
 
 const SAVED_HERE =
@@ -267,6 +411,49 @@ export const HOME_MODULE = {
         "`crewhaus access members` lists everyone with access to this Home; no command narrows it to one harness.",
       qualifiers: [],
     },
+    {
+      ...READ,
+      id: "assistant.status",
+      method: "GET",
+      path: "/api/v1/assistant",
+      permission: "home.read",
+      request: "noBody",
+      response: "assistantStatus",
+      cliTwin: null,
+      noTwinReason: "`crewhaus api assistant.status` sends the same request.",
+      qualifiers: [],
+    },
+    {
+      ...READ,
+      id: "assistant.ask",
+      method: "POST",
+      path: "/api/v1/assistant/turns",
+      permission: "home.assistant.use",
+      noReceiptReason: "it reads records and changes none; the answer is not kept",
+      request: "assistantAskRequest",
+      response: "assistantAnswer",
+      cliTwin: null,
+      noTwinReason: "`crewhaus api assistant.ask --body-file <file>` sends the same request.",
+      qualifiers: [],
+      modelBound: { question: { origin: "api", at: "write" } },
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "assistant.settings.set",
+      method: "PUT",
+      path: "/api/v1/assistant/settings",
+      permission: "home.settings.manage",
+      request: "assistantSettingsRequest",
+      response: "commandAccepted",
+      cliTwin: null,
+      noTwinReason:
+        "`crewhaus api assistant.settings.set --body-file <file>` sends the same request.",
+      qualifiers: ["human-only"],
+    },
+  ],
+  grammars: [
+    // A conversation with the assistant.
+    { prefix: "cnv", grammar: "ulid" },
   ],
   refKinds: [],
   eventFamilies: [],
@@ -279,6 +466,19 @@ export const HOME_MODULE = {
       effect: "local",
       cliTwin: null,
     },
+    {
+      id: "assistant.settings.set",
+      permission: "home.settings.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: null,
+    },
   ],
-  permissions: [],
+  permissions: [
+    // Who may ask the assistant, decided on the harness they ask about. Its scope is the
+    // harness although its name is Home's: a home-scoped permission above viewer is held
+    // only through a grant over the whole Home, and an operator invited to one harness
+    // asks about that harness.
+    { id: "home.assistant.use", scope: "harness", floor: "operator", service: "never" },
+  ],
 } as const satisfies AreaModule;

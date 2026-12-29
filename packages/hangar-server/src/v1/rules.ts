@@ -20,6 +20,7 @@ import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { CREDENTIAL_FORM_WORDS } from "@crewhaus/spec-patch";
 import { foldApprovals } from "../approvals";
 import { APPROVERS_UNSYNCED, homeListInPlace } from "../home-approvers";
+import { requestShownOf } from "../people-marks";
 import { approvalsRootOf } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -113,6 +114,12 @@ const create: V1Handler = async (ctx) => {
       verb: "crewhaus approvals grant <id> --always",
     });
   if (record === undefined) throw notStanding();
+  // Nor from one of a conversation that used private profile notes: the rule would hold its
+  // words, and each answer below would say something of them.
+  const shown = requestShownOf(ctx.deps, ctx.access);
+  if (record.sensitivity === "people" || !shown({ id: entry.id, dir }, record)) {
+    throw notStanding();
+  }
   const tool = String(ctx.body["tool"]);
   const pattern = String(ctx.body["pattern"]);
   if (tool !== record.toolName) {

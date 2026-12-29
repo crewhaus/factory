@@ -231,6 +231,8 @@ export type FoldHarnessOptions = {
   readonly reader?: AttentionReader;
   /** The member reading, as a stored actor. */
   readonly viewer?: string;
+  /** {@link ItemContext.requestShown}; absent, every request counts as private. */
+  readonly requestShown?: ItemContext["requestShown"];
 };
 
 /**
@@ -262,6 +264,7 @@ export function foldHarness(
       freshness,
       runsBehind,
       ...(options.viewer !== undefined ? { viewer: options.viewer } : {}),
+      ...(options.requestShown !== undefined ? { requestShown: options.requestShown } : {}),
     },
     { facts, reader, ...(advisor !== undefined ? { advisor } : {}) },
   );

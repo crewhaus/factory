@@ -77,7 +77,7 @@ describe("what each choice does", () => {
       "Starts an optimize run. It uses model credits and proposes changes for you to review.",
     );
     expect(choiceEffectOf("spec", "act", { job: "compile" })).toBe(
-      "Rebuilds the bundle from the spec.",
+      "Makes a new build from the spec. If a build is active, it keeps running until you activate the new one.",
     );
     expect(choiceEffectOf("setup", "act", { job: "eval" })).toBe(
       "Starts an eval run. It uses model credits.",

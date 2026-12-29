@@ -1667,6 +1667,7 @@ export async function wireMemory(
     const indexDir = join(crewhausDirOf(deps), SESSIONS_INDEX_DIRNAME);
     const sessionRecall = createSessionSummaryRecall({
       indexDir,
+      sessionRoot: deps.sessionRootDir ?? join(crewhausDirOf(deps), "sessions"),
       ...(deps.log !== undefined ? { log: deps.log } : {}),
     });
     const base = options.memory;

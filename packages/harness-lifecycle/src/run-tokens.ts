@@ -2,7 +2,8 @@
  * A daemon's run bearer secrets and a harness's people records, and their removal from an
  * archived state directory. Both retire paths use it: `crewhaus retire` and the
  * `HarnessRetire` tool leave these files out of the state they keep in the archive, and
- * `crewhaus state backup` leaves them out of a backup.
+ * `crewhaus state backup` leaves them out of a backup. The copies its rehearsals ran in go
+ * the same way.
  */
 import { lstatSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -42,6 +43,30 @@ export function removeRunTokens(stateDir: string): string[] {
     removed.push(rel);
   }
   return removed.sort();
+}
+
+/**
+ * The copies a state directory's rehearsals run in, relative to it: one is there while a
+ * rehearsal runs, or after one that was killed. None is part of what a harness keeps.
+ */
+export const REHEARSAL_COPIES_DIR = "rehearsal-work";
+
+/**
+ * Remove {@link REHEARSAL_COPIES_DIR} from a state directory that is no longer live. A link,
+ * at its name or below it, is removed and never followed. Returns the names it held, sorted.
+ *
+ * First consumers: `crewhaus retire` and the `HarnessRetire` tool.
+ */
+export function removeRehearsalCopies(stateDir: string): string[] {
+  const at = join(stateDir, REHEARSAL_COPIES_DIR);
+  let names: string[];
+  try {
+    names = lstatSync(at).isDirectory() ? readdirSync(at).sort() : [REHEARSAL_COPIES_DIR];
+  } catch {
+    return [];
+  }
+  rmSync(at, { recursive: true, force: true });
+  return names;
 }
 
 /**

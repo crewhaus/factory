@@ -8,6 +8,7 @@ import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import type { SearchHit, SearchKind } from "@crewhaus/control-contract/search";
 import { controlPaths } from "@crewhaus/control-records";
 import { parseGradersConfig } from "@crewhaus/eval-grader";
+import { isSessionTarget } from "@crewhaus/session-store";
 import {
   contentOf,
   foldWork,
@@ -15,6 +16,7 @@ import {
   openWorkStore,
   viewContext,
 } from "@crewhaus/tool-work/work-items";
+import { isoField } from "./adapters/types";
 import type { HarnessRead } from "./context";
 import { SESSIONS_REL, relOf } from "./context";
 import { masked, previewOf, tagsOf, titleOf } from "./text";
@@ -101,7 +103,8 @@ export function indexedRow(row: SearchRow): IndexedDoc {
       ...(row.ownTitle === true ? { ownTitle: true as const } : {}),
       ...(row.body !== undefined && row.body !== "" ? { preview: previewOf(row.body) } : {}),
       ...(row.status !== undefined ? { status: row.status } : {}),
-      ...(row.updatedAt !== undefined ? { updatedAt: row.updatedAt } : {}),
+      // Written anew: a time a file names can have other words beside it.
+      ...isoField("updatedAt", row.updatedAt),
       tags: tagsOf(row.tags ?? []),
       ...(row.owner !== undefined ? { owner: row.owner } : {}),
       ...(row.href !== undefined ? { href: row.href } : {}),
@@ -136,7 +139,7 @@ const sessions: SearchProvider = {
   kind: "session",
   // A session's metadata is replaced by a rename into the directory, so its time says it all.
   marks: (read) => marksOf(read, [SESSIONS_REL, controlPaths(read.dir).peopleTouchedFile]),
-  async list(read) {
+  async list(read, ctx) {
     const dir = read.sessionsRel();
     const out: SearchRow[] = [];
     if (dir === undefined) return out;
@@ -145,14 +148,19 @@ const sessions: SearchProvider = {
       // A conversation that used a person's profile is named nowhere.
       if (!SESSION_ID_RE.test(id) || read.touchedSessions().has(id)) continue;
       const session = read.json(relOf(dir, name), "sessions");
-      const title = typeof session?.["name"] === "string" ? session["name"] : "session";
+      const own = typeof session?.["name"] === "string" ? session["name"] : undefined;
+      // A channel conversation is named for the person it is with, and one of no known kind may
+      // be: that name is content.
+      const target = isSessionTarget(session?.["target"]) ? session["target"] : undefined;
+      const named = target !== undefined && target !== "channel";
       const updatedAt = session?.["updatedAt"];
       out.push({
         kind: "session",
         ref: `${read.hrn}/session/${id}`,
-        title,
+        title: (named ? own : undefined) ?? "session",
+        ...(!named && own !== undefined && ctx.canReadContent ? { contentTitle: own } : {}),
         words: [id],
-        ...(typeof session?.["target"] === "string" ? { status: session["target"] } : {}),
+        ...(target !== undefined ? { status: target } : {}),
         ...(typeof updatedAt === "string" ? { updatedAt } : {}),
         owner: { kind: "agent" },
       });

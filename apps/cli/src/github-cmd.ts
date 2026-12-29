@@ -4,7 +4,7 @@
  * picking its repositories need a browser sign-in to GitHub, which starts on Home's GitHub
  * page: `connect` and `install` print that page's address, and need Home to be running. The
  * other verbs run through the same control service Home uses, so they work with Home
- * stopped, and they are a person's: an agent's tool cannot run the writes.
+ * stopped, and the writes are a person's in `./verb-starters`, which the dispatch asks.
  */
 import { existsSync } from "node:fs";
 import { readIngressSettings, readOwnerSettings } from "@crewhaus/access-control";
@@ -21,7 +21,6 @@ import { webhookAddressOf, webhookAddressProblem } from "@crewhaus/hangar-server
 import { openHangarRegistry, resolveHangarRoot } from "@crewhaus/harness-registry";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -85,8 +84,6 @@ const USAGE = [
   "  where both start. <h> is a harness id or its directory; without it, the current",
   "  directory.",
 ];
-
-const WRITES: ReadonlySet<Sub> = new Set(["sync", "refresh", "disconnect"]);
 
 const KIND: Readonly<Record<"sync" | "refresh" | "disconnect", string>> = {
   sync: "github.installations.sync",
@@ -224,13 +221,6 @@ async function githubLines(argv: readonly string[], deps: GithubCmdDeps): Promis
   const verb = sub as Sub;
   const label = `github ${verb}`;
   const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`${label}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
   const args = parseArgs(label, argv.slice(1), CLI_FAMILY.sub[verb].flags);
   // Every verb speaks for one Home, which its records, its keys and its page's address are of.
   const asked = { command: label, cwd: deps.cwd };

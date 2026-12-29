@@ -367,8 +367,15 @@ export function previewApprovalInput(input: unknown, max = 200): string {
 }
 
 /** The channel-generic text every non-interactive adapter falls back to when it
- *  cannot render Approve/Deny buttons. */
-export function approvalFallbackText(approvalId: string): string {
+ *  cannot render Approve/Deny buttons. A request about people (`sensitivity`) is allowed
+ *  once, never from now on, and its input is not shown where it is decided. */
+export function approvalFallbackText(
+  approvalId: string,
+  sensitivity?: ApprovalSensitivity,
+): string {
+  if (sensitivity === "people") {
+    return `approval pending — run \`crewhaus approvals grant ${approvalId}\` to allow it once, or \`deny\`; what it sent stays hidden, since this conversation used private notes`;
+  }
   return `approval pending — run \`crewhaus approvals grant ${approvalId}\` (or \`deny\`) to decide; \`--always\` makes a 30-day rule for exactly this call when the owner runs it, and anyone else's allows it once and asks the owner`;
 }
 
@@ -540,6 +547,8 @@ export async function postApprovalPrompt(args: {
     readonly requiredClass?: "operator" | "maintainer" | "owner";
     /** 0.9.0 — where to review it in full. */
     readonly review?: ApprovalReview;
+    /** 0.9.0 — its input is private: the card says where to decide it, and not that it is shown there. */
+    readonly inputHidden?: true;
   }) => Promise<{ messageTs?: string }>;
   /** 0.9.0 — the harness whose approver projection names Home's address; default the working directory. */
   readonly harnessDir?: string;
@@ -560,17 +569,15 @@ export async function postApprovalPrompt(args: {
       fitsCard: p.fitsCard === true,
       ...(p.requiredClass !== undefined ? { requiredClass: p.requiredClass } : {}),
       review,
+      ...(p.sensitivity === "people" ? { inputHidden: true as const } : {}),
     });
     return {
       interactive: true,
       ...(res.messageTs !== undefined ? { messageTs: res.messageTs } : {}),
     };
   }
-  await args.sendText(
-    landsAt === undefined
-      ? approvalFallbackText(p.id)
-      : `${approvalFallbackText(p.id)}\n${landsAt}`,
-  );
+  const text = approvalFallbackText(p.id, p.sensitivity);
+  await args.sendText(landsAt === undefined ? text : `${text}\n${landsAt}`);
   return { interactive: false };
 }
 
@@ -727,6 +734,9 @@ function resourceVersionBoundOf(binding: unknown): boolean | undefined {
   return typeof bound === "boolean" ? bound : undefined;
 }
 
+/** What a card shows in place of the input of a request about people. */
+export const PRIVATE_PREVIEW = "Hidden: this conversation used private notes.";
+
 const SENSITIVITIES: ReadonlyArray<string> = ["internal", "restricted", "people"];
 
 /** A string field, if the record carries one. */
@@ -735,8 +745,10 @@ function textOf(value: unknown): string | undefined {
 }
 
 export function toChannelApproval(r: RuntimeApprovalRecord): PendingApproval {
-  const places = placesOf(r.places);
-  const supersedes = supersededOf(r.supersedes);
+  // The mark alone decides: a card is read by whoever is in the channel.
+  const hidden = r.sensitivity === "people";
+  const places = hidden ? undefined : placesOf(r.places);
+  const supersedes = hidden ? undefined : supersededOf(r.supersedes);
   const requiredClass = requiredClassOf(r.requiredClass);
   const resourceVersionBound = resourceVersionBoundOf(r.binding);
   const runId = textOf(r.runId);
@@ -752,7 +764,7 @@ export function toChannelApproval(r: RuntimeApprovalRecord): PendingApproval {
     // The runtime keeps the raw input; the channel surface only ever renders a
     // preview, and rendering it here (rather than storing it) keeps the raw
     // value off the Slack path unless a caller asks for it.
-    inputPreview: previewApprovalInput(r.input),
+    inputPreview: hidden ? PRIVATE_PREVIEW : previewApprovalInput(r.input),
     surface: r.surface,
     sessionId: r.sessionId,
     status: r.decision ?? "pending",

@@ -557,6 +557,8 @@ const CORE_ROWS = [
 /** What each core command kind needs, written apart from its row. */
 const CORE_KIND_PERMISSIONS = {
   "deployments.activate": "h.deploy",
+  "deployments.prepare": "h.deploy",
+  "deployments.rollback": "h.deploy",
   "controls.pause": "h.control",
   "controls.resume": "h.control",
   "controls.drain": "h.control",
@@ -614,6 +616,8 @@ describe("the table holds together", () => {
     expect(cliFirst.map((op) => op.id).sort()).toEqual([
       "creation.model.set",
       "deployments.approve",
+      "deployments.prepare",
+      "deployments.rollback",
       "github.callback",
       "github.delivery",
       "graphs.resume",
@@ -826,7 +830,7 @@ describe("rows, pinned", () => {
       CORE_MODULE.commandKinds.map((kind) => [kind.id, kind.permission]),
     );
     expect(actual).toEqual(CORE_KIND_PERMISSIONS);
-    expect(Object.keys(actual)).toHaveLength(31);
+    expect(Object.keys(actual)).toHaveLength(33);
   });
 
   test("permissions where the cell is not a member", () => {
@@ -1070,7 +1074,8 @@ describe("rows, pinned", () => {
     );
     const receipted = CORE.filter((op) => op.receipt !== "none");
     expect(receipted).toHaveLength(31);
-    expect(CORE_MODULE.commandKinds).toHaveLength(31);
+    // A build is prepared, and gone back to, by a command with no row of its own yet.
+    expect(CORE_MODULE.commandKinds).toHaveLength(33);
     expect(CORE_MODULE.commandKinds.every((kind) => kind.effect === "local")).toBe(true);
   });
 

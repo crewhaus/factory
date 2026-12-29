@@ -871,6 +871,7 @@ describe("what can't be told is withheld", () => {
       logLine("run_stamp", { run: over }, AT),
       logLine("sub_agent_start", { childRunId: child, childSessionId: session(3) }, AT),
     ]);
+    row(other, mintRunId(), "running", { session: session(4) });
     const released = { ...systemAccess("t"), peopleAllowed: () => true };
     const deps = { hangarRoot: scratch(), now: () => READ_AT };
     const marks = checkOf(other, deps, released);
@@ -883,18 +884,24 @@ describe("what can't be told is withheld", () => {
   test("a sub-agent's run is withheld when the logs could not all be read", () => {
     const dir = scratch();
     keepSomething(dir);
-    const [parent, child] = [mintRunId(), mintRunId()];
+    const [parent, child, bare] = [mintRunId(), mintRunId(), mintRunId()];
     row(dir, parent, "running", { session: session(1) });
     log(dir, session(1), [
       logLine("run_stamp", { run: parent }, AT),
       logLine("sub_agent_start", { childRunId: child, childSessionId: session(2) }, AT),
+      // One whose conversation the line doesn't name.
+      logLine("sub_agent_start", { childRunId: bare }, AT),
     ]);
-    expect(checkOf(dir).ranFor(child, new Map())).toBeUndefined();
+    const kept = (over?: Partial<PeopleMarkDeps>) => {
+      const marks = checkOf(dir, over);
+      return [child, bare].map((run) => marks.ranFor(run, new Map()));
+    };
+    expect(kept()).toEqual([undefined, undefined]);
     const cut: PeopleMarkDeps["readStarters"] = (root) => ({
       ...runStartersIn(root),
       truncated: true,
     });
-    expect(checkOf(dir, { readStarters: cut }).ranFor(child, new Map())).toBe("undetermined");
+    expect(kept({ readStarters: cut })).toEqual(["undetermined", "undetermined"]);
     // The sessions folder is another place's: none of it is read.
     const elsewhere = join(scratch(), "sessions");
     renameSync(join(dir, ".crewhaus", "sessions"), elsewhere);
@@ -919,16 +926,19 @@ describe("what can't be told is withheld", () => {
       mintRunId(),
     ];
     row(dir, plain, "running", { session: session(1) });
-    const says = (by: string, run: string) =>
+    const says = (by: string, run: string, n = 2) =>
       jsonl([
         logLine("run_stamp", { run: by }, AT),
-        logLine("sub_agent_start", { childRunId: run, childSessionId: session(2) }, AT),
+        logLine("sub_agent_start", { childRunId: run, childSessionId: session(n) }, AT),
       ]);
     mkdirSync(join(dir, "data", "sessions"), { recursive: true });
-    writeFileSync(
-      join(dir, "data", "sessions", `${session(1)}.jsonl`),
-      says(plain, child) + says(marked, other),
-    );
+    // Each in a conversation of its own: the mark of one is that of all that ran in it.
+    for (const [n, text] of [
+      [1, says(plain, child)],
+      [4, says(marked, other, 5)],
+    ] as const) {
+      writeFileSync(join(dir, "data", "sessions", `${session(n)}.jsonl`), text);
+    }
     const why = () => {
       const marks = checkOf(dir);
       return [child, other, older].map((run) => marks.ranFor(run, new Map()));
@@ -1016,6 +1026,18 @@ describe("what can't be told is withheld", () => {
     expect(checkOf(dir).sessionWithheld(session(1))).toBe("mark");
   });
 
+  test("a run with rows goes by them, whatever is left of the run they say it came from", () => {
+    const dir = scratch();
+    keepSomething(dir);
+    const [own, gone] = [mintRunId(), mintRunId()];
+    row(dir, own, "running", { session: session(1), parent: gone });
+    const stamp = logLine("run_stamp", { run: own, parent: gone }, AT);
+    log(dir, session(1), [stamp, logLine("user_message", { content: "hello" }, AT)]);
+    const marks = checkOf(dir);
+    expect([marks.why(own), marks.ranFor(own, new Map())]).toEqual([undefined, undefined]);
+    expect(marks.sessionWithheld(session(1))).toBeUndefined();
+  });
+
   test("nor is a transcript believed when the harness names a folder outside itself", () => {
     const dir = scratch();
     keepSomething(dir);
@@ -1096,6 +1118,57 @@ describe("what can't be told is withheld", () => {
       state.marksSeen = true;
     });
     expect(checkOf(dir, behind).ranFor(first, new Map())).toBe("mark");
+  });
+
+  test("a run is asked with what a transcript says started it, beside what the logs say of it", async () => {
+    const dir = scratch();
+    const marked = keepSomething(dir);
+    const [plain, noted, a, b] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    row(dir, plain, "running", { session: session(3) });
+    await touch(dir, session(2));
+    log(dir, session(2), [logLine("run_stamp", { run: noted }, AT)]);
+    // One that two started says the mark, whichever start is read first.
+    const twice = mintRunId();
+    const by = [noted, marked, noted].map((parent) => ({ run: twice, parent }));
+    log(
+      dir,
+      session(4),
+      by.map((each) => logLine("run_stamp", each, AT)),
+    );
+    // The line that started a conversation names its run, and that run is the marked one.
+    log(dir, session(5), [
+      logLine("run_stamp", { run: plain }, AT),
+      logLine("sub_agent_start", { childRunId: marked, childSessionId: session(6) }, AT),
+      logLine("sub_agent_start", { childRunId: mintRunId(), childSessionId: session(7) }, AT),
+    ]);
+    const marks = checkOf(dir);
+    expect(marks.ranFor(twice, new Map())).toBe("mark");
+    expect([6, 7].map((n) => marks.listRow(session(n), true))).toEqual(["mark", undefined]);
+    const started = (...by: readonly (readonly [string, string])[]) => marks.ranFor(a, new Map(by));
+    expect(started([a, plain])).toBeUndefined();
+    expect(started([a, marked])).toBe("mark");
+    expect(started([a, b], [b, marked])).toBe("mark");
+    // One on the way was in a conversation that used notes, wherever it is said to come from.
+    expect(started([a, noted], [noted, plain])).toBe("touched");
+    // Two that name only each other come from nowhere that can be found.
+    expect(started([a, b], [b, a])).toBe("undetermined");
+    // The same of a conversation's own transcript, when its log is not among those that were read.
+    const cut = { ...runStartersIn(scratch()), truncated: true };
+    const page = (parent: unknown, ...more: readonly unknown[]) => {
+      log(dir, session(3), [
+        logLine("run_stamp", { run: plain }, AT),
+        logLine("run_stamp", { run: a, ...(parent !== undefined ? { parent } : {}) }, AT),
+        ...more,
+      ]);
+      return checkOf(dir, { readStarters: () => cut }).sessionWithheld(session(3));
+    };
+    const said = { ...(logLine("user_message", { content: "hello" }, AT) as object), run: a };
+    for (const more of [[], [said]]) {
+      const pages = [undefined, plain, marked, 7].map((parent) => page(parent, ...more));
+      expect(pages).toEqual([undefined, undefined, "mark", "undetermined"]);
+    }
+    // No stamp says what started one that only another line names.
+    expect(page(plain, { ...said, run: b })).toBe("undetermined");
   });
 
   test("a run whose conversation is not known is found by its id and state alone", () => {
@@ -1522,7 +1595,7 @@ describe("where a touched sub-agent ran", () => {
       now: () => now,
       readStarters: (root) => {
         count.walks += 1;
-        const { starts, stamps, unread, truncated } = runStartersIn(root);
+        const { starts, stamps, ...rest } = runStartersIn(root);
         // Cut: nothing is said of who started the sub-agents, and each was carried on twice.
         const twice = kids.flatMap(({ session }) =>
           [mintRunId(), mintRunId()].map(
@@ -1532,8 +1605,7 @@ describe("where a touched sub-agent ran", () => {
         return {
           starts: new Counted(cut ? [] : starts),
           stamps: new Counted(cut ? twice : stamps),
-          unread,
-          truncated,
+          ...rest,
         };
       },
     };

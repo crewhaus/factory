@@ -22,9 +22,11 @@ import {
 } from "@crewhaus/session-store";
 import { openForReadSync, resolveContained } from "@crewhaus/tool-safety/fs";
 
-/** Which conversations used a person's profile: asked one id at a time. */
+/** Which conversations used a person's profile, and their runs: asked one id at a time. */
 export type TouchedSet = {
   readonly has: (session: string) => boolean;
+  /** Whether a run is of such a conversation. */
+  readonly ran: (run: string) => boolean;
   /** Whether there is any, or may be: false only when the records say there is none. */
   readonly any: boolean;
 };
@@ -167,10 +169,15 @@ export class HarnessRead {
           "people",
           "The record of which conversations used a person's profile could not be read whole, so every conversation here is treated as one that did.",
         );
-        this.touched = { has: () => true, any: true };
+        this.touched = { has: () => true, ran: () => true, any: true };
       } else {
         const named = new Set(read?.sessions);
-        this.touched = { has: (id) => named.has(id), any: named.size > 0 };
+        const runs = new Set(read?.runs);
+        this.touched = {
+          has: (id) => named.has(id),
+          ran: (run) => runs.has(run),
+          any: named.size > 0,
+        };
       }
     }
     return this.touched;

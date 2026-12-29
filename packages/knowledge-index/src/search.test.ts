@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
-import { symlinkSync } from "node:fs";
+import { chmodSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   HRN,
@@ -503,6 +503,8 @@ describe("a harness without an index", () => {
   test("beside one that has an index, both answer", async () => {
     const { find, home, harnesses, b } = await fleet();
     const unbuilt = "hrn_00000000000000d4";
+    // Without an index only names are searched, and this conversation's is one.
+    writeJson(b, join(".crewhaus", "sessions", `${SESS}.json`), { name: "refunds", target: "cli" });
     const answer = await find("refunds", {
       harnesses: [...harnesses, { hrn: unbuilt, dir: b, name: "refunds desk" }],
       hangarRoot: home,
@@ -591,6 +593,89 @@ describe("a store that moved since its index was built", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test("a finding is judged with the fact it quotes, whenever that one is marked", async () => {
+    const { find, a, idsA } = await fleet();
+    const findings = async () => {
+      const { items } = await find("type:suggestion corroborated", { canRead: (h) => h === HRN });
+      return items.map((hit) => hit.title.includes("Refunds over 500"));
+    };
+    await memories(a).remember("The lift is out of order");
+    expect(await findings()).toEqual([true]);
+    await memories(a).annotate(idsA.refunds, { category: "person" });
+    expect(await findings()).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "what could not be read is asked for again, and found once it can be",
+    async () => {
+      const { find, a } = await fleet();
+      const facts = join(a, ".crewhaus", "memories", "bot.jsonl");
+      const found = async () =>
+        (await find("type:fact manager", { canRead: (h) => h === HRN })).items.length;
+      const before = await found();
+      expect(before).toBeGreaterThan(0);
+      await memories(a).remember("The lift is out of order");
+      const { mode } = statSync(facts);
+      chmodSync(facts, 0o000);
+      try {
+        expect(await found()).toBe(0);
+      } finally {
+        chmodSync(facts, mode);
+      }
+      expect(await found()).toBe(before);
+    },
+  );
+});
+
+describe("a conversation's name", () => {
+  const [CHANNEL, UNKNOWN, OWN] = ["1", "2", "3"].map((n) => `sess_00000000000000d${n}`) as [
+    string,
+    string,
+    string,
+  ];
+  const [PEER, KIND, NAME] = ["whatsapp:1:15550100", marker("kind"), marker("name")];
+
+  test("of a channel conversation, or of one of no known kind, is content", async () => {
+    const { find, home, a } = await fleet();
+    for (const [id, target, name] of [
+      [CHANNEL, "channel", PEER],
+      [UNKNOWN, KIND, NAME],
+      [OWN, "cli", "quarterly"],
+    ] as const) {
+      const record = {
+        id,
+        name,
+        target,
+        updatedAt: `Nov 1 2026 00:00:00 GMT (${marker("beside")})`,
+      };
+      writeJson(a, join(".crewhaus", "sessions", `${id}.json`), record);
+    }
+    await buildShard({ hangarRoot: home, hrn: HRN, harnessDir: a, now });
+    const shown = async (canReadContent: () => boolean) => {
+      const out: unknown[] = [];
+      for (const id of [CHANNEL, UNKNOWN, OWN]) {
+        const { items } = await find(`type:session ${id}`, { canReadContent });
+        out.push(...items.map(({ title }) => title));
+      }
+      return out;
+    };
+    expect(await shown(none)).toEqual(["session", "session", "quarterly"]);
+    expect(await shown(all)).toEqual([PEER, NAME, "quarterly"]);
+    // A time is one and nothing else.
+    for (const id of [CHANNEL, UNKNOWN, OWN]) {
+      const { items } = await find(`type:session ${id}`, { canReadContent: none });
+      expect(items.map((hit) => hit.updatedAt)).toEqual(["2026-11-01T00:00:00.000Z"]);
+    }
+    // Nor is it found, counted or offered as a filter by a word of either.
+    for (const q of ["15550100", NAME, KIND]) {
+      const answer = await find(q, { canReadContent: none });
+      const said = JSON.stringify([answer.items, answer.facets]).includes(KIND);
+      expect([q, answer.total, said]).toEqual([q, 0, false]);
+    }
+    const found = (await find("15550100")).items.map((hit) => hit.ref);
+    expect(found).toEqual([`${HRN}/session/${CHANNEL}`]);
   });
 });
 

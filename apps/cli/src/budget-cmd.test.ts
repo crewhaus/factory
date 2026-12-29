@@ -25,6 +25,7 @@ import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/contr
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
 import {
   optimizeEvalPeriodMeter,
@@ -78,12 +79,14 @@ function setup(budget: string | undefined) {
     HOME: hangarRoot,
   };
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runBudgetCommand(argv, {
-      env: { ...env, ...extra },
-      cwd: dir,
-      now: () => NOW,
-      control: () => service,
-    });
+    atDispatch(["budget", ...argv], { ...env, ...extra }, () =>
+      runBudgetCommand(argv, {
+        env: { ...env, ...extra },
+        cwd: dir,
+        now: () => NOW,
+        control: () => service,
+      }),
+    );
   return { dir, run };
 }
 

@@ -30,7 +30,7 @@ import {
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
-import { startedFolder } from "./session/harness-folder";
+import { ownFolders, startedFolder } from "./session/harness-folder";
 import { runCreationJob } from "./session/jobs";
 import {
   type HarnessChecks,
@@ -41,13 +41,17 @@ import {
   pathReconcilers,
   resume,
 } from "./session/resume";
-import { answerQuestion, cancelSession, leaveOut, uploadToTray } from "./session/steps";
+import { addToTray, answerQuestion, cancelSession, leaveOut, uploadToTray } from "./session/steps";
 import {
+  type ResourceRow,
+  type SessionError,
   openSession,
   readResources,
   readSession,
   recordResource,
+  sessionPaths,
   transition,
+  writeExcerpts,
 } from "./session/store";
 import { sessionSummary, sessionView } from "./view";
 import { windowsTakesName } from "./windows-name";
@@ -298,6 +302,51 @@ describe("a folder that cannot be used", () => {
     rmSync(first, { recursive: true });
     expect(kept()).toEqual([]);
   }, 20_000);
+
+  test("that a stop left never keeps a later cleanup from the harness, wherever it was made", async () => {
+    const s = setup("about-to-then-edited");
+    const base = temp("about-to-then-edited-in");
+    const [first, second] = [join(base, "first"), join(base, "second")];
+    await s.stopAt("harness-dir:created", { dir: first });
+    mkdirSync(first);
+    expect(await s.said({ dir: second })).toEqual(["made", second]);
+    writeFileSync(join(second, "crewhaus.yaml"), "name: mine\n");
+    await s.clean("second");
+    expect([existsSync(second), s.registry.list().length]).toEqual([true, 1]);
+    // Once the person's edit is gone, what the first cleanup had to leave goes too.
+    rmSync(join(second, "crewhaus.yaml"));
+    await s.clean("second");
+    expect([existsSync(second), s.registry.list(), existsSync(first)]).toEqual([false, [], true]);
+  }, 20_000);
+
+  test("that a stop left gives its name to no harness made inside it, and is named once", async () => {
+    const s = setup("about-to-around");
+    const outer = join(temp("about-to-around-in"), "outer");
+    const inner = join(outer, "inner");
+    await s.stopAt("harness-dir:created", { dir: outer });
+    mkdirSync(outer);
+    expect(await s.said({ dir: inner })).toEqual(["made", inner]);
+    const names = new Set(cleanupPlan(s.root, s.crs).map((item) => item.confirmName));
+    expect([...names]).toEqual(["inner"]);
+    const done = await s.clean("inner");
+    expect(done.kept.map((k) => [k.item.path, k.why])).toEqual([[outer, MAY_BE_YOURS]]);
+    expect([existsSync(inner), s.registry.list(), readdirSync(outer)]).toEqual([false, [], []]);
+  }, 20_000);
+
+  test("that this setup used although it was only about to make it loses its records alone", async () => {
+    const s = setup("about-to-used");
+    const dir = join(temp("about-to-used-in"), "helper");
+    await s.stopAt("harness-dir:created", { dir });
+    mkdirSync(dir);
+    const rows: ResourceRow[] = [
+      ...readResources(s.root, s.crs),
+      { kind: "spec-file", path: join(dir, "crewhaus.yaml"), state: "finished", at: "x" },
+    ];
+    // Nobody can say who made it, so it is a person's own and never this setup's to remove.
+    expect(ownFolders(rows)).toEqual([dir]);
+    const made = rows.map((r) => (r.kind === "harness-dir" ? { ...r, state: "finished" } : r));
+    expect(ownFolders(made as ResourceRow[])).toEqual([]);
+  });
 
   test("that a stop left as the only thing the setup may have made is named, with nothing to remove", async () => {
     const s = setup("only-that");
@@ -661,6 +710,22 @@ describe("what CrewHaus kept in the folder", () => {
     expect(cleanupPlan(s.root, s.crs)).toEqual([]);
   });
 
+  test("a person's own folder, which a stopped try was about to make again, is named once", async () => {
+    const s = setup("raced-kept");
+    const dir = join(temp("raced-kept-in"), "helper");
+    mkdirSync(dir);
+    expect(await s.said({ dir })).toEqual(["made", dir]);
+    await receipt(dir, "run.start", "cmd_01m9d71tf97bs89yc8be9e9zsg");
+    // The spec's row says it is theirs; the folder's own row stopped before it said anything.
+    recordResource(s.root, s.crs, { kind: "harness-dir", path: dir, state: "created" });
+    const once = (kept: ReturnType<typeof cleanupKept>) =>
+      expect(
+        kept.filter((k) => k.item.kind === "harness-dir").map((k) => [k.item.path, k.why]),
+      ).toEqual([[dir, "it holds this harness's history"]]);
+    once(cleanupKept(s.root, s.crs));
+    once((await s.clean("helper")).kept);
+  }, 20_000);
+
   test("a receipt of another kind keeps a folder the setup made", async () => {
     const s = setup("other-receipt");
     const dir = join(temp("other-receipt-in"), "helper");
@@ -721,6 +786,75 @@ describe("what CrewHaus kept in the folder", () => {
     expect(done.kept.map((k) => [k.item.kind, k.why])).toEqual([
       ["harness-dir", "it holds this harness's history"],
     ]);
+  });
+});
+
+/** What the setup keeps for itself, by the name of the file that holds it. */
+const KEPT_FILES = ["sources", "excerpts", "resources"] as const;
+
+describe("what the setup keeps, when it cannot be read", () => {
+  const link = { kind: "url", url: "https://docs.example.com/a" } as const;
+  const CANNOT = "What this setup keeps cannot be read now.";
+  /** Put a folder where the file is: nobody can read that, whoever runs this. */
+  const inItsPlace = (path: string) => {
+    rmSync(path, { force: true });
+    mkdirSync(path);
+  };
+  for (const [how, spoil] of [
+    ["is a folder", inItsPlace],
+    ["is closed", (path: string) => closeFolder(path)],
+  ] as const) {
+    const run = how === "is closed" ? asPerson : test;
+    run(
+      `is never taken for nothing, and stays as it is: a file that ${how}`,
+      async () => {
+        for (const name of KEPT_FILES) {
+          const s = setup(`kept-${name}`);
+          const first = addToTray(s.root, s.crs, link);
+          writeExcerpts(s.root, s.crs, []);
+          const dir = join(temp(`kept-${name}-in`), "helper");
+          await s.stopAt("harness-dir:finished", { dir });
+          const path = sessionPaths(s.root, s.crs)[name];
+          const bytes = readFileSync(path, "utf8");
+          spoil(path);
+          const refused = { code: "unavailable", message: CANNOT };
+          const code = (run: () => unknown) => {
+            try {
+              run();
+              return "nothing said";
+            } catch (err) {
+              return { code: (err as SessionError).code, message: (err as Error).message };
+            }
+          };
+          expect([name, code(() => s.view())]).toEqual([name, refused]);
+          if (name === "sources") {
+            const other = { kind: "url", url: "https://docs.example.com/b" } as const;
+            expect(code(() => addToTray(s.root, s.crs, other))).toEqual(refused);
+            expect(code(() => leaveOut(s.root, s.crs, first.id))).toEqual(refused);
+          }
+          await expect(s.generate({ dir })).rejects.toMatchObject(refused);
+          if (name === "resources") {
+            await expect(cleanup(s.root, s.crs, [], { confirm: true })).rejects.toMatchObject(
+              refused,
+            );
+          }
+          if (how === "is closed") {
+            chmodSync(path, 0o600);
+            expect([name, readFileSync(path, "utf8")]).toEqual([name, bytes]);
+          } else expect(readdirSync(path)).toEqual([]);
+        }
+      },
+      20_000,
+    );
+  }
+
+  test("damaged text is not read as an empty tray either", () => {
+    const s = setup("kept-damaged");
+    addToTray(s.root, s.crs, link);
+    const { sources } = sessionPaths(s.root, s.crs);
+    writeFileSync(sources, "[{");
+    expect(() => s.view()).toThrow(CANNOT);
+    expect(readFileSync(sources, "utf8")).toBe("[{");
   });
 });
 

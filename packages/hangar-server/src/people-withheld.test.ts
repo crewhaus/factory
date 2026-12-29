@@ -54,7 +54,7 @@ describe("legacy session routes", () => {
       expect(list.status).toBe(200);
       const rows = list.body["sessions"] as Record<string, unknown>[];
       const touched = rows.find((row) => row["id"] === TOUCHED);
-      expect(touched).toEqual(expect.objectContaining({ name: "", model: "", withheld: "people" }));
+      expect(touched).toEqual(expect.objectContaining({ name: "", model: "", hidden: ["people"] }));
       expect(JSON.stringify(list.body)).not.toContain("dinner plans");
       expect(rows.find((row) => row["id"] === PLAIN)?.["name"]).toBe("plain chat");
 
@@ -112,7 +112,7 @@ describe("legacy session routes", () => {
       expect(list.status).toBe(200);
       const rows = list.body["sessions"] as Record<string, unknown>[];
       expect(rows.find((row) => row["id"] === PLAIN)).toEqual(
-        expect.objectContaining({ name: "", withheld: "people" }),
+        expect.objectContaining({ name: "", hidden: ["people"] }),
       );
       expect(String(list.body["note"])).toContain("couldn't be checked");
       expect(JSON.stringify(list.body)).not.toContain("plain chat");

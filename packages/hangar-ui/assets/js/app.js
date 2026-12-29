@@ -14,6 +14,7 @@
  */
 
 import { ApiError, onUnauthorized } from "./api.js";
+import { onAsk, personNow, readAssistant, refOfPage } from "./assistant/ask.js";
 import { clear, el } from "./dom.js";
 import { bindingSheet, globalKey, inboxOn, initialKeyState, keyShape } from "./keys.js";
 import { createNavigator } from "./navigation.js";
@@ -126,7 +127,8 @@ function dispatch(route) {
  *
  * Escape closes an open tooltip first and claims nothing else, so a tooltip
  * inside a dialog never takes the dialog with it. An Escape nothing else
- * claimed, with no dialog open, closes the inspector beside the page.
+ * claimed, with no dialog open, closes the inspector or the assistant beside
+ * the page.
  */
 function installKeyboard() {
   document.addEventListener("keydown", (event) => {
@@ -147,15 +149,44 @@ function installKeyboard() {
       event.key === "Escape" &&
       !claimed &&
       !event.defaultPrevented &&
-      document.querySelector("dialog[open]") === null &&
-      document.querySelector("#view > aside.inspector") !== null
+      document.querySelector("dialog[open]") === null
     ) {
-      event.preventDefault();
-      void guardedImport(() => import("./inspect/panel.js")).then((panel) =>
-        panel?.closeInspector(),
-      );
+      if (document.querySelector("#view > aside.inspector") !== null) {
+        event.preventDefault();
+        void guardedImport(() => import("./inspect/panel.js")).then((panel) =>
+          panel?.closeInspector(),
+        );
+      } else if (document.querySelector("body > aside.assistant") !== null) {
+        event.preventDefault();
+        closeAssistant();
+      }
     }
   });
+}
+
+/** Open the assistant about an object: its panel loads the first time. */
+function openAssistant(opts) {
+  void guardedImport(() => import("./assistant/panel.js")).then((panel) =>
+    panel?.openAssistant(opts),
+  );
+}
+
+/** Close the assistant's panel, when it was ever opened. */
+function closeAssistant() {
+  if (document.querySelector("[data-assistant]") === null) return;
+  void guardedImport(() => import("./assistant/panel.js")).then((panel) => panel?.closeAssistant());
+}
+
+/**
+ * Who is signed in now, each time this tab signed in, whichever way: what it keeps of another
+ * person's conversation is dropped, and a panel that was open for them closes.
+ */
+async function meetPerson() {
+  void readAssistant();
+  const person = await personNow();
+  if (document.querySelector("[data-assistant]") === null) return;
+  const panel = await guardedImport(() => import("./assistant/panel.js"));
+  panel?.keepAssistantFor(person);
 }
 
 function openOverlay() {
@@ -163,6 +194,9 @@ function openOverlay() {
   keyState = { ...keyState, omniboxOpen: true, sheetOpen: false };
   drawSheet();
   omnibox = openOmnibox({
+    // What the menu can ask the assistant about: the object the page shows, or nothing.
+    about: refOfPage(window.location.hash),
+    onAsk: (ref, question) => openAssistant({ ref, question }),
     onClose: () => {
       omnibox = null;
       keyState = { ...keyState, omniboxOpen: false };
@@ -253,6 +287,7 @@ async function boot() {
   // was missing returned nothing). A view whose own load was refused, or a run
   // stream that ended with its session, is drawn again; neither holds a draft.
   const resume = () => {
+    void meetPerson();
     if (document.hidden !== true) notifications.start();
     loadNavCounts();
     notifications.refresh();
@@ -278,6 +313,8 @@ async function boot() {
   // Several requests can answer 401 at once; they all wait on one attempt.
   let reauth = null;
   const start = () => {
+    onAsk((opts) => openAssistant(opts));
+    void meetPerson();
     renderShell(appRoot, {
       openOverlay: () => openOverlay(),
       openSheet: () => openSheet(),

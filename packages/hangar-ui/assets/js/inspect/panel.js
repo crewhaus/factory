@@ -12,6 +12,8 @@
  *   and focus returning to what opened it; under the narrow breakpoint a
  *   full-screen dialog, which keeps focus inside while it is open. Opening or
  *   closing it never draws the page again.
+ * - It and the assistant's panel take the same place: opening one closes the other. "Ask
+ *   about this" in its head opens the assistant about the same object.
  * - The heading names the object: its kind and id, then what Home says about it
  *   once that arrives, on both widths.
  * - Tabs: Summary (what Home says about it, its state in words, its revision),
@@ -28,9 +30,11 @@
  * The DOM is built with `el` only; nothing runs at import.
  */
 
+import { askSlot } from "../assistant/ask.js";
 import { el } from "../dom.js";
 import { hrefHarness, hrefInspect, refShape, withInspect, withoutInspect } from "../router.js";
 import { openDialog } from "../ui/dialog.js";
+import { takeSide } from "../ui/side.js";
 import { call, discover } from "../v1.js";
 import { equivalentsFor } from "./equivalents.js";
 import { answerWords, candidateLinks, harnessOfRef, inspectKind } from "./kinds.js";
@@ -144,6 +148,8 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
   if (open !== null) open.close({ replaced: true });
   const ref = refOf(refText);
   if (ref === null) return null;
+  // The assistant and the inspector share the place beside the page: one closes the other.
+  const release = takeSide("inspector", () => closeInspector());
   const kind = inspectKind(ref.kind);
   const noun = kind?.noun ?? "Object";
   const canonical = `${ref.scope}/${ref.kind}/${ref.id}`;
@@ -175,7 +181,8 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     });
   });
   const narrow = typeof window !== "undefined" && window.matchMedia?.(NARROW).matches === true;
-  const returnTo = opener instanceof HTMLElement ? opener : document.activeElement;
+  const returnTo =
+    opener instanceof HTMLElement && opener.isConnected ? opener : document.activeElement;
   let closed = false;
   let quiet = false;
   // This inspector's handle: `open` while it is the one on screen.
@@ -184,6 +191,7 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     if (closed) return;
     closed = true;
     tabAbort?.abort();
+    release();
     if (open === me) open = null;
     if (!quiet && typeof onClose === "function") onClose();
   };
@@ -198,6 +206,7 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
       initialFocus: "heading",
       returnFocus: returnTo,
       actions: [
+        askSlot(canonical),
         el("button", {
           class: "btn",
           type: "button",
@@ -223,7 +232,14 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     const panel = el(
       "aside",
       { class: "inspector card", "aria-labelledby": titleId, dataset: { inspector: ref.kind } },
-      [el("div", { class: "inspector-head" }, [heading, closeBtn]), tabs.node, content],
+      [
+        el("div", { class: "inspector-head" }, [
+          heading,
+          el("div", { class: "inspector-head-actions" }, [askSlot(canonical), closeBtn]),
+        ]),
+        tabs.node,
+        content,
+      ],
     );
     node = panel;
     // Escape from the page closes it too: the app's one key layer calls closeInspector.

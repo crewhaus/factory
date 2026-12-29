@@ -1074,6 +1074,51 @@ export const CREATION_STEP_MACHINE = {
   },
 } as const;
 
+/**
+ * One rehearsal of a build: it runs once, and how it ended stands. Only `completed` counts
+ * for an activation; `skipped` is a build whose shape cannot be rehearsed.
+ */
+export const REHEARSAL_MACHINE = {
+  states: ["running", "completed", "failed", "skipped", "cancelled"],
+  entry: ["running"],
+  terminal: ["completed", "failed", "skipped", "cancelled"],
+  transitions: {
+    running: ["completed", "failed", "skipped", "cancelled"],
+    completed: [],
+    failed: [],
+    skipped: [],
+    cancelled: [],
+  },
+  recoveryOwner: {
+    running: "operator",
+    completed: "none",
+    failed: "none",
+    skipped: "none",
+    cancelled: "none",
+  },
+} as const;
+
+/** Why a rehearsal failed, or was skipped. */
+export const REHEARSAL_REASONS = [
+  "model",
+  "credentials",
+  "budget",
+  "timeout",
+  "blocked",
+  "interrupted",
+  "error",
+  "rehearsal-unsupported",
+] as const;
+export type RehearsalReason = (typeof REHEARSAL_REASONS)[number];
+
+/** The shapes a rehearsal can run: those whose agent is one conversation loop. */
+export const REHEARSABLE_SHAPES = ["cli", "channel", "managed", "research", "batch"] as const;
+export type RehearsableShape = (typeof REHEARSABLE_SHAPES)[number];
+
+/** Whether a rehearsal may run code: not at all, in the sandbox, or on this computer. */
+export const REHEARSAL_CODE = ["none", "sandbox", "host"] as const;
+export type RehearsalCode = (typeof REHEARSAL_CODE)[number];
+
 /** A session's lifecycle. `ready` and `activated` arrive with build and rehearse. */
 export const CREATION_SESSION_MACHINE = {
   states: [...CREATION_SESSION_STATES],
@@ -1928,8 +1973,11 @@ export const CREATION_MODULE = {
     { prefix: "src", grammar: "ulid" },
     // One source in a creation session's tray. Its path or link is never in an id.
     { prefix: "csrc", grammar: "ulid" },
+    // One rehearsal of a build.
+    { prefix: "rh", grammar: "ulid" },
   ],
   refKinds: [
+    { kind: "rehearsal", scope: "harness", ids: [{ prefix: "rh", grammar: "ulid" }] },
     { kind: "source", scope: "harness", ids: [{ prefix: "src", grammar: "ulid" }] },
     // One block of Home's own settings that its owner sets, by the block's name.
     { kind: "settings", scope: "home", ids: [{ pattern: "model" }, { pattern: "ingress" }] },
@@ -1939,6 +1987,7 @@ export const CREATION_MODULE = {
     connection: CONNECTION_MACHINE,
     creationStep: CREATION_STEP_MACHINE,
     creationSession: CREATION_SESSION_MACHINE,
+    rehearsal: REHEARSAL_MACHINE,
   },
   commandKinds: [...PROJECT_COMMAND_KINDS, ...CREATION_COMMAND_KINDS],
   permissions: [],

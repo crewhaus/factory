@@ -119,6 +119,11 @@ const CONSUMERS: readonly Row[] = [
     calls: 1,
     why: "Makes sure a key exists before a fact is marked personal; no digest is made here.",
   },
+  {
+    file: "apps/cli/src/rehearse-cmd.ts",
+    calls: 1,
+    why: "Who asked for the work a rehearsal does, in the copy it runs in and nowhere else.",
+  },
 ];
 
 /** Comments and string contents blanked, so prose and messages never read as a call. */

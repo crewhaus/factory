@@ -141,6 +141,7 @@ describe("the inventory is the dispatch", () => {
       "notify",
       "people",
       "project",
+      "rehearse",
       "repo",
       "runs",
       "work",
@@ -271,7 +272,7 @@ describe("every flag list answers --help", () => {
     // show, history and extend; workspace is list and show; repo is nine and project seven;
     // notify is status, test and
     // digest; people gained grant, grants, revoke and manifest; github is six; create is
-    // fifteen; hangar gained expose.
+    // fifteen; hangar gained expose; rehearse is run, list and show.
     expect(asked).toBe(
       2 *
         (13 +
@@ -296,9 +297,10 @@ describe("every flag list answers --help", () => {
           7 +
           4 +
           6 +
-          15),
+          15 +
+          3),
     );
-  }, 30_000); // twenty-three modules' imports and 336 calls; slow on a loaded runner
+  }, 30_000); // twenty-four modules' imports and 342 calls; slow on a loaded runner
 });
 
 describe("family parsers take their flags from CLI_FAMILY", () => {

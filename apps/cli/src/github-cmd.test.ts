@@ -14,6 +14,7 @@ import {
   timeOf,
 } from "../../../packages/github-app/src/test-helpers";
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runGithubCommand } from "./github-cmd";
 
@@ -220,9 +221,12 @@ describe("crewhaus github", () => {
 
   test("an agent's tool cannot run the writes", async () => {
     for (const argv of [["sync", "con_x"], ["refresh"], ["disconnect", "con_x"]]) {
-      const out = await runGithubCommand(argv, { env: env({ [AGENT_TOOL_ENV]: "1" }) });
-      expect(out.exitCode).not.toBe(0);
-      expect(out.lines.join("\n")).toContain("a person does this");
+      const started = env({ [AGENT_TOOL_ENV]: "1" });
+      const out = await atDispatch(["github", ...argv], started, () =>
+        runGithubCommand(argv, { env: started }),
+      );
+      expect([argv[0], out.exitCode]).toEqual([argv[0], EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines.join("\n")).toContain("started by an agent's tool");
     }
   });
 

@@ -15,12 +15,11 @@
  * - `exports.list` names the archives Home wrote for a harness; nothing is opened.
  *
  * Home's own reads (`home.status`, `home.spend`, `home.harnessAccess`) are in
- * `./home-reads.ts`.
+ * `./home-reads.ts`, and the assistant (`assistant.*`) in `./assistant.ts`.
  *
  * Every answer passes the router's one masker, like every other answer.
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { hostname } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { EXPORT_FORMATS, type ExportFormat } from "@crewhaus/control-contract";
 import { outcomeOf } from "@crewhaus/control-service";
@@ -35,9 +34,11 @@ import { maskSpecYaml } from "../mask";
 import { resolveContained, resolveInside } from "../safety";
 import { reachableSessionRoot } from "../sessions";
 import type { HomeAreaRuntime } from "./areas";
+import { ASSISTANT_HANDLERS } from "./assistant";
 import type { RefResolver, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { homeHarnessAccess, homeSpend, homeStatus } from "./home-reads";
+import { HOME_COMPUTER, hostNameFor } from "./host-name";
 import { hrefOf } from "./meta";
 import { harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, submitCommand } from "./submit";
@@ -98,7 +99,7 @@ const exportSpec: V1Handler = async (ctx) => {
       contentType: "application/yaml",
       text: `${SPEC_EXPORT_HEADER}\n${maskSpecYaml(read.text)}`,
       note: seesHostPaths(ctx, entry.id)
-        ? `On ${hostname()} the file is ${join(dir, SPEC_FILE)}`
+        ? `On ${hostNameFor(ctx.access) ?? HOME_COMPUTER} the file is ${join(dir, SPEC_FILE)}`
         : null,
     },
     scrubDir: dir,
@@ -322,7 +323,7 @@ const listExports: V1Handler = async (ctx) => {
       note:
         rows.length === 0
           ? "No archives yet. Export the harness to write one on Home's computer."
-          : `Saved on ${hostname()} in ${where}. Copy them from there.`,
+          : `Saved on ${hostNameFor(ctx.access) ?? HOME_COMPUTER} in ${where}. Copy them from there.`,
     },
   };
 };
@@ -409,6 +410,7 @@ export const HOME_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "home.status": homeStatus,
   "home.spend": homeSpend,
   "home.harnessAccess": homeHarnessAccess,
+  ...ASSISTANT_HANDLERS,
 };
 
 export const HOME_HOME: HomeAreaRuntime = {

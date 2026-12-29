@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContinuityStore, moveToTrash } from "@crewhaus/continuity-store";
@@ -429,5 +430,28 @@ describe("runDreamPhase1 — a conversation that used a person's profile is neve
     expect(report.counts.sessionsIndexed).toBe(EXPECTED_FIRST_RUN.sessionsIndexed);
     expect(existsSync(join(tmp, "sessions-index", `${touched}.json`))).toBe(false);
     expect(existsSync(join(tmp, "sessions-index", `${SESS_A}.json`))).toBe(true);
+  });
+});
+
+describe("runDreamPhase1 — a conversation whose log was let go of and begun again", () => {
+  test("keeps what its summary says of its runs", async () => {
+    const stores = await seedFixture();
+    const id = "sess_00000000000000c4";
+    const runs = [{ run: "run_00000000000000a1", parent: "run_00000000000000a2" }];
+    const index = join(tmp, "sessions-index");
+    mkdirSync(index, { recursive: true });
+    const path = join(index, `${id}.json`);
+    writeFileSync(path, JSON.stringify({ sessionId: id, outcome: "done", runs }));
+    await utimes(path, 0, 0);
+    writeSessionLog(id, [{ kind: "user_feedback", payload: { rating: { thumbs: "up" } } }]);
+    const report = await runDreamPhase1({
+      specName: "bot",
+      crewhausDir: tmp,
+      ...stores,
+      now: fixedNow,
+    });
+    expect(report.counts.sessionsIndexed).toBe(EXPECTED_FIRST_RUN.sessionsIndexed + 1);
+    const saved = JSON.parse(readFileSync(path, "utf8")) as { runs: unknown; ratings: unknown };
+    expect([saved.runs, saved.ratings]).toEqual([runs, { positive: 1, negative: 0 }]);
   });
 });
