@@ -281,6 +281,38 @@ describe("crewhaus spec", () => {
     }
   }, 120_000);
 
+  test("a protected bar is loosened by the owner, with a list of who may approve or with none, and by nobody else", async () => {
+    const home = await governedHome(ME);
+    const member = linkMember(home.hangarRoot, RAE, home.owner);
+    const bar = (threshold: string) =>
+      `${SPEC}evaluation:\n  protected: true\n  threshold: ${threshold}\n  grader: { type: llm_judge, criteria: right }\n`;
+    for (const governed of [false, true]) {
+      const w = world(home.hangarRoot);
+      if (governed) {
+        const members = [{ principal: member, decide: "maintainer" }];
+        project(w.harness, home.owner, members, home.hangarRoot);
+      }
+      writeFileSync(join(w.harness, "lower.yaml"), bar("0.5"));
+      for (const change of [
+        ["set", "evaluation.threshold", "0.5"],
+        ["replace", "lower.yaml"],
+      ]) {
+        writeFileSync(w.path, bar("0.8"));
+        const argv = [...change, "--expect", await revOf(w), "--confirm-name", "helper"];
+        const refused = await w.run(argv, { as: RAE });
+        expect([governed, change[0], refused.exitCode]).toEqual([
+          governed,
+          change[0],
+          EXIT_FOR_ERROR.forbidden,
+        ]);
+        expect(w.text()).toBe(bar("0.8"));
+        const owner = await w.run(argv);
+        expect([governed, change[0], owner.lines[0]]).toEqual([governed, change[0], "Saved."]);
+        expect(w.text()).toContain("threshold: 0.5");
+      }
+    }
+  }, 60_000); // eight commands, each through the spec's own checks
+
   test("no change runs under an agent's tool; the reads do", async () => {
     const w = world();
     const rev = await revOf(w);

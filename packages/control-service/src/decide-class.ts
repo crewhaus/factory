@@ -9,9 +9,12 @@
  *   nothing here.
  * - Where no list exists, only Home's owner decides.
  * - A list that cannot be read decides nothing.
+ *
+ * Who owns a Home, for whoever asks where no list exists, is {@link homeOwnership}'s answer.
  */
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { type AccessSnapshotRead, loadAccessSnapshot } from "@crewhaus/access-control";
 import { memberMayDecide } from "@crewhaus/control-contract";
 import type { ApproverRead } from "@crewhaus/control-records";
 import type { ApprovalPrincipal } from "@crewhaus/session-store";
@@ -56,6 +59,41 @@ export function mayDecideAtClass(input: DecideAtClassInput): boolean {
     return owner !== undefined && owner === who.principal;
   }
   return false;
+}
+
+/** What a Home's access records say, or that they cannot be read. */
+export type HomeRecordsRead = AccessSnapshotRead | "unreadable";
+
+/** A Hangar root's access records; whatever stops the read is `"unreadable"`. */
+export function readHomeRecords(hangarRoot: string): HomeRecordsRead {
+  try {
+    return loadAccessSnapshot(homeRootOf(hangarRoot));
+  } catch {
+    return "unreadable";
+  }
+}
+
+/**
+ * Whether the person asking owns the Home, by its own access records. `principal` is who
+ * those records say they are, `undefined` for a caller they do not name.
+ *
+ * - An owner on record is the owner, and nobody else is.
+ * - While none is on record, the Home belongs to its local user, whom no principal names: a
+ *   person the records name is never the owner by this.
+ * - Records that cannot be read say nothing about anybody.
+ *
+ * First consumers: the CLI's `homeOwnerCheck`, an owner's approval of settings, and an
+ * owner-class decision on a harness with no list of who may approve.
+ */
+export function homeOwnership(
+  records: HomeRecordsRead,
+  principal: string | undefined,
+): "owner" | "not-owner" | "unreadable" {
+  if (records === "unreadable" || records.state === "unreadable") return "unreadable";
+  const owner = records.state === "present" ? records.snapshot.owner : undefined;
+  const owns =
+    owner === undefined || owner === null ? principal === undefined : principal === owner;
+  return owns ? "owner" : "not-owner";
 }
 
 /** A Home root as the approver lists name it: its real path, or the path resolved. */

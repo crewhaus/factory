@@ -19,7 +19,14 @@ import {
 import { createFileBackedRegistry, readHeldOutUses } from "@crewhaus/dataset-registry";
 import { specRevision } from "@crewhaus/ir/policy";
 import { _setLedgerSeamsForTest } from "../../control-records/src/ledger";
-import { adoptChange, createChange, datasetRevision, declineChange, rollbackChange } from "./adopt";
+import {
+  adoptChange,
+  createChange,
+  datasetRevision,
+  declineChange,
+  rollbackChange,
+  rollbackClassOf,
+} from "./adopt";
 import { type CheckRunners, checkChange, planCheck, promotionCheck } from "./check";
 import { readAdoptionDecision, spendDecision } from "./decision";
 import { changesLedger, readChange } from "./store";
@@ -543,6 +550,7 @@ describe("rolling back", () => {
       chg: row.id,
       expect: row.adoption?.revision as string,
       actor: ACTOR,
+      mayDecide: () => true,
       now,
     });
     if (!out.ok) throw new Error(out.reason);
@@ -559,6 +567,7 @@ describe("rolling back", () => {
       chg: row.id,
       expect: row.adoption?.revision as string,
       actor: ACTOR,
+      mayDecide: () => true,
       now,
     });
     expect(out.ok).toBe(false);
@@ -663,6 +672,7 @@ describe("a change's content is bound to its record", () => {
           chg: row.id,
           expect: readChange(dir, row.id)?.adoption?.revision as string,
           actor: ACTOR,
+          mayDecide: () => true,
           now,
         });
       expect(await undo()).toMatchObject({ ok: false, code: "write-failed" });
@@ -798,6 +808,7 @@ describe("a change's content is bound to its record", () => {
       chg: row.id,
       expect: adopted.row.adoption?.revision as string,
       actor: ACTOR,
+      mayDecide: () => true,
       now,
     });
     expect(out.ok).toBe(false);
@@ -1415,6 +1426,97 @@ describe("who may decide is asked again right before the first write", () => {
     expect(readChange(dir, row.id)?.state).toBe("adopted");
     expect((await rollbackChange({ ...back, mayDecide: () => true })).ok).toBe(true);
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toBe(SPEC);
+  });
+
+  const BAR = `${SPEC}evaluation:
+  protected: true
+  threshold: 0.8
+  grader: { type: llm_judge, criteria: kind }
+`;
+  const PROTECTED = `${GRADERS}criteria:
+  - id: tone
+    title: Kind
+    measured_by: [exact]
+    protected: true
+    mode: observe
+`;
+  /** An adopted change from `base` to `candidate`, its candidate in place. */
+  async function inPlace(kind: "spec" | "graders", base: string, candidate: string) {
+    const dir = await harness();
+    const file = join(dir, kind === "spec" ? "crewhaus.yaml" : join("eval", "graders.yaml"));
+    writeFileSync(file, base);
+    const created = await createChange({
+      harnessDir: dir,
+      kind,
+      source: "manual",
+      spec: "crewhaus.yaml",
+      graders: "eval/graders.yaml",
+      dataset: "registry:cases",
+      baseText: base,
+      candidateText: candidate,
+      actor: ACTOR,
+      now,
+      adopted: {},
+    });
+    if (!created.ok) throw new Error(created.reason);
+    writeFileSync(file, candidate);
+    return { dir, row: created.row, file };
+  }
+
+  for (const [what, kind, base, candidate, needed] of [
+    ["raised a protected threshold", "spec", BAR, BAR.replace("0.8", "0.9"), "owner"],
+    [
+      "tightened a protected criterion",
+      "graders",
+      PROTECTED,
+      PROTECTED.replace("    mode: observe\n", ""),
+      "owner",
+    ],
+    [
+      "lowered the budget",
+      "spec",
+      `${SPEC}budget:\n  usd: 5\n`,
+      `${SPEC}budget:\n  usd: 1\n`,
+      "owner",
+    ],
+    ["reworded the prompt", "spec", BAR, BAR.replace("Help", "Kindly help"), "maintainer"],
+  ] as const) {
+    test(`undoing a change that ${what} asks for the ${needed}, and refused, nothing is written`, async () => {
+      const { dir, row, file } = await inPlace(kind, base, candidate);
+      expect(await rollbackClassOf(dir, row)).toBe(needed);
+      const asked: string[] = [];
+      const undo = (allow: boolean) =>
+        rollbackChange({
+          harnessDir: dir,
+          chg: row.id,
+          expect: row.adoption?.revision as string,
+          actor: ACTOR,
+          mayDecide: (each) => {
+            asked.push(each);
+            return allow;
+          },
+          now,
+        });
+      expect(await undo(false)).toMatchObject({ ok: false, code: "not-authorized" });
+      expect(asked).toEqual([needed]);
+      expect(readFileSync(file, "utf8")).toBe(candidate);
+      expect(readChange(dir, row.id)).toEqual(row);
+      expect((await undo(true)).ok).toBe(true);
+      expect(readFileSync(file, "utf8")).toBe(base);
+    });
+  }
+
+  test("content that is not what the change recorded needs the owner", async () => {
+    const at = (dir: string, chg: string, name: string) =>
+      join(dir, ".crewhaus", "proposals", chg, name);
+    const words = [SPEC, CANDIDATE] as const;
+    const changed = await inPlace("spec", ...words);
+    expect(await rollbackClassOf(changed.dir, changed.row)).toBe("maintainer");
+    writeFileSync(at(changed.dir, changed.row.id, "base.yaml"), `${SPEC}# other\n`);
+    expect(await rollbackClassOf(changed.dir, changed.row)).toBe("owner");
+    const missing = await inPlace("spec", ...words);
+    rmSync(at(missing.dir, missing.row.id, "patch.json"));
+    expect(await rollbackClassOf(missing.dir, missing.row)).toBe("owner");
   });
 
   test("a live check nobody may confirm any more starts nothing; a check that is not live asks nobody", async () => {

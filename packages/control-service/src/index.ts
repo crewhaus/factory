@@ -42,9 +42,12 @@ export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
   type ChangeDecideClass,
   type DecideAtClassInput,
+  type HomeRecordsRead,
+  homeOwnership,
   homeRootOf,
   isChangeDecideClass,
   mayDecideAtClass,
+  readHomeRecords,
 } from "./decide-class";
 export {
   type AppliedFallback,

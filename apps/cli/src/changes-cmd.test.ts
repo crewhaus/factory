@@ -23,7 +23,7 @@ import {
   controlPaths,
   foldStates,
 } from "@crewhaus/control-records";
-import { commandsLedgerOf } from "@crewhaus/control-service";
+import { commandsLedgerOf, currentLocalIdentity } from "@crewhaus/control-service";
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
 import { createProcessOps } from "@crewhaus/harness-supervisor";
 import {
@@ -33,8 +33,11 @@ import {
 } from "@crewhaus/harness-supervisor/job-kinds";
 import { contentRefOf, readChanges } from "@crewhaus/quality-service";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { governedHome, linkMember, project, removeGovernedDirs } from "./__test__/governed";
+import { runApprovalsCommand } from "./approvals-cmd";
 import { producedLines, proposeChange, recordWriteBack } from "./change-producers";
 import { runChangesCommand } from "./changes-cmd";
+import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
 import { runFlywheelLoop } from "./flywheel";
 import { _releaseHeldLeasesForTest } from "./mutating-lease";
 import { reanchorUnderReceipt } from "./quality-receipts";
@@ -42,6 +45,7 @@ import { reanchorUnderReceipt } from "./quality-receipts";
 const roots: string[] = [];
 afterAll(() => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+  removeGovernedDirs();
 });
 
 const SPEC = `name: shop
@@ -469,12 +473,29 @@ describe("what a person decides is refused under an agent's tool", () => {
  * `candidate`: a prompt change by default, a maintainer's to adopt.
  */
 async function granted(dir: string, candidate: string = PROPOSED): Promise<string> {
+  const { chg, decision } = await checkedPassing(dir, candidate);
+  const { casAppend, decisionsLedger } = await import("@crewhaus/control-records");
+  const { readAdoptionDecision } = await import("@crewhaus/quality-service");
+  const row = readAdoptionDecision(dir, decision);
+  if (row === undefined) throw new Error("no decision");
+  const cas = await casAppend(decisionsLedger(dir), decision, "pending", {
+    ...row,
+    state: "granted",
+    decision: "grant",
+    decidedAt: new Date().toISOString(),
+  } as never);
+  expect(cas.ok).toBe(true);
+  return chg;
+}
+
+/** The same change with its check passed, its decision still open. */
+async function checkedPassing(
+  dir: string,
+  candidate: string,
+): Promise<{ readonly chg: string; readonly decision: string }> {
   const { createFileBackedRegistry } = await import("@crewhaus/dataset-registry");
   const { gradersConfigHash, parseGradersConfig } = await import("@crewhaus/eval-grader");
-  const { checkChange, createChange, readAdoptionDecision } = await import(
-    "@crewhaus/quality-service"
-  );
-  const { casAppend, decisionsLedger } = await import("@crewhaus/control-records");
+  const { checkChange, createChange } = await import("@crewhaus/quality-service");
   const registry = createFileBackedRegistry({ rootDir: join(dir, ".crewhaus", "datasets") });
   await registry.put({
     name: "cases",
@@ -548,16 +569,7 @@ async function granted(dir: string, candidate: string = PROPOSED): Promise<strin
   });
   if (!checked.ok) throw new Error(checked.reason);
   expect(checked.verdict.holdout).toBe("absent");
-  const decision = readAdoptionDecision(dir, checked.decision as string);
-  if (decision === undefined) throw new Error("no decision");
-  const cas = await casAppend(decisionsLedger(dir), decision.id, "pending", {
-    ...decision,
-    state: "granted",
-    decision: "grant",
-    decidedAt: new Date().toISOString(),
-  } as never);
-  expect(cas.ok).toBe(true);
-  return created.row.id;
+  return { chg: created.row.id, decision: checked.decision as string };
 }
 
 describe("what changes show prints runs as printed", () => {
@@ -1113,4 +1125,232 @@ describe("inside a command Home runs as a job, a change is acted on only at the 
     const read = readChanges(dir);
     expect(read.state === "present" && read.rows.find((r) => r.id === chg)?.state).toBe("proposed");
   }, 20_000); // reads the lease holder's start time from the system
+});
+
+/** An adopted change from `base` to `candidate`, its candidate in place in `rel`. */
+async function adoptedInPlace(
+  dir: string,
+  kind: "spec" | "graders",
+  base: string,
+  candidate: string,
+): Promise<{ readonly chg: string; readonly revision: string }> {
+  const { createChange } = await import("@crewhaus/quality-service");
+  const rel = kind === "spec" ? "crewhaus.yaml" : "eval/graders.yaml";
+  put(dir, rel, base);
+  const created = await createChange({
+    harnessDir: dir,
+    kind,
+    source: "manual",
+    spec: "crewhaus.yaml",
+    graders: "eval/graders.yaml",
+    dataset: "eval/dataset.jsonl",
+    baseText: base,
+    candidateText: candidate,
+    actor: "sys:reconcile",
+    now: () => Date.now(),
+    adopted: {},
+  });
+  if (!created.ok) throw new Error(created.reason);
+  put(dir, rel, candidate);
+  return { chg: created.row.id, revision: created.row.adoption?.revision as string };
+}
+
+const ANA = { username: "ana", hostname: "laptop" };
+
+describe("a rollback is for whoever may make the change it writes", () => {
+  const BAR = `${SPEC}evaluation:
+  protected: true
+  threshold: 0.8
+  grader: { type: llm_judge, criteria: kind }
+`;
+  const CRITERIA = `graders:
+  - name: exact
+    type: exact_match
+criteria:
+  - id: tone
+    title: Kind
+    measured_by: [exact]
+    protected: true
+    mode: observe
+`;
+  /** Each change's kind, base and proposed text; undoing the first two needs the owner. */
+  const OWNERS = [
+    ["spec", BAR, BAR.replace("0.8", "0.9")],
+    ["graders", CRITERIA, CRITERIA.replace("    mode: observe\n", "")],
+  ] as const;
+  const PROMPT = ["spec", BAR, BAR.replace("Help", "Kindly help")] as const;
+  const fileOf = (dir: string, kind: "spec" | "graders") =>
+    readFileSync(join(dir, kind === "spec" ? "crewhaus.yaml" : "eval/graders.yaml"), "utf8");
+
+  /** A harness whose list names the local user, at `decide` or as its owner. */
+  async function listed(decide: "maintainer" | "owner") {
+    const { dir, env } = harness();
+    const home = await governedHome(decide === "owner" ? currentLocalIdentity() : ANA);
+    const members =
+      decide === "owner"
+        ? []
+        : [
+            {
+              principal: linkMember(home.hangarRoot, currentLocalIdentity(), home.owner),
+              decide,
+            },
+          ];
+    project(dir, home.owner, members, home.hangarRoot);
+    return { dir, env: { ...env, CREWHAUS_HANGAR_ROOT: home.hangarRoot } };
+  }
+
+  test("a maintainer on the harness's list undoes a prompt change, and not one whose undoing loosens a protected bar", async () => {
+    for (const [kind, base, candidate] of OWNERS) {
+      const { dir, env } = await listed("maintainer");
+      const { chg, revision } = await adoptedInPlace(dir, kind, base, candidate);
+      const out = await runChangesCommand(["rollback", chg, "--expect", revision], {
+        cwd: dir,
+        env,
+      });
+      expect([kind, out.exitCode]).toEqual([kind, EXIT_FOR_ERROR.forbidden]);
+      expect(out.lines.join("\n")).toBe("rolling this change back needs the harness's owner");
+      expect(fileOf(dir, kind)).toBe(candidate);
+      expect(receipts(dir)).toEqual([]);
+    }
+    const { dir, env } = await listed("maintainer");
+    const { chg, revision } = await adoptedInPlace(dir, ...PROMPT);
+    const out = await runChangesCommand(["rollback", chg, "--expect", revision], { cwd: dir, env });
+    expect(out.exitCode).toBe(0);
+    expect(fileOf(dir, "spec")).toBe(PROMPT[1]);
+    _releaseHeldLeasesForTest();
+  }, 20_000); // several commands, each with a receipt and a lease
+
+  test("the owner on the harness's list undoes every one of them", async () => {
+    for (const [kind, base, candidate] of [...OWNERS, PROMPT]) {
+      const { dir, env } = await listed("owner");
+      const { chg, revision } = await adoptedInPlace(dir, kind, base, candidate);
+      const out = await runChangesCommand(["rollback", chg, "--expect", revision], {
+        cwd: dir,
+        env,
+      });
+      expect([kind, out.exitCode]).toEqual([kind, 0]);
+      expect(fileOf(dir, kind)).toBe(base);
+      _releaseHeldLeasesForTest();
+    }
+  }, 20_000); // several commands, each with a receipt and a lease
+
+  test("in a job of Home's, the class Home decided counts for what the rollback writes, under its live lease", async () => {
+    const { dir, env } = harness();
+    const [kind, base, candidate] = OWNERS[0];
+    const { chg, revision } = await adoptedInPlace(dir, kind, base, candidate);
+    const cmd = mintId("cmd");
+    const undo = (decider: string, ref: string) =>
+      runChangesCommand(["rollback", chg, "--expect", revision], {
+        cwd: dir,
+        env: {
+          ...env,
+          CREWHAUS_HOME_JOB: "1",
+          CREWHAUS_HOME_JOB_DECIDER: decider,
+          CREWHAUS_HOME_JOB_COMMAND: cmd,
+          CREWHAUS_LEASE_REF: ref,
+        },
+      });
+    const under = async (decider: "maintainer" | "owner") => {
+      const held = await acquireMutatingLease(
+        dir,
+        { head: "server", kind: QUALITY_CHANGE_JOB_KIND, cmd, decider },
+        { probe: createProcessOps() },
+      );
+      if (!held.ok) throw new Error("the lease is held");
+      return await undo(decider, held.lease.leaseRef).finally(() => held.release());
+    };
+    for (const refused of [await under("maintainer"), await undo("owner", "no-such-lease")]) {
+      expect(refused.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+      expect(refused.lines.join("\n")).toContain("did not decide is the owner");
+    }
+    expect(fileOf(dir, kind)).toBe(candidate);
+    expect((await under("owner")).exitCode).toBe(0);
+    expect(fileOf(dir, kind)).toBe(base);
+  }, 20_000); // four commands, each asking who holds the lease
+});
+
+describe("with no list of who may approve, a change only the owner decides is Home's owner's", () => {
+  const OPERATE = `${SPEC}permissions:\n  authority:\n    preset: operate\n`;
+
+  /** `crewhaus approvals grant <dec_>` as the real local user, with the lines it says. */
+  async function grantHere(dir: string, env: Record<string, string>, decision: string) {
+    let said = "";
+    const take = (text: string) => {
+      said += text;
+    };
+    const identity = currentLocalIdentity();
+    const code = await runApprovalsCommand({ positional: [decision], flags: {} }, "grant", {
+      env,
+      cwd: dir,
+      identity,
+      stdout: take,
+      stderr: take,
+      scopedSessionRoot: () => undefined,
+      isTTY: () => false,
+      ask: async () => "",
+      control: directControl({ env, identity }),
+      registryDirs: () => liveHarnessDirs({ env }),
+      harnessIdOf: (at) => harnessIdOf(at, { env }),
+    });
+    return { code, said };
+  }
+  const decisions = async (dir: string): Promise<string> => {
+    const { decisionsLedger, segmentRel } = await import("@crewhaus/control-records");
+    return readFileSync(join(dir, segmentRel(decisionsLedger(dir).records, 1)), "utf8");
+  };
+
+  test("a linked member's grant and adoption are refused; the owner's go through", async () => {
+    const { adoptChange, readAdoptionDecision } = await import("@crewhaus/quality-service");
+    const local = currentLocalIdentity();
+    const { dir, env: base } = harness();
+    const { chg, decision } = await checkedPassing(dir, OPERATE);
+    expect(readAdoptionDecision(dir, decision)?.requiredClass).toBe("owner");
+    // One Home where the local user is a member, one where they are the owner.
+    const others = await governedHome(ANA);
+    linkMember(others.hangarRoot, local, others.owner);
+    const member = { ...base, CREWHAUS_HANGAR_ROOT: others.hangarRoot };
+    const mine = await governedHome(local);
+    const owner = { ...base, CREWHAUS_HANGAR_ROOT: mine.hangarRoot };
+    const spec = () => readFileSync(join(dir, "crewhaus.yaml"), "utf8");
+
+    const pending = await decisions(dir);
+    const refused = await grantHere(dir, member, decision);
+    expect(refused.code).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(await decisions(dir)).toBe(pending);
+    expect(spec()).toBe(SPEC);
+    expect(receipts(dir).map((r) => [r["kind"], r["state"]])).toEqual([
+      ["decisions.resolve", "rejected"],
+    ]);
+
+    expect((await grantHere(dir, owner, decision)).code).toBe(0);
+    const open = await decisions(dir);
+    const count = receipts(dir).length;
+    const { readChange } = await import("@crewhaus/quality-service");
+    const expect_ = readChange(dir, chg)?.base.revision as string;
+    const argv = ["adopt", chg, "--expect", expect_, "--without-holdout"];
+    const adopt = await runChangesCommand(argv, { cwd: dir, env: member });
+    expect(adopt.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
+    expect(adopt.lines).toEqual(["adopting this change needs the harness's owner"]);
+    expect([spec(), await decisions(dir), receipts(dir).length]).toEqual([SPEC, open, count]);
+    // The adoption itself asks the same question again, and is answered the same way.
+    expect(
+      await adoptChange({
+        harnessDir: dir,
+        chg,
+        expect: expect_,
+        withoutHoldout: true,
+        actor: "sys:reconcile",
+        mayDecide: (needed) => needed !== "owner",
+        instrumentNow: (inputs) =>
+          import("./quality-runners").then((q) => q.currentCheckInstrument(dir, inputs)),
+        now: () => Date.now(),
+      }),
+    ).toMatchObject({ ok: false, code: "not-authorized" });
+    expect([spec(), await decisions(dir)]).toEqual([SPEC, open]);
+
+    const adopted = await runChangesCommand(argv, { cwd: dir, env: owner });
+    expect(adopted.exitCode).toBe(0);
+    expect(spec()).toBe(OPERATE);
+    _releaseHeldLeasesForTest();
+  }, 30_000); // checks a change, and compiles the spec twice to compute the instrument now
 });

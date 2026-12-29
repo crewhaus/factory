@@ -162,6 +162,7 @@ async function editLines(
     query: new URLSearchParams(),
     env: {},
     ...(principal !== undefined ? { principal } : {}),
+    mayMoveBars: () => owner().ok,
     authorize: () =>
       owner().ok
         ? { allow: true as const, grant: "local" }

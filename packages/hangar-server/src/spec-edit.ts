@@ -87,6 +87,7 @@ import {
   isOptimizable,
   placedYaml,
   protectedBarChange,
+  protectedBarChanges,
   securityChangesBetween,
   specHasPath,
   surfaceFor,
@@ -107,6 +108,8 @@ import {
 import { createFileBackedRegistry } from "@crewhaus/spec-registry";
 import { specSchemaIdentity } from "@crewhaus/spec/identity";
 import { writeRegularFile } from "@crewhaus/tool-safety/regular-file";
+import { currentRequestAccess } from "./access";
+import { SPEC_SECURITY_PERMISSION, barsRefusal, mayMoveBars } from "./bars";
 import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { harnessSpec } from "./harness-spec";
 import { HttpError } from "./http";
@@ -118,7 +121,15 @@ import {
   requirePermission,
   requireTypedConfirm,
 } from "./m3";
-import { maskDeep, maskDiagnostic, maskSpecYaml, maskText } from "./mask";
+import { type TextScrubber, maskDeep, maskDiagnostic, maskSpecYaml, maskText } from "./mask";
+import {
+  type MarkHit,
+  marksOverHidden,
+  parsedTree,
+  pathInWords,
+  placeOfHit,
+} from "./masked-values";
+import { safeSpawnEnvScrubber } from "./runs";
 import { resolveContained } from "./safety";
 import { type ChildTimer, type SpawnChild, validateInHarness } from "./spec-validator-child";
 
@@ -173,7 +184,18 @@ export type SpecWriteContext = Pick<
 > & {
   /** Who makes the change, as the spec's history names them. Absent: a local user with no record. */
   readonly principal?: string;
+  /**
+   * The owner's answer where no request exists: whether whoever runs this may loosen the
+   * harness's protected bars. Only the command line gives one; a request is judged by its own
+   * authority (`mayMoveBars`).
+   */
+  readonly mayMoveBars?: () => boolean;
+  /** The scrubber Home's answers about this harness pass. Absent: made from `env`. */
+  readonly scrub?: TextScrubber;
 };
+
+/** What of a write says who may make it. */
+type EditAuthority = Pick<SpecWriteContext, "authorize" | "entry" | "mayMoveBars">;
 
 export type SpecFileRead = {
   /** Absolute, contained path — safe to read and to write back through. */
@@ -596,12 +618,14 @@ export type HomeCommitRefusal = { readonly refused: Record<string, unknown> };
 /** The rule every door asks: where two specs differ on a security surface. */
 export { securityChangesBetween };
 
-/** The permission a spec change on a security surface, or one that can raise spending, needs. */
-export const SPEC_SECURITY_PERMISSION = "h.spec.edit.security";
+export { SPEC_SECURITY_PERMISSION };
 
 /** Said when a spec change needs the security edit permission the caller does not hold. */
 const SECURITY_EDIT_REFUSAL =
   "Only an owner of this harness can change this part of the spec: it touches what the agent may do or what it may spend.";
+
+/** Said to a person when a spec change loosens a protected bar and is not theirs to make. */
+const BARS_EDIT_REFUSAL = "Only an owner of this harness can loosen a protected quality bar.";
 
 /** Said when the new text of a spec cannot be read, to anyone. */
 export const UNREADABLE_TEXT_REFUSAL = "That text is not a spec Home can read.";
@@ -618,13 +642,15 @@ export const UNREADABLE_SPEC_EDIT_REFUSAL =
  * What a spec change needs of the caller, or that it cannot be told. A text that does not
  * parse, holds a key twice, holds more than one document, holds itself or is no set of
  * settings is `unreadable`, never "nothing changes". `escalations` are the confirmations the change
- * asks for: a rename, a raise of spending, a loosened protected bar.
+ * asks for: a rename, a raise of spending, a loosened protected bar. `bars` are the protected
+ * bars it loosens, which are the owner's to loosen whoever holds the permission.
  */
 export type SecurityNeed =
   | { readonly state: "none"; readonly escalations: readonly SpecEscalation[] }
   | {
       readonly state: "needs";
       readonly paths: readonly string[];
+      readonly bars: readonly string[];
       readonly escalations: readonly SpecEscalation[];
     }
   | { readonly state: "unreadable"; readonly which: "before" | "after" };
@@ -670,9 +696,10 @@ export function securityNeedOf(before: string, after: string): SecurityNeed {
     ...securityChangesBetween(was, now),
     ...escalations.filter((e) => e.needs === SPEC_SECURITY_PERMISSION).flatMap((e) => e.paths),
   ]);
+  const bars = [...new Set(protectedBarChanges(was, now).map((change) => change.key))];
   return paths.size === 0
     ? { state: "none", escalations }
-    : { state: "needs", paths: [...paths], escalations };
+    : { state: "needs", paths: [...paths], bars, escalations };
 }
 
 /**
@@ -694,8 +721,9 @@ export function securityNeedOfEdits(before: string, edits: readonly SpecEdit[]):
     // Not applied, so nothing but where it points is known.
   }
   if (need.state === "unreadable" || pointed.length === 0) return need;
-  const paths = [...new Set([...pointed, ...(need.state === "needs" ? need.paths : [])])];
-  return { state: "needs", paths, escalations: need.escalations };
+  const { paths, bars } = need.state === "needs" ? need : { paths: [], bars: [] };
+  const named = [...new Set([...pointed, ...paths])];
+  return { state: "needs", paths: named, bars, escalations: need.escalations };
 }
 
 /** What a need says when it is refused: the sentence, and the settings it is about. */
@@ -726,7 +754,8 @@ function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
 /**
  * Refuse a spec change the caller may not make: one that touches a security surface, raises
  * spending or starts from a spec that cannot be read needs the security edit permission,
- * whatever name was typed. A 403
+ * whatever name was typed. One that loosens a protected bar, or starts from a spec that cannot
+ * be read, is made only by a person who holds it (`mayMoveBars`), never by a token. A 403
  * naming what is missing, before any preview asks for a typed name. Edits that make a spec
  * nobody can read are 422 for everyone, and edits of one that cannot be read are 409 for who
  * may replace it whole.
@@ -735,7 +764,7 @@ function escalationsOf(need: SecurityNeed): readonly SpecEscalation[] {
  * synthesized edits, the builders' connector writes).
  */
 export function requireSpecEditAuthority(
-  ctx: Pick<M3Context, "authorize">,
+  ctx: EditAuthority,
   before: string,
   edits: readonly SpecEdit[],
 ): void {
@@ -753,10 +782,33 @@ export function requireSpecEditAuthority(
 }
 
 /** Refuse a caller who may not make a change with this need. */
-function requireNeed(ctx: Pick<M3Context, "authorize">, need: SecurityNeed): void {
+function requireNeed(ctx: EditAuthority, need: SecurityNeed): void {
   if (need.state === "none") return;
   const words = needWords(need);
   requirePermission(ctx, SPEC_SECURITY_PERMISSION, { paths: words.paths, message: words.message });
+  const refused = ownersPartRefusal(ctx, need);
+  if (refused !== undefined) throw refused;
+}
+
+/**
+ * The refusal of a change whose bars are the owner's to loosen, or whose spec cannot be read
+ * so nobody can tell what it protects: `undefined` when it is neither, or when the owner's
+ * rule allows this caller. Asked after the permission, and again on the text being written.
+ */
+function ownersPartRefusal(
+  ctx: Pick<EditAuthority, "entry" | "mayMoveBars">,
+  need: Exclude<SecurityNeed, { readonly state: "none" }>,
+): HttpError | undefined {
+  const bars = need.state === "needs" ? need.bars : [];
+  if (need.state === "needs" && bars.length === 0) return undefined;
+  const access = currentRequestAccess();
+  const harness = ctx.entry?.id;
+  const may = ctx.mayMoveBars?.() ?? (harness !== undefined && mayMoveBars(access, harness));
+  if (may) return undefined;
+  const refused = barsRefusal(access, harness ?? "", { message: BARS_EDIT_REFUSAL, paths: bars });
+  return need.state === "needs"
+    ? refused
+    : new HttpError(refused.status, UNREADABLE_SPEC_REFUSAL, refused.body);
 }
 
 /**
@@ -765,8 +817,9 @@ function requireNeed(ctx: Pick<M3Context, "authorize">, need: SecurityNeed): voi
  * A conflict is answered 412 (`current: {rev, diff, draftId}`), a read-only
  * spec 409 `read-only`, a rename or budget raise without the typed name 409
  * carrying `needs`, an over-cap spec 409. A change that raises spending, by a
- * caller without the security edit permission, is 403, decided inside the lock on
- * the text actually being written. A batch the schema rejects comes back as
+ * caller without the security edit permission, is 403, and so is one that loosens a
+ * protected bar or starts from a spec nobody can read, by anyone but a person who holds it:
+ * decided inside the lock on the text actually being written. A batch the schema rejects comes back as
  * `{ refused }`, the typed envelope the editor renders beside the field.
  */
 export async function commitHomeEdits(
@@ -792,6 +845,7 @@ async function commitHomeChange(
   let securityRefusal:
     | { readonly role: unknown; readonly message: string; readonly paths: readonly string[] }
     | undefined;
+  let ownersPart: HttpError | undefined;
   /** The check of the text the validator refused, so the answer names who refused it. */
   let refusedBy: SchemaCheck | undefined;
   const committed = await commitSpec(
@@ -814,7 +868,7 @@ async function commitHomeChange(
           }
         }
         // A hidden value's placeholder is never written, whoever sends it.
-        const masked = placeholderRefusal(before, yamlText);
+        const masked = placeholderRefusal(before, yamlText, scrubberOf(ctx));
         if (masked !== undefined) return { ok: false, ...masked };
         // On the text this commit writes, inside the lock, whatever the caller's preview said.
         const need = securityNeedOf(before ?? "", yamlText);
@@ -826,6 +880,11 @@ async function commitHomeChange(
           if (!verdict.allow) {
             securityRefusal = { role: verdict.role, ...needWords(need) };
             return { ok: false, reason: securityRefusal.message, paths: securityRefusal.paths };
+          }
+          ownersPart = ownersPartRefusal(ctx, need);
+          if (ownersPart !== undefined) {
+            const bars = need.state === "needs" ? need.bars : [];
+            return { ok: false, reason: ownersPart.message, paths: bars };
           }
         }
         if (check.source === "harness") {
@@ -845,6 +904,7 @@ async function commitHomeChange(
     },
   );
   if (committed.ok) return committed;
+  if (ownersPart !== undefined) throw ownersPart;
   if (securityRefusal !== undefined) {
     throw new HttpError(403, securityRefusal.message, {
       code: "forbidden",
@@ -861,138 +921,49 @@ async function commitHomeChange(
 // a hidden value's placeholder is never written
 // ---------------------------------------------------------------------------
 
-/**
- * A `«NAME»` token in any shape the harness scrubber can write it: a name between
- * guillemets in the alphabet of an env variable's name or a spec credential key
- * (`«BOT_TOKEN»`, `«x-api-key»`, `«bot.token»`). The shape alone decides; what any
- * environment holds never does.
- */
-const SCRUBBED_NAME_RE = /«[A-Za-z0-9_.-]{1,128}»/;
-
 /** The issue code every placeholder refusal carries. */
 const PLACEHOLDER_ISSUE_CODE = "masked_placeholder";
 
 /**
- * How many nodes of the edited spec the placeholder scan visits. A spec this
- * server writes is capped in bytes, but YAML aliases share a subtree between
- * paths, so the scan counts nodes and refuses the whole change past this.
+ * The scrubber Home's answers about this harness pass, made when it is first asked: it reads
+ * the harness's `.env` files, and most edits hold no mark.
  */
-const MAX_PLACEHOLDER_NODES = 200_000;
-
-/** Nothing at this path in the current file. */
-const ABSENT: unique symbol = Symbol("absent");
-
-/** Where a placeholder sits: in a mapping's key (`key`), in a string value (`value`) or in a comment. */
-type PlaceholderHit = {
-  readonly path: string[];
-  readonly kind: "key" | "value" | "comment" | "budget";
-};
-
-/** Whether a text holds `[redacted]`, or a `«NAME»` token of a placeholder's shape. */
-function holdsPlaceholder(text: string): boolean {
-  return text.includes(REDACTED_VALUE) || SCRUBBED_NAME_RE.test(text);
-}
-
-/** A parsed tree, or `undefined` when the text is not YAML. Never throws. */
-function parsedTree(text: string): { tree: unknown } | undefined {
-  try {
-    return { tree: parseYamlOnly(text) };
-  } catch {
-    return undefined;
-  }
+function scrubberOf({
+  scrub,
+  harnessDir,
+  env,
+}: Pick<SpecWriteContext, "scrub" | "harnessDir" | "env">): TextScrubber {
+  let made = scrub;
+  return (text) => {
+    made ??= harnessDir === null ? (same) => same : safeSpawnEnvScrubber(harnessDir, env);
+    return made(text);
+  };
 }
 
 /**
- * How often each comment that holds a placeholder stands in a text. Of one whose comments can't be told
- * from its values, each line that has a `#` counts from there on.
- */
-function maskedComments(text: string): Map<string, number> {
-  const found = new Map<string, number>();
-  if (!holdsPlaceholder(text)) return found;
-  const comments =
-    placedYaml(text)?.comments.map(({ start, end }) => text.slice(start, end)) ??
-    text.match(/#.*/g) ??
-    [];
-  for (const comment of comments) {
-    const said = comment.trimEnd();
-    if (holdsPlaceholder(said)) found.set(said, (found.get(said) ?? 0) + 1);
-  }
-  return found;
-}
-
-function placeholderHits(before: string | undefined, after: string): PlaceholderHit[] {
-  const edited = parsedTree(after);
-  if (edited === undefined) return [];
-  const current = before === undefined ? undefined : parsedTree(before);
-  const hits: PlaceholderHit[] = [];
-  // The walk keeps, beside each node, the current file's node at the same path, read
-  // through own properties and in-range indexes only.
-  const stack: Array<{ node: unknown; prior: unknown; path: string[] }> = [
-    { node: edited.tree, prior: current === undefined ? {} : current.tree, path: [] },
-  ];
-  let visited = 0;
-  while (stack.length > 0) {
-    const { node, prior, path } = stack.pop() as (typeof stack)[number];
-    visited += 1;
-    if (visited > MAX_PLACEHOLDER_NODES) return [{ path: [], kind: "budget" }];
-    if (typeof node === "string") {
-      if (holdsPlaceholder(node) && prior !== node) hits.push({ path, kind: "value" });
-    } else if (Array.isArray(node)) {
-      const priorItems = Array.isArray(prior) ? prior : undefined;
-      for (let i = node.length - 1; i >= 0; i -= 1) {
-        stack.push({
-          node: node[i],
-          prior: priorItems !== undefined && i < priorItems.length ? priorItems[i] : ABSENT,
-          path: [...path, String(i)],
-        });
-      }
-    } else if (isPlainObject(node)) {
-      const priorMap = isPlainObject(prior) ? prior : undefined;
-      const keys = Object.keys(node);
-      for (let i = keys.length - 1; i >= 0; i -= 1) {
-        const key = keys[i] as string;
-        const known = priorMap !== undefined && Object.hasOwn(priorMap, key);
-        if (holdsPlaceholder(key) && !known) {
-          // The whole entry is refused under its key; nothing below it needs naming.
-          hits.push({ path: [...path, key], kind: "key" });
-          continue;
-        }
-        stack.push({
-          node: node[key],
-          prior: known ? (priorMap as Record<string, unknown>)[key] : ABSENT,
-          path: [...path, key],
-        });
-      }
-    }
-  }
-  // A comment has no path, so it is known by what it says, as often as the file says it.
-  const known = maskedComments(before ?? "");
-  const isNew = [...maskedComments(after)].some(([said, times]) => times > (known.get(said) ?? 0));
-  if (isNew) hits.push({ path: [], kind: "comment" });
-  return hits;
-}
-
-/**
- * The paths at which `after` holds a hidden value's placeholder that `before`
- * does not hold at the same path: `[redacted]`, or a `«NAME»` token whose name
- * has a placeholder's shape (`[A-Za-z0-9_.-]`, 1 to 128 characters: an env
- * variable's name or a spec credential key), in a string value or in a mapping's
- * key, at any depth. The text's shape alone decides, never what an
- * environment holds. Text the file already holds at that exact path (sequence
- * indexes included) is kept. A comment that holds one and is none of the file's
- * comments answers the root path. `***` is never a placeholder here: prose and globs
- * use it, and neither is a guillemet span of any other shape (`«x y»`).
+ * The paths at which `after` holds a mark that is not written over `before`, the
+ * spec as it is: `[redacted]`, or a `«NAME»` token whose name has a
+ * placeholder's shape (`[A-Za-z0-9_.-]`, 1 to 128 characters: an env variable's
+ * name or a spec credential key), in a string value or in a mapping's key, at any
+ * depth; and `***`, which prose and globs use too, where it could stand for a
+ * value Home hides. The rule is `marksOverHidden`'s, in `./masked-values`, which
+ * the checks editors ask as well; `scrub` is the scrubber Home's answers pass. A
+ * guillemet span of any other shape (`«x y»`) is no placeholder. A comment that
+ * holds such a mark answers the root path.
  *
  * Pure, and never throws. An `after` that is not YAML answers `[]` (the
- * commit's own parse refuses it); a `before` that is absent or not YAML is
- * read as an empty mapping. A spec past the scan's node budget answers the
- * root path, so it is refused whole.
+ * commit's own parse refuses it), and one that is too large or nested too deep
+ * to read (`isBoundedTree`) answers the root path, so it is refused whole.
  *
  * First consumers: {@link commitHomeEdits}' in-lock validation and
  * {@link previewHomeEdits}.
  */
-export function maskedPlaceholderPaths(before: string | undefined, after: string): string[][] {
-  return placeholderHits(before, after).map((hit) => hit.path);
+export function maskedPlaceholderPaths(
+  before: string | undefined,
+  after: string,
+  scrub?: TextScrubber,
+): string[][] {
+  return marksOverHidden(before, after, scrub).map((hit) => hit.path);
 }
 
 /**
@@ -1001,18 +972,11 @@ export function maskedPlaceholderPaths(before: string | undefined, after: string
  * First consumer: creating a harness, where there is no text before the first one.
  */
 export function placeholderIssues(before: string | undefined, after: string): EditIssueRow[] {
-  return placeholderHits(before, after).map(placeholderIssue);
-}
-
-/** A path as the refusal names it: a segment holding placeholder text is not quoted. */
-function placeholderPathText(path: readonly string[]): string {
-  return path
-    .map((seg) => (seg.includes(REDACTED_VALUE) || /«[^«»]*»/.test(seg) ? "(hidden)" : seg))
-    .join(".");
+  return marksOverHidden(before, after).map(placeholderIssue);
 }
 
 /** The issue row that names one placeholder, for a newcomer; never the token or a value. */
-function placeholderIssue(hit: PlaceholderHit): EditIssueRow {
+function placeholderIssue(hit: MarkHit): EditIssueRow {
   if (hit.kind === "budget") {
     return {
       path: [],
@@ -1021,25 +985,12 @@ function placeholderIssue(hit: PlaceholderHit): EditIssueRow {
       code: PLACEHOLDER_ISSUE_CODE,
     };
   }
-  if (hit.kind === "comment") {
-    return {
-      path: [],
-      message:
-        "A comment holds the placeholder for a hidden value. Type what it said, or take the comment out.",
-      code: PLACEHOLDER_ISSUE_CODE,
-    };
-  }
-  if (hit.kind === "key") {
-    const parent = placeholderPathText(hit.path.slice(0, -1));
-    return {
-      path: hit.path,
-      message: `A setting name ${parent === "" ? "at the top of the spec" : `under ${parent}`} holds the placeholder for a hidden value. Type the real name, or leave it as it is.`,
-      code: PLACEHOLDER_ISSUE_CODE,
-    };
-  }
+  const place = placeOfHit(hit);
+  // A path is said as it is written.
+  const said = hit.kind === "value" ? place : `${place.charAt(0).toUpperCase()}${place.slice(1)}`;
   return {
     path: hit.path,
-    message: `${placeholderPathText(hit.path)} holds the placeholder for a hidden value. Type the real value, or leave the setting as it is.`,
+    message: `${said} holds the placeholder for a hidden value. Type the value in full, change it in crewhaus.yaml, or take the hidden entry out in a save of its own.`,
     code: PLACEHOLDER_ISSUE_CODE,
   };
 }
@@ -1052,8 +1003,9 @@ function placeholderIssue(hit: PlaceholderHit): EditIssueRow {
 function placeholderRefusal(
   before: string | undefined,
   after: string,
+  scrub: TextScrubber,
 ): { reason: string; paths: string[]; issues: EditIssueRow[] } | undefined {
-  const hits = placeholderHits(before, after);
+  const hits = marksOverHidden(before, after, scrub);
   if (hits.length === 0) return undefined;
   const issues = hits.map(placeholderIssue);
   return {
@@ -1061,7 +1013,7 @@ function placeholderRefusal(
       .slice(0, 5)
       .map((row) => row.message)
       .join(" "),
-    paths: hits.map((hit) => placeholderPathText(hit.path)),
+    paths: hits.map((hit) => pathInWords(hit.path)),
     issues,
   };
 }
@@ -1071,9 +1023,10 @@ function placeholderPreview(
   before: string,
   edits: readonly SpecEdit[],
   preview: SpecPreview,
+  scrub: TextScrubber,
 ): SpecPreview | undefined {
   if (!preview.ok || preview.yaml === null || edits.length === 0) return undefined;
-  const refused = placeholderRefusal(before, preview.yaml);
+  const refused = placeholderRefusal(before, preview.yaml, scrub);
   if (refused === undefined) return undefined;
   return {
     ok: false,
@@ -1644,7 +1597,7 @@ export function previewSpecEdits(
  * by that schema in its child; otherwise this manager's schema decides.
  */
 export async function previewHomeEdits(
-  ctx: Pick<M3Context, "harnessDir" | "adopted" | "entry" | "env">,
+  ctx: Pick<SpecWriteContext, "harnessDir" | "adopted" | "entry" | "env" | "scrub">,
   before: string,
   edits: readonly SpecEdit[],
   check: SchemaCheck,
@@ -1652,11 +1605,11 @@ export async function previewHomeEdits(
 ): Promise<SpecPreview> {
   if (check.source !== "harness") {
     const preview = previewSpecEdits(before, edits, opts);
-    return placeholderPreview(before, edits, preview) ?? preview;
+    return placeholderPreview(before, edits, preview, scrubberOf(ctx)) ?? preview;
   }
   const preview = previewSpecEdits(before, edits, { ...opts, parse: parseYamlOnly });
   if (!preview.ok || preview.yaml === null || edits.length === 0) return preview;
-  const masked = placeholderPreview(before, edits, preview);
+  const masked = placeholderPreview(before, edits, preview, scrubberOf(ctx));
   if (masked !== undefined) return masked;
   const after = await checkSpec(ctx, preview.yaml, "issues");
   if (after.issues.length === 0) return preview;

@@ -59,7 +59,7 @@ import {
   loosening,
   parseGradersConfig,
 } from "@crewhaus/eval-grader";
-import { isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
+import { isBoundedTree, isCredentialKey, maskCredentialTokens } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
 import { writeRegularFile } from "@crewhaus/tool-safety/regular-file";
 import { currentRequestAccess } from "./access";
@@ -69,7 +69,9 @@ import { MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { HttpError } from "./http";
 import { readRegularHead, readTextCapped } from "./jsonl";
 import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
-import { maskDiagnostic, maskSpecYaml, maskText } from "./mask";
+import { type TextScrubber, maskDiagnostic, maskSpecYaml, maskText } from "./mask";
+import { type MarkHit, marksOverHidden, parsedTree, placeOfHit } from "./masked-values";
+import { safeSpawnEnvScrubber } from "./runs";
 import {
   SPEC_SECURITY_PERMISSION,
   commitSpecEdits,
@@ -394,45 +396,34 @@ function gradersHashOf(text: string): string | null {
   }
 }
 
-/** The fixed spans this server's maskers leave behind: `[redacted]` from the
- *  key-name redactor, `***` from the token-shape one. */
-const MASK_MARKS = ["[redacted]", "***"] as const;
-
 /**
- * The span the env scrubber leaves behind: `«NAME»`, where NAME is the variable
- * (or spec key) whose value it hid. Every harness answer passes that scrubber at
- * the server's exit, so a criterion's text can be served holding one. A name is
- * any run without whitespace or guillemets: env names and spec keys differ in
- * which punctuation they allow.
- */
-const SCRUB_PLACEHOLDER_RE = /«[^«»\s]+»/g;
-
-function countOf(haystack: string, needle: string): number {
-  return haystack.split(needle).length - 1;
-}
-
-/**
- * The mark an incoming document INTRODUCES relative to the stored one, or
- * null when it introduces none. The marks are the three maskers' spans:
- * `[redacted]` (key-name redactor), `***` (token-shape masker) and each
- * distinct `«NAME»` (the env scrubber, counted per name).
+ * The first place at which an incoming checks file holds a mark that is not written over the
+ * stored one, or null when the save keeps every value Home hides. The rule is the spec
+ * editor's too: `marksOverHidden` in `./masked-values`, asked with the scrubber the caller's
+ * answers pass.
  *
- * A count, not a substring test: an operator's own `***` (or `«NAME»`)
- * already in the file is theirs to keep, and only an increase means a masked
- * span is arriving where real content used to be. A document with nothing
- * stored behind it cannot be a masked view of anything, so that case never
- * asks.
+ * A document with nothing stored behind it cannot be a masked view of anything, so that case
+ * never asks. One that is too large or nested too deep to read, stored or sent, is asked
+ * about before any of it is compared, and answers {@link UNBOUNDED_CHECKS}. An incoming text
+ * that is not YAML answers null: the parse refuses it next.
  */
-export function newlyMaskedSpan(stored: string, incoming: string): string | null {
+export function newlyMaskedSpan(
+  stored: string,
+  incoming: string,
+  scrub?: TextScrubber,
+): MarkHit | typeof UNBOUNDED_CHECKS | null {
   if (stored === "") return null;
-  for (const mark of MASK_MARKS) {
-    if (countOf(incoming, mark) > countOf(stored, mark)) return mark;
+  for (const text of [incoming, stored]) {
+    if (!isBoundedTree(parsedTree(text)?.tree)) return UNBOUNDED_CHECKS;
   }
-  for (const mark of new Set(incoming.match(SCRUB_PLACEHOLDER_RE) ?? [])) {
-    if (countOf(incoming, mark) > countOf(stored, mark)) return mark;
-  }
-  return null;
+  const [hit] = marksOverHidden(stored, incoming, scrub);
+  return hit?.kind === "budget" ? UNBOUNDED_CHECKS : (hit ?? null);
 }
+
+/** What {@link newlyMaskedSpan} answers for a document nobody compares, as `UNBOUNDED_SPEC` says it. */
+export const UNBOUNDED_CHECKS = {
+  unbounded: "the checks file is nested too deep, or too large, to read",
+} as const;
 
 /**
  * `POST /api/h/:id/builders/graders` — write `eval/graders.yaml`.
@@ -459,10 +450,10 @@ export function newlyMaskedSpan(stored: string, incoming: string): string | null
  * Two refusals guard the raw round trip, because the pane the console posts
  * back was prefilled from {@link graderCatalog} — a MASKED, CAPPED read:
  *
- *   - a result, from either form, that introduces a mask span the stored file
- *     does not have is the masked view being saved over the real document.
- *     Persisting `***` would replace whatever it hid: silent data loss dressed
- *     up as safety.
+ *   - a result, from either form, that cannot be shown to keep every value the
+ *     save did not change ({@link newlyMaskedSpan}) is refused: a mask span is
+ *     never written for a value it hides. A refusal may be too careful; it names
+ *     the place and the command that makes the edit.
  *   - a stored file past the read cap cannot be compared (and the pane only
  *     ever held its head), so the write is refused rather than allowed to
  *     truncate it.
@@ -530,11 +521,18 @@ export const graderWrite: M3Handler = (ctx) => {
       throw new HttpError(400, `the edits do not apply: ${maskDiagnostic(err)}`);
     }
   }
-  const mark = newlyMaskedSpan(stored.text, next);
-  if (mark !== null) {
+  const scrub = ctx.harnessDir === null ? undefined : safeSpawnEnvScrubber(ctx.harnessDir, ctx.env);
+  const hit = newlyMaskedSpan(stored.text, next, scrub);
+  if (hit !== null && "unbounded" in hit) {
     throw new HttpError(
       409,
-      `this body introduces a masked span (${mark}) the stored ${GRADERS_PATH.join("/")} does not have — the editor pane is served MASKED, and saving it would replace what the mask hid. Make structured edits with \`${CRITERIA_APPLY_VERB}\`, or edit the whole file in an editor.`,
+      `${hit.unbounded}, so nothing was written. Edit ${GRADERS_PATH.join("/")} in an editor.`,
+    );
+  }
+  if (hit !== null) {
+    throw new HttpError(
+      409,
+      `this body holds a masked span (${hit.mark}) at ${placeOfHit(hit)}, which could stand for a value this editor does not show, so nothing was written. Type the value in full, make structured edits with \`${CRITERIA_APPLY_VERB}\`, edit ${GRADERS_PATH.join("/")} in an editor, or take the hidden entry out in a save of its own.`,
     );
   }
   let after: GradersConfig;
