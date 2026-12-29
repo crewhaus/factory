@@ -83,12 +83,42 @@ describe("the listener follows the wanted port", () => {
       expect(made.current()).toBeUndefined();
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain(`127.0.0.1:${holder.port}`);
+      // Another port alone would leave the tunnel leading to the one in use.
+      expect(warnings[0]).toContain("another `ingress.port`");
+      expect(warnings[0]).toContain("run the same `crewhaus hangar expose` command again");
     } finally {
       await holder.stop(true);
     }
     made.follow();
     expect(made.current()?.port).toBe(wanted.port as number);
     expect(warnings).toHaveLength(1);
+  });
+
+  test("a request that comes before the next follow is held to the wanted port too", async () => {
+    let served = 0;
+    const { made, wanted } = listener({
+      fetch: async () => {
+        served += 1;
+        return new Response("home");
+      },
+      idle: async () => undefined,
+    });
+    wanted.port = 0;
+    made.follow();
+    const url = `${made.current()?.url}${HOOK}`;
+    expect((await fetch(url)).status).toBe(200);
+    wanted.port = undefined;
+    // Refused, whether its answer arrives or its connection ends first.
+    expect(
+      await fetch(url).then(
+        ({ status }) => status,
+        () => 404,
+      ),
+    ).toBe(404);
+    expect(served).toBe(1);
+    // And that request closed the listener, with nobody following.
+    while (made.current() !== undefined) await Bun.sleep(1);
+    expect(await refuses(url)).toBe(true);
   });
 
   test("closing waits for no request in hand; stopping waits until the ingress is idle", async () => {

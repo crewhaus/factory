@@ -33,6 +33,7 @@
  * Everything here goes through `requestJson`, so the whole surface is
  * exercised in tests with an injected `fetchImpl` and no credentials.
  */
+import { domainToASCII } from "node:url";
 import { type JsonResponse, asRecord, readString, requestJson } from "./http";
 import type { ServiceDeps } from "./types";
 import { ServiceSetupError } from "./types";
@@ -570,13 +571,26 @@ export async function putTunnelConfiguration(
   return { version: readNumber(result, "version") ?? 0 };
 }
 
+/**
+ * One spelling of a host name: lower case, its Unicode labels as `xn--`, no trailing dot.
+ * Cloudflare and cloudflared take each of these for the same name. `undefined` for a text
+ * that names no host.
+ */
+export function canonicalHost(name: string): string | undefined {
+  const ascii = domainToASCII(name.toLowerCase()).toLowerCase().replace(/\.$/, "");
+  return ascii === "" ? undefined : ascii;
+}
+
 /** One DNS record, as far as telling whose name it is needs. */
 export type DnsRecord = { readonly type: string; readonly content: string };
 
 /** What a CNAME that serves a tunnel points at. */
 export const tunnelTarget = (tunnelId: string): string => `${tunnelId}.cfargotunnel.com`;
 
-/** Every DNS record of exactly this name, of any type. */
+/**
+ * Every DNS record of exactly this name, of any type. The query names it, so whatever comes
+ * back is this name's, in whichever spelling the record holds it.
+ */
 export async function dnsRecordsOf(
   auth: CloudflareAuth,
   zoneId: string,
@@ -594,12 +608,10 @@ export async function dnsRecordsOf(
       "The token needs Zone · DNS · Edit on the zone that owns this hostname.",
     ),
   );
-  return list
-    .filter((record) => (readString(record, "name") ?? "").toLowerCase() === fqdn.toLowerCase())
-    .map((record) => ({
-      type: readString(record, "type") ?? "",
-      content: readString(record, "content") ?? "",
-    }));
+  return list.map((record) => ({
+    type: readString(record, "type") ?? "",
+    content: readString(record, "content") ?? "",
+  }));
 }
 
 /**
@@ -636,10 +648,10 @@ export async function upsertDnsCname(
     ),
   );
 
-  const wanted = fqdn.toLowerCase();
+  const wanted = canonicalHost(fqdn) ?? fqdn.toLowerCase();
   const found = list
     .map(asRecord)
-    .find((record) => (readString(record, "name") ?? "").toLowerCase() === wanted);
+    .find((record) => canonicalHost(readString(record, "name") ?? "") === wanted);
 
   if (found === undefined) {
     const createRes = await call(auth, deps, {

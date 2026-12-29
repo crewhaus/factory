@@ -47,6 +47,7 @@ import {
 import { unbindCommand } from "@crewhaus/harness-registry";
 import { leaseProblem, readLease } from "@crewhaus/tool-codehost/credentials";
 import { type GithubServing, hearsWebhooks, webhookAddress } from "../github";
+import { webhookAddressProblem } from "../ingress-health";
 import { atLeast09, readCompiledWith } from "./compiler";
 import type { CapabilityProvider, V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
@@ -378,6 +379,8 @@ function boundOf(ctx: V1Context): {
 const status: V1Handler = async (ctx) => {
   const github = ctx.deps.github;
   const address = github === undefined ? null : webhookAddress(github);
+  const problem = github === undefined ? undefined : webhookAddressProblem(github.hangarRoot);
+  const webhooks = { address, ...(problem !== undefined ? { addressNote: problem } : {}) };
   const empty = {
     present: false,
     note: "GitHub is not connected yet. Connect it on Home's GitHub page (Connections, GitHub).",
@@ -386,7 +389,7 @@ const status: V1Handler = async (ctx) => {
     apps: [],
     bound: [],
     truncated: false,
-    address,
+    ...webhooks,
     ...flowOf(ctx),
   };
   if (github === undefined)
@@ -473,7 +476,7 @@ const status: V1Handler = async (ctx) => {
   }
   return {
     status: 200,
-    body: { present: true, note, verb: null, store, apps, ...reach, address, ...flowOf(ctx) },
+    body: { present: true, note, verb: null, store, apps, ...reach, ...webhooks, ...flowOf(ctx) },
   };
 };
 

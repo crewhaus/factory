@@ -135,9 +135,10 @@ describe("crewhaus github", () => {
     const root = e.CREWHAUS_HANGAR_ROOT;
     const url = "https://hooks.example.test";
     const checkedAt = "2026-12-10T10:00:00.000Z";
-    const shown = async () => {
-      const text = await runGithubCommand(["status"], { env: e });
-      const json = await runGithubCommand(["status", "--json"], { env: e });
+    const shown = async (after = 0) => {
+      const deps = { env: e, now: () => Date.parse(checkedAt) + after };
+      const text = await runGithubCommand(["status"], deps);
+      const json = await runGithubCommand(["status", "--json"], deps);
       expect([text.exitCode, json.exitCode]).toEqual([0, 0]);
       return {
         line: text.lines.find((l) => l.includes(url)),
@@ -155,7 +156,10 @@ describe("crewhaus github", () => {
     const file = join(root, "connections", "ingress-health.json");
     for (const [ok, said] of [
       [true, "Home was reached there"],
-      [false, `Home could not be reached at ${url} (checked ${checkedAt}). Check that cloudflared`],
+      [
+        false,
+        `Home could not be reached at ${url} (checked ${checkedAt}). Check that cloudflared runs on this computer and on no other, and that no other program uses port 4210.`,
+      ],
     ] as const) {
       const kept = JSON.stringify({ v: 1, checkedAt, ok, publicUrl: url });
       writeFileSync(file, kept);
@@ -164,6 +168,14 @@ describe("crewhaus github", () => {
       expect(checked.address).toEqual({ url, checkedAt, reached: ok });
       expect(readFileSync(file, "utf8")).toBe(kept);
     }
+    // One over half an hour old says when it was, and no longer yes or no; a damaged one neither.
+    const late = await shown(30 * 60_000 + 1);
+    expect(late.line).toContain(`Home has not checked since ${checkedAt}`);
+    expect(late.address).toEqual({ url, checkedAt, reached: null });
+    writeFileSync(file, "{");
+    const damaged = await shown();
+    expect(damaged.line).toContain("cannot be read");
+    expect(damaged.address).toEqual({ url, checkedAt: null, reached: false });
     // A result for another address says nothing of this one.
     writeFileSync(
       file,
@@ -171,6 +183,29 @@ describe("crewhaus github", () => {
     );
     expect((await shown()).address).toEqual({ url, checkedAt: null, reached: null });
     expect(readFileSync(join(root, "settings.json"), "utf8")).toBe(settings);
+  });
+
+  test("status says why an address in the settings cannot be used, and what to do", async () => {
+    const e = env();
+    const root = e.CREWHAUS_HANGAR_ROOT;
+    mkdirSync(root, { recursive: true });
+    const file = join(root, "settings.json");
+    const block = { publicUrl: "http://hooks.example.test", port: 4210 };
+    for (const [text, why] of [
+      [JSON.stringify({ ingress: block }), "must name an https publicUrl"],
+      ["{", "settings.json cannot be read as JSON"],
+    ] as const) {
+      writeFileSync(file, text);
+      const { lines } = await runGithubCommand(["status"], { env: e });
+      const said = lines.find((l) => l.includes(why));
+      expect(said).toContain("run crewhaus hangar expose again");
+      const json = await runGithubCommand(["status", "--json"], { env: e });
+      expect(JSON.parse(json.lines.join("\n"))).toEqual({
+        apps: [],
+        address: null,
+        addressNote: said,
+      });
+    }
   });
 
   test("refresh for a folder Home does not list mints nothing", async () => {

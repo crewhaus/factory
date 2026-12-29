@@ -5,6 +5,7 @@
  * does, and raises its version) and DNS records. Its tokens are made at run time.
  */
 import { randomBytes } from "node:crypto";
+import { domainToASCII } from "node:url";
 import { type RecordedRequest, recordRequest } from "./record";
 import { type FakeService, jsonResponse, serveLoopback } from "./serve";
 
@@ -57,6 +58,10 @@ export type FakeCloudflare = FakeService & {
 };
 
 const ACCOUNT = "acct-fake";
+
+/** A name's letter case and Unicode spelling make no other name of it, as at the real one. */
+const sameName = (a: string, b: string): boolean =>
+  domainToASCII(a).toLowerCase() === domainToASCII(b).toLowerCase();
 
 /** Start a fake Cloudflare account. */
 export function fakeCloudflare(opts: FakeCloudflareOptions = {}): FakeCloudflare {
@@ -122,13 +127,13 @@ export function fakeCloudflare(opts: FakeCloudflareOptions = {}): FakeCloudflare
       const [name, type] = [query.get("name"), query.get("type")];
       return ok(
         records.filter(
-          (r) => (name === null || r.name === name) && (type === null || r.type === type),
+          (r) => (name === null || sameName(r.name, name)) && (type === null || r.type === type),
         ),
       );
     }
     const written = { ...sent } as unknown as Omit<FakeDnsRecord, "id">;
     if (method === "POST") {
-      if (records.some((r) => r.name === written.name)) {
+      if (records.some((r) => sameName(r.name, written.name))) {
         return fail(400, 81053, "A record with that host already exists.");
       }
       const made = { ...written, id: newId("record") };

@@ -243,7 +243,7 @@ import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
 import { HttpError, errResponse, json } from "./http";
 import { createIngress } from "./ingress";
-import { type IngressFetch, ingressHealthSweep } from "./ingress-health";
+import { type IngressFetch, createAddressCheck, webhookAddressProblem } from "./ingress-health";
 import {
   type IngressAddress,
   type IngressListener,
@@ -706,6 +706,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   };
   // ---- GitHub: Home's own app, its browser pages and its leases ----------------------
   let homeSecrets: Promise<HomeSecrets> | undefined;
+  let ingressListener: IngressListener | undefined;
+  const stopping = new AbortController();
+  const addressCheck = createAddressCheck({
+    hangarRoot,
+    now,
+    fetch: opts.ingressFetch ?? ((url, init) => fetch(url, init)),
+    listening: () => {
+      ingressListener?.follow();
+      return ingressListener?.current() !== undefined;
+    },
+    stopping: stopping.signal,
+  });
   const githubServing: GithubServing = {
     hangarRoot,
     secrets: () => {
@@ -720,6 +732,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     now,
     registered: () => registry.list().map((e) => ({ id: e.id, dir: e.dir })),
     publicUrl: () => ownerIngress()?.publicUrl,
+    lastCheck: addressCheck.last,
     linkSelf: async (principal, subject, login) => {
       const done = await openAccess(hangarRoot, { now }).linkSelf({ principal }, subject, {
         verifiedVia: "github",
@@ -736,18 +749,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   };
   const githubDocs = githubPages(githubServing);
   const githubResults = flowResults(now);
-  let ingressListener: IngressListener | undefined;
-  const stopping = new AbortController();
   const ingressArea: HomeAreaRuntime = {
     area: "integrations",
     sweeps: [
       { name: "ingress-listener", everyMs: 5_000, run: () => ingressListener?.follow() },
-      ingressHealthSweep({
-        hangarRoot,
-        now,
-        fetch: opts.ingressFetch ?? ((url, init) => fetch(url, init)),
-        stopping: stopping.signal,
-      }),
+      addressCheck.sweep,
     ],
   };
   // Everything Home runs, GitHub's pieces and its public address included in the shipped
@@ -4428,15 +4434,27 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const receivers = receiversOf(areas);
   if (receivers.length > 0) {
     const settingsPort = ownerSettings.ingress?.port;
+    // What was wrong with the address when it was last said; the boot's warnings said it first.
+    let said = webhookAddressProblem(hangarRoot);
     ingressListener = createIngressListener({
       port:
         opts.areas === undefined
           ? () => {
               const set = ownerIngress();
+              const problem = set === undefined ? webhookAddressProblem(hangarRoot) : undefined;
+              if (problem !== undefined && problem !== said) onWarn(`hangar-server: ${problem}`);
+              said = problem;
               return set === undefined ? undefined : (opts.ingress?.port ?? set.port);
             }
           : () => opts.ingress?.port ?? settingsPort,
-      ingress: createIngress({ hangarRoot, receivers, control: controlService, now, onWarn }),
+      ingress: createIngress({
+        hangarRoot,
+        receivers,
+        control: controlService,
+        now,
+        onWarn,
+        onHealth: addressCheck.heard,
+      }),
       onWarn,
     });
     ingressListener.follow();

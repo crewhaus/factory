@@ -87,7 +87,7 @@ import {
 } from "@crewhaus/github-app";
 import type { HomeSecrets } from "@crewhaus/secrets-manager";
 import type { Receiver } from "./ingress";
-import { readIngressHealth } from "./ingress-health";
+import { type IngressHealth, webhookAddressOf } from "./ingress-health";
 import type { Sweep } from "./scheduler-host";
 import type { HomePorts } from "./sweeps";
 import type { HomeAreaRuntime } from "./v1/areas";
@@ -105,6 +105,8 @@ export type GithubServing = {
   readonly registered?: () => readonly LeaseHarness[];
   /** Home's public address for webhooks, while the owner's `ingress` settings name one. */
   readonly publicUrl?: () => string | undefined;
+  /** The last check of it this Home made, which stands when its record could not be kept. */
+  readonly lastCheck?: () => IngressHealth | undefined;
   /** Link a person's GitHub id to them, with their name there, as GitHub verified it. */
   readonly linkSelf?: (principal: string, subject: string, login: string) => Promise<SelfLinked>;
 };
@@ -158,24 +160,26 @@ const SYNC_EVENTS = new Set([
 
 /** Home's public address for webhooks and what its last check said; `null` with none set. */
 export function webhookAddress(
-  serving: Pick<GithubServing, "hangarRoot" | "publicUrl">,
+  serving: Pick<GithubServing, "hangarRoot" | "publicUrl" | "lastCheck" | "now">,
 ): GithubStatus["address"] {
   const url = serving.publicUrl?.();
-  if (url === undefined) return null;
-  const health = readIngressHealth(serving.hangarRoot, url);
-  return { url, checkedAt: health?.checkedAt ?? null, reached: health?.ok ?? null };
+  return url === undefined
+    ? null
+    : webhookAddressOf(serving.hangarRoot, url, serving.now(), serving.lastCheck?.());
 }
 
 /**
  * Whether an app's changes reach Home as webhooks: it sends them, and Home has an address
- * whose last check did not fail. One never checked counts as reached. Home asks GitHub about
- * every other app instead.
+ * that its last check, not half an hour old, reached. One never checked counts as reached;
+ * one whose check failed, is older or cannot be read does not. Home asks GitHub about every
+ * other app instead.
  */
 export function hearsWebhooks(
   app: { readonly webhooks?: boolean },
   address: GithubStatus["address"],
 ): boolean {
-  return app.webhooks === true && address !== null && address.reached !== false;
+  if (app.webhooks !== true || address === null) return false;
+  return address.reached ?? address.checkedAt === null;
 }
 
 /** GitHub's webhook deliveries, on Home's ingress listener at `/hooks/github/<con>`. */

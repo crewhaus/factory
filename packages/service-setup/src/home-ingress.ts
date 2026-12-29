@@ -9,7 +9,8 @@
  *
  * What the account already has is kept. {@link planHomeIngress} only reads, and refuses
  * before anything is written when the hostname already serves something else, when its DNS
- * name is taken, or when the tunnel holds rules a write could not keep as they are.
+ * name is taken, when it leads to another Home, or when the tunnel holds rules a write could
+ * not keep as they are.
  */
 import {
   type CloudflareAuth,
@@ -17,6 +18,7 @@ import {
   type IngressRule,
   type TunnelConfiguration,
   type TunnelSummary,
+  canonicalHost,
   dnsRecordsOf,
   ensureTunnel,
   findTunnelByName,
@@ -36,7 +38,7 @@ import { type AppliedChange, ServiceSetupError } from "./types";
 /** The one path that reaches Home, as cloudflared matches it (an anchored regular expression). */
 export const HOOKS_PATH_RULE = "^/hooks/";
 const NOT_FOUND_SERVICE = "http_status:404";
-const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/;
+const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/;
 
 export type HomeIngressInput = {
   /** The public host name, in lower case. */
@@ -47,6 +49,11 @@ export type HomeIngressInput = {
   readonly tunnel: string;
   /** The loopback port Home's ingress listener binds. */
   readonly port: number;
+  /**
+   * This Home's own settings already name the host name in this tunnel, so the rule there is
+   * this Home's to move to another port.
+   */
+  readonly ours?: boolean;
 };
 
 /** What a write would do, decided by reads alone. */
@@ -93,14 +100,25 @@ export function homeIngressRules(
   existing: readonly IngressRule[],
   home: { readonly hostname: string; readonly port: number },
 ):
-  | { readonly ok: true; readonly rules: readonly IngressRule[]; readonly unchanged: boolean }
+  | {
+      readonly ok: true;
+      readonly rules: readonly IngressRule[];
+      readonly unchanged: boolean;
+      /** The other port the host name's `/hooks/` goes to now. */
+      readonly otherPort?: number;
+    }
   | { readonly ok: false; readonly reason: string } {
-  const wanted = home.hostname.toLowerCase();
+  const wanted = canonicalHost(home.hostname) ?? home.hostname;
   const kept: IngressRule[] = [];
+  let otherPort: number | undefined;
   let hooks: IngressRule["extra"];
   let rest: IngressRule["extra"];
   for (const [i, rule] of existing.entries()) {
-    if (rule.hostname?.toLowerCase() === wanted) {
+    const host = rule.hostname === undefined ? undefined : canonicalHost(rule.hostname);
+    if (rule.hostname !== undefined && host === undefined) {
+      return { ok: false, reason: `it has a rule for "${rule.hostname}", which is no host name` };
+    }
+    if (host === wanted) {
       const which = homeRule(rule);
       if (which === undefined) {
         return {
@@ -108,8 +126,11 @@ export function homeIngressRules(
           reason: `${home.hostname} already has a rule that is not Home's (it goes to ${rule.service})`,
         };
       }
-      if (which === "hooks") hooks ??= rule.extra;
-      else rest ??= rule.extra;
+      if (which === "hooks") {
+        hooks ??= rule.extra;
+        const port = Number(LOOPBACK_ORIGIN_RE.exec(rule.service)?.[1]);
+        if (port !== home.port) otherPort ??= port;
+      } else rest ??= rule.extra;
       continue;
     }
     const last = i === existing.length - 1;
@@ -138,7 +159,12 @@ export function homeIngressRules(
     ],
     [],
   );
-  return { ok: true, rules, unchanged: Bun.deepEquals(rules, existing, true) };
+  return {
+    ok: true,
+    rules,
+    unchanged: Bun.deepEquals(rules, existing, true),
+    ...(otherPort !== undefined ? { otherPort } : {}),
+  };
 }
 
 const taken = (message: string, fix: string): ServiceSetupError =>
@@ -150,7 +176,7 @@ export async function planHomeIngress(
   input: HomeIngressInput,
   deps: CloudflareDeps = {},
 ): Promise<HomeIngressPlan> {
-  const { hostname, zone, tunnel: name, port } = input;
+  const { hostname, zone, tunnel: name, port, ours } = input;
   await verifyToken(auth, deps);
   const { zoneId, accountId } = await findZone(auth, zone, deps);
   const existing = await findTunnelByName(auth, accountId, name, deps);
@@ -164,6 +190,18 @@ export async function planHomeIngress(
     throw taken(
       `the tunnel "${name}" cannot be used as it is: ${rules.reason}`,
       "Choose another tunnel with --tunnel <name>, or change that rule in Zero Trust → Networks → Tunnels.",
+    );
+  }
+  // A connector is running, so somebody's Home may be answering there now.
+  if (
+    rules.otherPort !== undefined &&
+    ours !== true &&
+    existing !== undefined &&
+    !needsConnector(existing)
+  ) {
+    throw taken(
+      `${hostname} already leads to a Home, on port ${rules.otherPort} of the computer that runs the connector of the tunnel "${name}"`,
+      "Choose another --hostname, or stop cloudflared on that computer first.",
     );
   }
   const target = existing !== undefined ? tunnelTarget(existing.id) : undefined;

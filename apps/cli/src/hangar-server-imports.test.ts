@@ -105,7 +105,7 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   "@crewhaus/hangar-server/knowledge-conflicts": ["conflictTextOf", "preferSideFromHere"],
   // The record Home keeps of whether its public address reaches it: `crewhaus github
   // status` reads it, and asks nothing itself.
-  "@crewhaus/hangar-server/ingress-health": ["readIngressHealth"],
+  "@crewhaus/hangar-server/ingress-health": ["webhookAddressOf", "webhookAddressProblem"],
 };
 
 /** Sources that may not import the server in any form. */

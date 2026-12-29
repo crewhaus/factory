@@ -70,9 +70,20 @@ describe("the tunnel's rules", () => {
       { hostname: "HOOKS.Example.Test", service: "http://127.0.0.1:9000" },
       { hostname: HOST, path: "^/hooks/", service: "http://10.0.0.7:4210" },
       { hostname: HOST, path: "^/other/", service: "http://127.0.0.1:4210" },
+      { hostname: `${HOST}.`, service: "http://127.0.0.1:9000" },
     ]) {
       expect(refusalOf([rule, CATCH_ALL])).toContain("not Home's");
     }
+  });
+
+  test("a host name is the same one in its Unicode spelling, and a rule for none is refused", () => {
+    const ascii = "hooks.xn--bcher-kva.test";
+    const theirs = { hostname: "hooks.b\u00fccher.test", service: "http://127.0.0.1:9000" };
+    expect(refusalOf([theirs, CATCH_ALL], ascii)).toContain("not Home's");
+    const wild: IngressRule = { hostname: "*.b\u00fccher.test", service: "http://127.0.0.1:9000" };
+    expect(rulesOf([wild, CATCH_ALL], 4210, ascii).rules.slice(2)).toEqual([wild, CATCH_ALL]);
+    const none = { hostname: "no host.test", service: "http://127.0.0.1:9000" };
+    expect(refusalOf([none, CATCH_ALL])).toContain('"no host.test", which is no host name');
   });
 
   test("a rule for every host name that is not a plain last rule is refused", () => {
@@ -166,6 +177,36 @@ describe("against an account", () => {
       options: { fix: expect.stringContaining("--tunnel <name>") },
     });
     expect(writes()).toEqual([]);
+  });
+
+  test("an address that leads to another Home that is running is refused, with nothing written", async () => {
+    cf = fakeCloudflare();
+    const theirs = { ingress: [hooks(4215), REST, CATCH_ALL] };
+    const held = cf.tunnel("crewhaus-hooks", { status: "healthy", config: theirs });
+    await expect(plan()).rejects.toMatchObject({
+      message: expect.stringContaining("already leads to a Home, on port 4215"),
+      options: { code: "in_use", fix: expect.stringContaining("another --hostname") },
+    });
+    expect(writes()).toEqual([]);
+    expect(cf.configurationOf(held.id).config).toEqual(theirs);
+    // The same port changes no rule; one of this Home's own moves; a tunnel nothing runs is free.
+    expect(await plan({ port: 4215 })).toMatchObject({ unchanged: true });
+    const own = await planHomeIngress(auth(), { ...input, ours: true }, deps());
+    expect(own.rules[0]).toEqual(hooks(4210));
+    cf.tunnel("idle", { config: theirs });
+    expect((await plan({ tunnel: "idle" })).rules[0]).toEqual(hooks(4210));
+  });
+
+  test("a DNS record is found in either spelling of its name, and this tunnel's own is kept", async () => {
+    cf = fakeCloudflare({ zones: ["xn--bcher-kva.test"] });
+    const bücher = { hostname: "hooks.xn--bcher-kva.test", zone: "xn--bcher-kva.test" };
+    const [name, tunnel] = ["hooks.b\u00fccher.test", cf.tunnel("crewhaus-hooks")];
+    cf.record({ type: "CNAME", name, content: `${tunnel.id}.cfargotunnel.com` });
+    const done = await apply(await plan(bücher));
+    expect(done.changes.at(-1)?.outcome).toBe("unchanged");
+    expect(cf.records()).toHaveLength(1);
+    cf.record({ type: "A", name, content: "192.0.2.7" });
+    await expect(plan(bücher)).rejects.toThrow(/already has a DNS record .*\(A 192\.0\.2\.7\)/);
   });
 
   test("a tunnel that appears between the plan and the write is left as it is", async () => {

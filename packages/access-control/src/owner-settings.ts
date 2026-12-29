@@ -6,7 +6,7 @@
  * `crewhaus hangar expose` and `crewhaus create model`; Home never writes them, and its own
  * settings writes carry them through untouched.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { constants, type Stats, accessSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { isLoopbackAddress, parseCidr } from "./addresses";
@@ -385,6 +385,55 @@ export function readModelConnection(hangarRoot: string): ModelConnectionRead {
   return modelConnectionOf(isRecord(raw) ? raw["model"] : undefined);
 }
 
+/** The settings file as a write starts from it: what it holds, or why it is not changed. */
+function ownerFileForWrite(
+  hangarRoot: string,
+):
+  | { readonly ok: true; readonly current: Readonly<Record<string, unknown>> }
+  | { readonly ok: false; readonly reason: string } {
+  const path = join(hangarRoot, SETTINGS_FILENAME);
+  const bad = (reason: string) => ({ ok: false, reason: `${path} ${reason}` }) as const;
+  const missing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
+  try {
+    // The new text is made beside the file and moved into place.
+    accessSync(hangarRoot, constants.W_OK);
+  } catch (err) {
+    if (!missing(err)) return bad("cannot be written: its folder is not writable");
+  }
+  let there: Stats;
+  try {
+    there = lstatSync(path);
+  } catch (err) {
+    return missing(err)
+      ? { ok: true, current: {} }
+      : bad("cannot be looked at; fix it by hand first");
+  }
+  if (there.isSymbolicLink()) {
+    return bad("is a symbolic link, which is not written through; put the file itself there first");
+  }
+  if (!there.isFile()) return bad("is not a regular file; fix it by hand first");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return bad("cannot be read as JSON; fix it by hand first");
+  }
+  return isRecord(raw)
+    ? { ok: true, current: raw }
+    : bad("is not a JSON object; fix it by hand first");
+}
+
+/**
+ * Why {@link writeOwnerBlock} would refuse to change the settings file as it is now, or
+ * `undefined`. For a caller that does something elsewhere before it writes the block.
+ *
+ * First consumer: `crewhaus hangar expose`.
+ */
+export function ownerSettingsProblem(hangarRoot: string): string | undefined {
+  const file = ownerFileForWrite(hangarRoot);
+  return file.ok ? undefined : file.reason;
+}
+
 /**
  * Set (or, with `undefined`, remove) one owner block, keeping every other key of the
  * file as it is. Written through a randomly named temp file in the Hangar root, then moved
@@ -398,12 +447,9 @@ export function writeOwnerBlock(
   value: Readonly<Record<string, unknown>> | undefined,
 ): void {
   const path = join(hangarRoot, SETTINGS_FILENAME);
-  let current: Record<string, unknown> = {};
-  if (existsSync(path)) {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (!isRecord(raw)) throw new Error(`${path} is not a JSON object; fix it by hand first`);
-    current = raw;
-  }
+  const file = ownerFileForWrite(hangarRoot);
+  if (!file.ok) throw new Error(file.reason);
+  const { current } = file;
   const { [key]: _old, ...rest } = current;
   const next: Record<string, unknown> = value === undefined ? rest : { ...current, [key]: value };
   mkdirSync(hangarRoot, { recursive: true, mode: 0o700 });

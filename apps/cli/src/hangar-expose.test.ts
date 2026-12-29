@@ -6,11 +6,12 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
+import { ensureAccessSetUp, localActorOf, writeOwnerBlock } from "@crewhaus/access-control";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
   appendConnection,
@@ -255,6 +256,141 @@ describe("opening the address", () => {
     expect(cf.tunnels()).toHaveLength(1);
   });
 
+  test("a failure half way says where the address may lead by then, and what is left of it", async () => {
+    cf.refuse((method, path) => method === "POST" && path.endsWith("/dns_records"));
+    const said = (await run(OPEN)).lines.join("\n");
+    expect(said).toContain(
+      `Until these are gone, https://${HOST}/hooks/ can lead to port 4210 of this computer`,
+    );
+    expect(said).toContain(`the two rules for ${HOST} in the tunnel ${TUNNEL}`);
+    expect(said).toContain(`the DNS record ${HOST}`);
+    // Home has no address, and does not say that nothing is left.
+    const off = await run(["--off", "--json"]);
+    expect(JSON.parse(off.lines.join("\n"))).toMatchObject({ address: null, left: null });
+    expect((await run(["--off"])).lines.join("\n")).toContain("its receipt names it");
+    expect(JSON.stringify(receipts()[0]?.["effects"])).toContain(`rules for ${HOST}`);
+  });
+
+  test("a failure before any rule is written names nothing that is left; one with no answer does", async () => {
+    cf.refuse((method) => method === "PUT");
+    expect((await run(OPEN)).lines.join("\n")).not.toContain("Until these are gone");
+    cf.refuse(undefined);
+    const silent = (async (url: string, init?: RequestInit) => {
+      if (init?.method === "PUT") throw new Error("the connection was lost");
+      return fetch(url, init);
+    }) as unknown as typeof fetch;
+    const lost = await run(OPEN, { cloudflare: { apiBase: cf.apiBase, fetchImpl: silent } });
+    expect(lost.lines.join("\n")).toContain("Until these are gone");
+  });
+
+  test("an address set already is kept, and not called left over, when changing it fails", async () => {
+    expect((await run(OPEN)).exitCode).toBe(0);
+    const kept = settings();
+    const [tunnel] = cf.tunnels();
+    // Its rule went to another port since, so the same command writes the rules again.
+    writeOwnerBlock(hangarRoot, "ingress", { ...(kept["ingress"] as object), port: 4215 });
+    cf.refuse((method) => method === "PUT");
+    const out = await run(OPEN);
+    expect(out.exitCode).not.toBe(0);
+    expect(out.lines.join("\n")).toContain("Home keeps the address as it was.");
+    expect(out.lines.join("\n")).not.toContain("Until these are gone");
+    cf.refuse(undefined);
+    expect((await run(OPEN)).exitCode).toBe(0);
+    expect(JSON.stringify(cf.configurationOf(tunnel?.id as string).config)).toContain(":4215");
+  });
+
+  test("what somebody changed while it ran stands: --off, or another address", async () => {
+    const other = { publicUrl: "https://other.example.test", port: 4216, tunnel: "other" };
+    const set = { publicUrl: `https://${HOST}`, port: 4210, tunnel: TUNNEL };
+    // Changed as the DNS record is asked for, after every check but the last.
+    const during = (change: () => unknown) =>
+      (async (url: string, init?: RequestInit) => {
+        const answer = await fetch(url, init);
+        if (init?.method === "POST" && url.endsWith("/dns_records")) await change();
+        return answer;
+      }) as unknown as typeof fetch;
+    const NEW = ["--hostname", "new.example.test", "--zone", "example.test"];
+    for (const [before, argv, change, after] of [
+      [set, NEW, () => run(["--off"]), undefined],
+      [undefined, OPEN, () => writeOwnerBlock(hangarRoot, "ingress", other), other],
+    ] as const) {
+      writeOwnerBlock(hangarRoot, "ingress", before);
+      const out = await run(argv, {
+        cloudflare: { apiBase: cf.apiBase, fetchImpl: during(change) },
+      });
+      expect(out.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+      const said = out.lines.join("\n");
+      expect(said).toContain("was changed while this ran");
+      expect(said).toContain(`Until these are gone, https://${argv[1]}/hooks/ still leads to port`);
+      expect(said).toContain(`the DNS record ${argv[1]}`);
+      expect(settings()["ingress"]).toEqual(after as never);
+      expect(receipts().filter((r) => r["state"] === "failed").length).toBeGreaterThan(0);
+    }
+  });
+
+  test("a change made while the token was typed stops it before anything is written", async () => {
+    const out = await run(OPEN, {
+      env: envOf({ CLOUDFLARE_API_TOKEN: undefined }),
+      stdinIsTTY: true,
+      hideInput: () => () => undefined,
+      readLine: async () => {
+        writeOwnerBlock(hangarRoot, "ingress", { publicUrl: "https://b.example.test", port: 4211 });
+        return cf.apiToken;
+      },
+    });
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(writes()).toBe(0);
+    expect(settings()["ingress"]).toMatchObject({ publicUrl: "https://b.example.test" });
+  });
+
+  test("an address another running Home has is refused, and this Home's own is not", async () => {
+    const rules = (port: number) => ({
+      ingress: [
+        { hostname: HOST, path: "^/hooks/", service: `http://127.0.0.1:${port}` },
+        { hostname: HOST, service: "http_status:404" },
+        { service: "http_status:404" },
+      ],
+    });
+    const tunnel = cf.tunnel(TUNNEL, { status: "healthy", config: rules(4215) });
+    const out = await run(OPEN);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(out.lines.join("\n")).toContain("already leads to a Home, on port 4215");
+    expect([writes(), receipts().length, existsSync(settingsFile())]).toEqual([0, 0, false]);
+    // Set by hand to another port, with or without the tunnel's name: the rule follows.
+    writeOwnerBlock(hangarRoot, "ingress", { publicUrl: `https://${HOST}`, port: 4217 });
+    expect((await run(OPEN)).exitCode).toBe(0);
+    expect(cf.configurationOf(tunnel.id).config).toEqual(rules(4217));
+  });
+
+  test("what Cloudflare says is shown without what a terminal would act on", async () => {
+    const [esc, bell] = [String.fromCharCode(27), String.fromCharCode(7)];
+    const fetchImpl = (async () =>
+      Response.json(
+        { success: false, errors: [{ code: 1, message: `no${esc}]0;title${bell}${esc}[2J` }] },
+        { status: 400 },
+      )) as unknown as typeof fetch;
+    const out = await run(OPEN, { cloudflare: { apiBase: cf.apiBase, fetchImpl } });
+    expect(out.exitCode).not.toBe(0);
+    const said = out.lines.join("\n");
+    expect(said).toContain("title");
+    expect([said.includes(esc), said.includes(bell)]).toEqual([false, false]);
+  });
+
+  test("a connector token that is more than a token never becomes a command", async () => {
+    for (const bad of ["abc; rm -x", "abc def", "$(abc)", "abc\ndef"]) {
+      const fetchImpl = (async (url: string, init?: RequestInit) =>
+        url.endsWith("/token")
+          ? Response.json({ success: true, errors: [], messages: [], result: bad })
+          : fetch(url, init)) as unknown as typeof fetch;
+      const out = await run(OPEN, { cloudflare: { apiBase: cf.apiBase, fetchImpl } });
+      expect(out.exitCode).toBe(0);
+      expect(terminal).toEqual([]);
+      const said = out.lines.join("\n");
+      expect(said).toContain("Cloudflare's answer is no token.");
+      expect(said).not.toContain("abc");
+    }
+  });
+
   test("a DNS name that is in use is refused with nothing written", async () => {
     cf.record({ type: "A", name: HOST, content: "192.0.2.7" });
     const out = await run(OPEN);
@@ -302,12 +438,43 @@ describe("what an address still does while Cloudflare has it", () => {
     }
   });
 
+  test("moved within one tunnel, that tunnel's connector is not among what is left", async () => {
+    const named = [...NEW, "--tunnel", TUNNEL];
+    for (const json of [false, true]) {
+      const block = { publicUrl: `https://${HOST}`, port: 4217, tunnel: TUNNEL };
+      writeFileSync(settingsFile(), JSON.stringify({ ingress: block }));
+      const { lines } = await run(json ? [...named, "--json"] : named);
+      if (json) {
+        expect(JSON.parse(lines.join("\n")).left).toEqual([
+          { kind: "rules", name: HOST },
+          { kind: "dns-record", name: HOST },
+        ]);
+      } else {
+        expect(lines.join("\n")).toContain(`the DNS record ${HOST}`);
+        expect(lines.join("\n")).not.toContain("the connector of the tunnel");
+      }
+    }
+  });
+
+  test("the same address through another tunnel leaves the first tunnel's rules", async () => {
+    const block = { publicUrl: `https://${HOST}`, port: 4217, tunnel: "first" };
+    writeFileSync(settingsFile(), JSON.stringify({ ingress: block }));
+    const view = JSON.parse((await run([...OPEN, "--json"])).lines.join("\n"));
+    expect(view.left).toEqual([
+      { kind: "rules", name: HOST },
+      { kind: "connector", name: "first", onlyIf: "the tunnel serves nothing else" },
+    ]);
+    // The address itself leads where it should.
+    expect(view.stillLeadsTo).toBeNull();
+  });
+
   test("is not said of a first address, or where none was set", async () => {
     expect((await run(["--off"])).lines.join("\n")).not.toContain("still leads to");
     expect(JSON.parse((await run(["--off", "--json"])).lines.join("\n"))).toEqual({
       address: null,
-      left: [],
+      left: null,
       stillLeadsTo: null,
+      note: expect.stringContaining("stays there until you remove it"),
     });
     expect((await run(OPEN)).lines.join("\n")).not.toContain("still leads to");
   });
@@ -359,7 +526,7 @@ describe("refused before anything is asked of Cloudflare", () => {
       expect(out.exitCode).toBe(EXIT_FOR_ERROR.invalid);
       expect(out.lines[0]).toContain("needs --hostname <h> and --zone <z>");
     }
-    await expect(run([...OPEN, "--off"])).rejects.toThrow("it takes no name");
+    await expect(run([...OPEN, "--off"])).rejects.toThrow("--off takes no name");
     await expect(run([...OPEN, "more"])).rejects.toThrow('unexpected argument "more"');
     await expect(run([...OPEN, "--token", "x"])).rejects.toThrow('unknown flag "--token"');
     nothingHappened();
@@ -406,6 +573,25 @@ describe("refused before anything is asked of Cloudflare", () => {
     }
     nothingHappened();
   });
+
+  test.skipIf(process.platform === "win32")(
+    "settings that are a link, which stay a link",
+    async () => {
+      const target = join(base, "dotfiles.json");
+      writeFileSync(target, "{}");
+      for (const to of [target, join(base, "nothing-there")]) {
+        symlinkSync(to, settingsFile());
+        for (const argv of [OPEN, ["--off"]]) {
+          const out = await run(argv);
+          expect(out.exitCode).toBe(EXIT_FOR_ERROR.invalid);
+          expect(out.lines[0]).toContain("is a symbolic link");
+        }
+        rmSync(settingsFile());
+      }
+      expect(readFileSync(target, "utf8")).toBe("{}");
+      nothingHappened();
+    },
+  );
 
   test("no token and nobody to type one, and no free port", async () => {
     const env = envOf({ CLOUDFLARE_API_TOKEN: undefined });
@@ -489,6 +675,13 @@ describe("--off", () => {
     expect(said).toContain("every fifteen minutes");
     expect(said).toContain(`the two rules for ${HOST} in the tunnel ${TUNNEL}`);
     expect(said).toContain(`the DNS record ${HOST}`);
+    // The tunnel still leads here, so nothing that is said or kept calls the address closed.
+    const kept = JSON.stringify(receipts()[0]?.["effects"]);
+    expect(kept).toContain(`Home stops listening at https://${HOST}; it still leads to port 4210`);
+    const missing = await run([]);
+    for (const text of [said, kept, missing.lines.join("\n")]) {
+      expect(text).not.toMatch(/\bclos/i);
+    }
   });
 
   test("--json says the same as data; a block written by hand names no tunnel", async () => {
@@ -498,7 +691,7 @@ describe("--off", () => {
     expect(view.left).toEqual([
       { kind: "rules", name: HOST },
       { kind: "dns-record", name: HOST },
-      { kind: "connector", name: TUNNEL },
+      { kind: "connector", name: TUNNEL, onlyIf: "the tunnel serves nothing else" },
     ]);
     const { tunnel: _tunnel, ...byHand } = block;
     writeFileSync(settingsFile(), JSON.stringify({ ingress: byHand }));
@@ -507,12 +700,20 @@ describe("--off", () => {
 
   test("a block Home cannot use goes too", async () => {
     writeFileSync(settingsFile(), JSON.stringify({ ...other, ingress: { publicUrl: "http://x" } }));
-    expect((await closed()).exitCode).toBe(0);
+    const out = await closed({}, "--json");
+    expect(out.exitCode).toBe(0);
     expect(settings()).toEqual(other);
+    expect(JSON.parse(out.lines.join("\n"))).toMatchObject({ left: null, stillLeadsTo: null });
   });
 
   test("with no address there is nothing to do, and nothing is written", async () => {
-    expect(await closed()).toEqual({ lines: ["Home has no public address."], exitCode: 0 });
+    expect(await closed()).toEqual({
+      lines: [
+        "Home has no public address.",
+        expect.stringContaining("What an earlier crewhaus hangar expose set up at Cloudflare"),
+      ],
+      exitCode: 0,
+    });
     expect(existsSync(settingsFile())).toBe(false);
     const text = JSON.stringify(other);
     writeFileSync(settingsFile(), text);

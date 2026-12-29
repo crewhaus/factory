@@ -124,6 +124,7 @@ export {
   TUNNEL_NAME_RE,
   homeAddressOf,
   modelConnectionOf,
+  ownerSettingsProblem,
   readIngressSettings,
   readModelConnection,
   readOwnerSettings,

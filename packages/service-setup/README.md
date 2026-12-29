@@ -58,8 +58,8 @@ an argv line lands in shell history and in every process listing on the machine.
   configuration, so a naive write would delete every other harness's hostname.
 - `crewhaus hangar expose` uses `planHomeIngress` and `applyHomeIngress`: the plan only reads, and
   the write puts Home's two rules first (`^/hooks/` to Home, everything else on that hostname to a 404)
-  and keeps every other rule as it is. A hostname or DNS record that already serves something else
-  is refused before anything is written.
+  and keeps every other rule as it is. A hostname or DNS record that already serves something else,
+  another Home that is running included, is refused before anything is written.
 - Setup never installs or restarts the cloudflared connector. It prints the command for you.
 - Every request checks the server's certificate and prints nothing of itself, whatever the
   environment says. For a proxy with its own certificate, export `NODE_EXTRA_CA_CERTS`.

@@ -101,6 +101,7 @@ describe("what the package exports", () => {
         "HOME_SOCKET",
         "MODEL_CONNECTION_PROVIDERS",
         "modelConnectionOf",
+        "ownerSettingsProblem",
         "readIngressSettings",
         "readModelConnection",
         "OWNER_BLOCKS",

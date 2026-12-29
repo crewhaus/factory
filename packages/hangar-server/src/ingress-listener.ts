@@ -5,10 +5,13 @@
  * settled after its listener closed or moved.
  *
  * - It binds `127.0.0.1` only.
+ * - Each request asks which port is wanted before it is answered, so an address its owner took
+ *   away serves nothing more, however long Home's next tick takes.
  * - A port another program holds is a warning that names it, and the next `follow()` tries
  *   again.
  */
 import { systemAccess, withRequestAccess } from "./access";
+import { json } from "./http";
 import type { Ingress } from "./ingress";
 
 type Bound = {
@@ -62,30 +65,40 @@ export function createIngressListener(deps: {
     return closing === undefined ? Promise.resolve() : closing.stop(true).catch(() => undefined);
   };
 
+  const follow = (): void => {
+    if (stopped) return;
+    const wanted = deps.port();
+    if (wanted === asked) return;
+    void close();
+    if (wanted === undefined) return;
+    try {
+      bound = serve({
+        port: wanted,
+        hostname: "127.0.0.1",
+        development: false,
+        fetch: async (req) => {
+          if (stopped || deps.port() !== wanted) {
+            // After this answer is on its way: closing ends the connections too.
+            setTimeout(follow, 0);
+            return json({ error: "not found" }, 404);
+          }
+          return withRequestAccess(systemAccess("ingress"), () => deps.ingress.fetch(req));
+        },
+      });
+      asked = wanted;
+      warned = undefined;
+    } catch (err) {
+      if (warned === wanted) return;
+      warned = wanted;
+      const why = err instanceof Error ? err.message : String(err);
+      deps.onWarn(
+        `hangar-server: Home cannot listen for webhooks on 127.0.0.1:${wanted} (${why}). It keeps trying; close what uses that port, or set another \`ingress.port\` in Home's settings and run the same \`crewhaus hangar expose\` command again, which moves the tunnel's rule to it.`,
+      );
+    }
+  };
+
   return {
-    follow: () => {
-      if (stopped) return;
-      const wanted = deps.port();
-      if (wanted === asked) return;
-      void close();
-      if (wanted === undefined) return;
-      try {
-        bound = serve({
-          port: wanted,
-          hostname: "127.0.0.1",
-          development: false,
-          fetch: (req) => withRequestAccess(systemAccess("ingress"), () => deps.ingress.fetch(req)),
-        });
-        asked = wanted;
-        warned = undefined;
-      } catch (err) {
-        if (warned === wanted) return;
-        warned = wanted;
-        deps.onWarn(
-          `hangar-server: Home cannot listen for webhooks on 127.0.0.1:${wanted} (${err instanceof Error ? err.message : String(err)}). It keeps trying; close what uses that port, or set another one in Home's settings.`,
-        );
-      }
-    },
+    follow,
     current: () =>
       bound === undefined
         ? undefined

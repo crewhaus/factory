@@ -273,9 +273,12 @@ export type GithubBoundView = {
 /** The public address Home receives webhooks at, which Home asks every ten minutes. */
 export type GithubWebhookAddress = {
   readonly url: string;
-  /** Null until the first check. */
+  /** Null until the first check, and when its record cannot be read. */
   readonly checkedAt: string | null;
-  /** Whether that check came back to this Home; null until the first check. */
+  /**
+   * Whether that check arrived at this Home's own listener and its answer came back. Null
+   * until the first check, and once the last one is over half an hour old.
+   */
   readonly reached: boolean | null;
 };
 
@@ -299,6 +302,8 @@ export type GithubStatus = {
    * settings name none.
    */
   readonly address: GithubWebhookAddress | null;
+  /** Why Home cannot use what its owner's settings say of that address, when it cannot. */
+  readonly addressNote?: string;
   /** The flow the query named; null when Home holds no result of it for this caller. */
   readonly flow?: GithubFlowResult | null;
 };

@@ -200,6 +200,7 @@ export const githubStatus = z
       })
       .passthrough()
       .nullable(),
+    addressNote: z.string().optional(),
     flow: githubFlowResult.nullable().optional(),
   })
   .passthrough();

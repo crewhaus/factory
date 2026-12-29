@@ -147,6 +147,7 @@ own key do. Their fold is tolerant: a torn line is skipped, never a reason to si
 | `noAuthRefusal(hangarRoot)` | Why `--no-auth` must not be used here, or nothing | `crewhaus hangar --no-auth` |
 | `rotateBootstrap(hangarRoot, {localActor, socketOnly?, tcp?, now?})` | Replace Home's own key | `crewhaus hangar rotate-token` |
 | `readOwnerSettings`, `writeOwnerBlock`, `SETTINGS_FILENAME`, `OWNER_BLOCKS` | The owner's settings blocks | Home's boot, `crewhaus access proxy` |
+| `ownerSettingsProblem(hangarRoot)` | Why `writeOwnerBlock` would refuse the settings file as it is, or nothing | `crewhaus hangar expose` |
 | `readIngressSettings(hangarRoot)`, `TUNNEL_NAME_RE` | Home's public address for webhooks: `absent`, `set` or `invalid`, read when it is needed; what a tunnel may be named | Home's ingress listener, `crewhaus hangar expose` |
 | `isLoopbackAddress`, `parseCidr`, `cidrContains` | Addresses as bytes | `authenticate` |
 | `HOME_SOCKET`, `PROXY_SOCKET`, `PROXY_SECRET_HEADER`, `SIGN_IN_LIMITS`, `BOOTSTRAP_PRINCIPAL` | Names and lifetimes | Home, the CLI |

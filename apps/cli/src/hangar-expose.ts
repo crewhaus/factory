@@ -12,13 +12,12 @@
  *   `--json`, its receipt or a warning. Nothing here installs or starts `cloudflared`.
  * - Every change is one receipted command, which names the address and never a token.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   type IngressSettings,
+  type IngressSettingsRead,
   type LocalIdentity,
-  SETTINGS_FILENAME,
   TUNNEL_NAME_RE,
+  ownerSettingsProblem,
   readIngressSettings,
   writeOwnerBlock,
 } from "@crewhaus/access-control";
@@ -135,7 +134,7 @@ function namesOf(args: FamilyArgs): Names | string {
   const given = (flag: string) => args.values.get(flag)?.[0];
   const [host, zoneName] = [given("hostname"), given("zone")];
   if (host === undefined || zoneName === undefined) {
-    return "needs --hostname <h> and --zone <z> (or --off to close the address)";
+    return "needs --hostname <h> and --zone <z> (or --off for Home to stop listening there)";
   }
   const hostname = host.toLowerCase();
   const zone = zoneName.toLowerCase();
@@ -153,28 +152,13 @@ function namesOf(args: FamilyArgs): Names | string {
   return { hostname, zone, tunnel };
 }
 
-/** Why the owner's settings cannot be changed here: the file is there and is no JSON object. */
-function settingsProblem(hangarRoot: string): string | undefined {
-  const path = join(hangarRoot, SETTINGS_FILENAME);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    return `${path} cannot be read as JSON; fix it by hand first`;
-  }
-  return typeof raw === "object" && raw !== null && !Array.isArray(raw)
-    ? undefined
-    : `${path} is not a JSON object; fix it by hand first`;
-}
-
 async function expose(args: FamilyArgs, deps: ExposeDeps): Promise<ExposeOutput> {
   const off = args.booleans.has("off");
   if (args.positional.length > 0) {
     throw new Error(`${LABEL}: unexpected argument "${args.positional[0]}"`);
   }
   if (off && args.values.size > 0) {
-    throw new Error(`${LABEL}: --off closes the address there is; it takes no name`);
+    throw new Error(`${LABEL}: --off takes no name: Home stops listening at the address it has`);
   }
   const names = off ? undefined : namesOf(args);
   if (typeof names === "string") return refused("invalid", names);
@@ -184,12 +168,12 @@ async function expose(args: FamilyArgs, deps: ExposeDeps): Promise<ExposeOutput>
   });
   if (!owner.ok) return refused("forbidden", owner.reason);
   const hangarRoot = resolveHangarRoot(env);
-  const problem = settingsProblem(hangarRoot);
+  const problem = ownerSettingsProblem(hangarRoot);
   if (problem !== undefined) return refused("invalid", problem);
   const json = args.booleans.has("json");
   const read = readIngressSettings(hangarRoot);
   if (names === undefined) return close(hangarRoot, read, env, deps, json);
-  return open(names, hangarRoot, read.state === "set" ? read.ingress : undefined, env, deps, json);
+  return open(names, hangarRoot, read, env, deps, json);
 }
 
 /** The one command a change is made by, its receipt written first. */
@@ -287,18 +271,32 @@ function cloudflareRefusal(err: unknown): { readonly code: ErrorCode; readonly l
   };
 }
 
+/** Home's settings say something else of the address than when this command read them. */
+const changedMeanwhile = (): ServiceSetupError =>
+  new ServiceSetupError(
+    "harness",
+    "Home's public address was changed while this ran, so its settings stay as they are now.",
+    { code: "in_use" },
+  );
+
 type Opened =
   | { readonly applied: HomeIngressResult }
-  | { readonly problem: ReturnType<typeof cloudflareRefusal>; readonly done: AppliedChange[] };
+  | {
+      readonly problem: ReturnType<typeof cloudflareRefusal>;
+      readonly done: AppliedChange[];
+      /** Cloudflare said no to the step that failed, so that step changed nothing. */
+      readonly answeredNo: boolean;
+    };
 
 async function open(
   names: Names,
   hangarRoot: string,
-  before: IngressSettings | undefined,
+  read: IngressSettingsRead,
   env: Readonly<Record<string, string | undefined>>,
   deps: ExposeDeps,
   json: boolean,
 ): Promise<ExposeOutput> {
+  const before = read.state === "set" ? read.ingress : undefined;
   const auth = await cloudflareAuth(env, deps, json);
   if (!("apiToken" in auth)) return auth;
   const port = before?.port ?? (await freePort(deps.probePort ?? defaultPortProbe));
@@ -308,9 +306,12 @@ async function open(
       `every port from ${FIRST_PORT} to ${LAST_PORT} is in use, and Home's webhook listener needs one; free one, then run this again`,
     );
   }
+  const ours =
+    before?.publicUrl === `https://${names.hostname}` &&
+    (before.tunnel ?? names.tunnel) === names.tunnel;
   let plan: HomeIngressPlan;
   try {
-    plan = await planHomeIngress(auth, { ...names, port }, deps.cloudflare);
+    plan = await planHomeIngress(auth, { ...names, port, ours }, deps.cloudflare);
   } catch (err) {
     const { code, lines } = cloudflareRefusal(err);
     return refused(code, ...lines, "Nothing was changed.");
@@ -327,8 +328,16 @@ async function open(
           status: "done",
           observed: `${summary} ${outcome}`,
         }));
+    // Somebody may have run this, or --off, since it read the settings: theirs stands.
+    const asRead = (): void => {
+      const now = readIngressSettings(hangarRoot);
+      if (Bun.deepEquals(now, read) || Bun.deepEquals(now, { state: "set", ingress })) return;
+      throw changedMeanwhile();
+    };
     try {
+      asRead();
       const applied = await applyHomeIngress(auth, plan, deps.cloudflare, (c) => done.push(c));
+      asRead();
       writeOwnerBlock(hangarRoot, "ingress", ingress);
       const observed = `${hostname} in the zone ${zone}, through the tunnel ${tunnel} to port ${port}`;
       return {
@@ -342,7 +351,7 @@ async function open(
       return {
         failed: true,
         effects: effects(),
-        value: { problem: cloudflareRefusal(err), done },
+        value: { problem: cloudflareRefusal(err), done, answeredNo: saidNo(err) },
       };
     }
   });
@@ -361,14 +370,14 @@ async function open(
       code,
       ...lines,
       ...made,
-      "Home has not opened the address. Run the same command again to finish.",
+      ...unfinishedLines(hangarRoot, ingress, value),
       `receipt ${receipt.id}`,
     );
   }
   const { applied } = value;
   const shown = await showConnector(auth, plan, applied, deps, json);
   const next = [...connectorLines(applied, shown), ...appLines(hangarRoot, ingress, before)];
-  const old = before !== undefined && before.publicUrl !== ingress.publicUrl ? before : undefined;
+  const old = before !== undefined && leftOf(before, ingress).length > 0 ? before : undefined;
   if (json) {
     const view = {
       receipt,
@@ -377,7 +386,7 @@ async function open(
       port,
       connector: applied.needsConnector ? "needed" : "attached",
       next,
-      ...(old !== undefined ? leftView(old) : {}),
+      ...(old !== undefined ? leftView(old, ingress) : {}),
     };
     return { lines: [jsonOut(view)], exitCode: 0 };
   }
@@ -390,6 +399,7 @@ async function open(
         ? leftLines(
             old,
             "The address before this one is still set up at Cloudflare, for you to remove there:",
+            ingress,
           )
         : []),
       "Home looks every ten minutes whether the address reaches it: crewhaus github status says so.",
@@ -430,7 +440,7 @@ function connectorLines(applied: HomeIngressResult, shown: Shown): readonly stri
   const tunnel = applied.tunnelName;
   if (shown === "attached") {
     return [
-      `The tunnel ${tunnel} has a connector already. It has to run on this computer to reach Home.`,
+      `The tunnel ${tunnel} has a connector already. It has to run on this computer, and on no other, to reach Home.`,
     ];
   }
   const waits = `Nothing reaches Home until cloudflared runs on this computer for the tunnel ${tunnel}`;
@@ -472,70 +482,144 @@ function appLines(
 // Stopping
 // ---------------------------------------------------------------------------
 
-type Left = { readonly kind: string; readonly name: string; readonly line: string };
+type Left = {
+  readonly kind: "rules" | "dns-record" | "connector";
+  readonly name: string;
+  readonly line: string;
+  /** What has to hold before it may go. */
+  readonly onlyIf?: string;
+};
 
-/** What an address leaves in the owner's Cloudflare account, by name. */
-function leftOf({ publicUrl, tunnel }: IngressSettings): readonly Left[] {
-  const { hostname } = new URL(publicUrl);
+/**
+ * What an address leaves in the owner's Cloudflare account, by name. What `now`, the address
+ * Home has instead, still needs is not among it.
+ */
+function leftOf(was: IngressSettings, now?: IngressSettings): readonly Left[] {
+  const { hostname } = new URL(was.publicUrl);
+  const { tunnel } = was;
+  const sameHost = now?.publicUrl === was.publicUrl;
+  const sameTunnel = now !== undefined && now.tunnel === tunnel;
+  const onlyIf = "the tunnel serves nothing else";
   return [
-    {
-      kind: "rules",
-      name: hostname,
-      line: `the two rules for ${hostname} in ${tunnel !== undefined ? `the tunnel ${tunnel}` : "the tunnel that serves it"}`,
-    },
-    { kind: "dns-record", name: hostname, line: `the DNS record ${hostname}` },
-    ...(tunnel !== undefined
-      ? [
+    ...(sameHost && (sameTunnel || tunnel === undefined)
+      ? []
+      : [
           {
-            kind: "connector",
-            name: tunnel,
-            line: `the connector of the tunnel ${tunnel}, if that tunnel serves nothing else`,
+            kind: "rules" as const,
+            name: hostname,
+            line: `the two rules for ${hostname} in ${tunnel !== undefined ? `the tunnel ${tunnel}` : "the tunnel that serves it"}`,
           },
-        ]
-      : []),
+        ]),
+    ...(sameHost
+      ? []
+      : [{ kind: "dns-record" as const, name: hostname, line: `the DNS record ${hostname}` }]),
+    ...(sameTunnel || tunnel === undefined
+      ? []
+      : [
+          {
+            kind: "connector" as const,
+            name: tunnel,
+            onlyIf,
+            line: `the connector of the tunnel ${tunnel}, if ${onlyIf}`,
+          },
+        ]),
   ];
 }
 
 /** The same as data: the names, and where the address leads until they are gone. */
-const leftView = (ingress: IngressSettings) => ({
-  left: leftOf(ingress).map(({ kind, name }) => ({ kind, name })),
-  stillLeadsTo: { address: ingress.publicUrl, port: ingress.port },
+const leftView = (was: IngressSettings, now?: IngressSettings) => ({
+  left: leftOf(was, now).map(({ line: _line, ...left }) => left),
+  stillLeadsTo:
+    now?.publicUrl === was.publicUrl ? null : { address: was.publicUrl, port: was.port },
 });
 
 /** What is left, after what the address does until it is gone. */
-const leftLines = (ingress: IngressSettings, heading: string): readonly string[] => [
-  `Until these are gone, ${ingress.publicUrl}/hooks/ still leads to port ${ingress.port} of this computer while cloudflared runs: whatever listens there next gets what is sent.`,
+const leftLines = (
+  was: IngressSettings,
+  heading: string,
+  now?: IngressSettings,
+  leads = "still leads",
+): readonly string[] => [
+  ...(now?.publicUrl === was.publicUrl
+    ? []
+    : [
+        `Until these are gone, ${was.publicUrl}/hooks/ ${leads} to port ${was.port} of this computer while cloudflared runs: whatever listens there next gets what is sent.`,
+      ]),
   heading,
-  ...leftOf(ingress).map(({ line }) => `  ${line}`),
+  ...leftOf(was, now).map(({ line }) => `  ${line}`),
 ];
+
+/** Cloudflare answered with a refusal; an error of its own, or none, says less. */
+function saidNo(err: unknown): boolean {
+  const status = err instanceof ServiceSetupError ? err.options.status : undefined;
+  return status !== undefined && status >= 400 && status < 500;
+}
+
+/** Where a command that ended half way leaves Home, and what it left at Cloudflare. */
+function unfinishedLines(
+  hangarRoot: string,
+  ingress: IngressSettings,
+  { done, answeredNo }: Extract<Opened, { readonly done: AppliedChange[] }>,
+): readonly string[] {
+  const read = readIngressSettings(hangarRoot);
+  const now = read.state === "set" ? read.ingress : undefined;
+  const lines = [
+    now?.publicUrl === ingress.publicUrl
+      ? "Home keeps the address as it was. Run the same command again to finish."
+      : "Home has not opened the address. Run the same command again to finish.",
+  ];
+  // The steps are the tunnel, its rules, then the DNS record: without rules nothing leads here.
+  if (done.length === 0 || (done.length === 1 && answeredNo)) return lines;
+  if (leftOf(ingress, now).length === 0) return lines;
+  return [
+    ...lines,
+    ...leftLines(
+      ingress,
+      "If you do not finish, remove what there is of these at Cloudflare:",
+      now,
+      done.length > 2 ? "still leads" : "can lead",
+    ),
+  ];
+}
 
 async function close(
   hangarRoot: string,
-  read: ReturnType<typeof readIngressSettings>,
+  read: IngressSettingsRead,
   env: Readonly<Record<string, string | undefined>>,
   deps: ExposeDeps,
   json: boolean,
 ): Promise<ExposeOutput> {
   if (read.state === "absent") {
-    const line = "Home has no public address.";
-    const view = { address: null, left: [], stillLeadsTo: null };
-    return { lines: json ? [jsonOut(view)] : [line], exitCode: 0 };
+    // Nothing was asked of Cloudflare, so what is there is not known, and not said to be nothing.
+    const note =
+      "What an earlier crewhaus hangar expose set up at Cloudflare stays there until you remove it; its receipt names it.";
+    const view = { address: null, left: null, stillLeadsTo: null, note };
+    return {
+      lines: json ? [jsonOut(view)] : ["Home has no public address.", note],
+      exitCode: 0,
+    };
   }
   const answer = await submit(env, deps, undefined, async () => {
+    // Read again: what goes is the address that is there now.
+    const held = readIngressSettings(hangarRoot);
+    const was = held.state === "set" ? held.ingress : undefined;
     writeOwnerBlock(hangarRoot, "ingress", undefined);
     const effect: ReceiptEffect = {
       kind: "settings",
       ref: INGRESS_SETTINGS_REF,
       status: "done",
-      observed: read.state === "set" ? `closed ${read.ingress.publicUrl}` : "closed",
+      observed:
+        was !== undefined
+          ? `Home stops listening at ${was.publicUrl}; it still leads to port ${was.port} until its rules and DNS record at Cloudflare are gone`
+          : "Home stops listening",
     };
-    return { effects: [effect], value: undefined };
+    return { effects: [effect], value: was };
   });
   if (!answer.ok) return refused(answer.refusal.code, answer.refusal.message);
   const receipt: CommandReceipt = answer.receipt;
-  const was = read.state === "set" ? read.ingress : undefined;
+  const was = answer.replayed ? undefined : answer.value;
   if (json) {
-    const left = was !== undefined ? leftView(was) : { left: [], stillLeadsTo: null };
+    const left = was !== undefined ? leftView(was) : { left: null, stillLeadsTo: null };
     const view = { receipt, address: null, ...left };
     return { lines: [jsonOut(view)], exitCode: 0 };
   }

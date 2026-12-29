@@ -4,12 +4,13 @@
  * not right is warned about and ignored; a write changes one block and nothing else.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   SETTINGS_FILENAME,
   homeAddressOf,
   modelConnectionOf,
+  ownerSettingsProblem,
   readIngressSettings,
   readModelConnection,
   readOwnerSettings,
@@ -208,6 +209,50 @@ describe("the ingress block", () => {
     writeFileSync(join(torn, SETTINGS_FILENAME), "{");
     expect(readIngressSettings(torn).state).toBe("invalid");
     expect(readIngressSettings(withSettings([ingress])).state).toBe("invalid");
+  });
+});
+
+describe("whether the settings file can be changed", () => {
+  const model = { provider: "anthropic", model: "m" };
+  const writeFails = (dir: string) => {
+    try {
+      writeOwnerBlock(dir, "model", model);
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return undefined;
+  };
+
+  test("is answered as the write itself decides it, and the answer changes nothing", () => {
+    const missing = tempDir();
+    const good = withSettings(OWNER);
+    for (const dir of [missing, join(missing, "not-made-yet"), good]) {
+      expect(ownerSettingsProblem(dir)).toBeUndefined();
+    }
+    expect(existsSync(join(missing, SETTINGS_FILENAME))).toBe(false);
+    expect(writeFails(good)).toBeUndefined();
+
+    const folder = tempDir();
+    mkdirSync(join(folder, SETTINGS_FILENAME));
+    const torn = tempDir();
+    writeFileSync(join(torn, SETTINGS_FILENAME), "{");
+    const cases: Array<[string, string]> = [
+      [folder, "is not a regular file"],
+      [torn, "cannot be read as JSON"],
+      [withSettings([1]), "is not a JSON object"],
+    ];
+    if (process.platform !== "win32") {
+      for (const target of [join(good, SETTINGS_FILENAME), join(good, "nothing-there")]) {
+        const linked = tempDir();
+        symlinkSync(target, join(linked, SETTINGS_FILENAME));
+        cases.push([linked, "is a symbolic link"]);
+      }
+    }
+    for (const [dir, why] of cases) {
+      const said = ownerSettingsProblem(dir);
+      expect(said).toContain(why);
+      expect(writeFails(dir)).toBe(said as string);
+    }
   });
 });
 
