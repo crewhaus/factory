@@ -39,7 +39,12 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { EffectiveParams, ProviderRequest } from "@crewhaus/adapter-anthropic";
 import { buildRedactionNotice } from "@crewhaus/boundary-classifier";
 import { SESSION_ID_PATTERN, type Trigger } from "@crewhaus/control-contract";
-import { ensureDigestKey, keyedDigest, readDigestKey } from "@crewhaus/control-records";
+import {
+  ensureDigestKey,
+  followDigestKey,
+  keyedDigest,
+  readDigestKey,
+} from "@crewhaus/control-records";
 import {
   type ContextBlockKind,
   type ContextManifestFile,
@@ -186,23 +191,24 @@ export function fingerprinter(key: CryptoKey | undefined): Fingerprinter {
 }
 
 /**
- * The digest key a loop's fingerprints use: the harness's key at `root`, the
- * root its control records live under (`ledgerRoot`), created there by the
- * first run that needs it, or only read where a run writes no control records
- * of its own (`writesRecords: false` for `runLedgerDir: null`, and inside a
- * tenant context). `undefined` when there is no key to use.
+ * The digest key a loop's fingerprints use, as its file holds it at each call
+ * (`followDigestKey`): the harness's key at `root`, the root its control records
+ * live under (`ledgerRoot`), created there by the first call when it is missing,
+ * or only read where a run writes no control records of its own
+ * (`writesRecords: false` for `runLedgerDir: null`, and inside a tenant
+ * context). `undefined` when there is no key to use.
  */
-export async function contextDigestKey(
+export function contextDigestKey(
   root: string,
   writesRecords: boolean,
-): Promise<CryptoKey | undefined> {
-  try {
-    const readOnly = !writesRecords || currentTenantContext() !== undefined;
-    const key = readOnly ? await readDigestKey(root) : await ensureDigestKey(root);
-    return key.state === "present" ? key.hmac : undefined;
-  } catch {
-    return undefined;
-  }
+): () => Promise<CryptoKey | undefined> {
+  return followDigestKey({
+    root,
+    read: (first) => {
+      const makes = first && writesRecords && currentTenantContext() === undefined;
+      return makes ? ensureDigestKey(root) : readDigestKey(root);
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +637,7 @@ export function createManifestRecorder(args: {
   readonly bus: TraceEventBus;
   readonly records: boolean;
   readonly write: RecordEvent;
-  /** Resolves the loop's digest key; called at most once. */
+  /** The loop's digest key as it is now; asked for each digest. */
   readonly digestKey: () => Promise<CryptoKey | undefined>;
   /** The tools the loop carries. */
   readonly inSpec: number;
@@ -642,17 +648,26 @@ export function createManifestRecorder(args: {
   const env = args.env ?? process.env;
   const assembledOn = runStampsEnabled(env);
   const { runContext, bus } = args;
-  let fpPromise: Promise<Fingerprinter> | undefined;
-  const fingerprints = (): Promise<Fingerprinter> => {
-    fpPromise ??= args.digestKey().then(fingerprinter, () => fingerprinter(undefined));
-    return fpPromise;
-  };
-  // Frozen regions and files are digested once per loop; a volatile region
+  // Everything made with one key, started anew when the key is another one.
+  // Frozen regions and files are digested once under it; a volatile region
   // keeps its last value, so an unchanged plan is not digested every call.
-  const frozenDigests = new Map<string, Promise<string>>();
-  const lastVolatile = new Map<string, { text: string; digest: Promise<string> }>();
+  type MadeWith = {
+    readonly key: CryptoKey | undefined;
+    readonly fp: Fingerprinter;
+    readonly frozenDigests: Map<string, Promise<string>>;
+    readonly lastVolatile: Map<string, { text: string; digest: Promise<string> }>;
+  };
+  let made: MadeWith | undefined;
+  const underKey = async (): Promise<MadeWith> => {
+    const key = await args.digestKey().catch(() => undefined);
+    if (made === undefined || made.key !== key) {
+      made = { key, fp: fingerprinter(key), frozenDigests: new Map(), lastVolatile: new Map() };
+    }
+    return made;
+  };
+  const fingerprints = async (): Promise<Fingerprinter> => (await underKey()).fp;
   const digest = async (kind: string, text: string, frozen: boolean): Promise<string> => {
-    const fp = await fingerprints();
+    const { fp, frozenDigests, lastVolatile } = await underKey();
     if (frozen) {
       const key = `${kind}\u0000${text}`;
       let known = frozenDigests.get(key);

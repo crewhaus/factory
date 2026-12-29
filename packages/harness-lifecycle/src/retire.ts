@@ -122,6 +122,9 @@ export type RetirementSteps = {
   pushKnowledge(archiveDir: string): Promise<StepOutcome>;
   /** Tombstone the registry entry (delete versions → clears pins). */
   tombstoneRegistry(): Promise<StepOutcome>;
+  /** Asked right before the state moves, when nothing of the harness runs any more: whether the
+   *  host can make what the archive keeps ready. A failure leaves the state where it is. */
+  beforeMove?(): Promise<StepOutcome>;
   /** Disable the harness again in its live directory. After the archive, which moved its
    *  operator record away with the rest of its state. */
   keepDisabled?(): Promise<StepOutcome>;
@@ -531,6 +534,19 @@ export async function runRetirement(opts: RunRetirementOptions): Promise<RunReti
   let removedState = false;
   const stateDir = join(plan.harnessDir, ".crewhaus");
   if (performArchive && existsSync(stateDir)) {
+    const ready = (await steps.beforeMove?.()) ?? { step: "beforeMove", ok: true, detail: "" };
+    if (!ready.ok) {
+      record(ready);
+      writeLogDurably(logPath, preMoveLog);
+      const disabled = outcomes.some((o) => o.step === "stopAndDisable" && o.ok);
+      throw new RetireError(
+        `not archived: ${ready.detail}. The live .crewhaus state was left where it is.${
+          disabled
+            ? " The harness stays disabled; `crewhaus daemon enable` allows starts again."
+            : ""
+        }`,
+      );
+    }
     const movedTo = join(plan.archiveDir, "crewhaus-state");
     // The state backup already captured a byte-identical tarball; MOVE the
     // live dir into the archive too (belt + braces) then it's removed from the

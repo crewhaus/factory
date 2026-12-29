@@ -14,6 +14,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -689,6 +690,73 @@ describe("PermissionsSuggest", () => {
     const suggestions = out["suggestions"] as Array<{ type: string; pattern: string }>;
     expect(suggestions[0]?.type).toBe("alwaysAsk");
     expect(suggestions.every((s) => s.type !== "alwaysDeny")).toBe(true);
+  });
+
+  describe("a conversation that used a person's profile, and one it started", () => {
+    const [USED, CHILD, PLAIN] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const asked = (dir: string, id: string, where: string) =>
+      askSession(dir, id, { toolName: "Read", input: { path: `${where}.md` }, approved: 3 });
+    const SESSIONS = path.join(".crewhaus", "sessions");
+    const PEOPLE = path.join(".crewhaus", "run", "control", "people");
+    /** The conversations in `dir`, with the record of what the first of them used. */
+    function conversations(dir: string): void {
+      const log = asked(dir, USED, "about-used");
+      const start = { kind: "sub_agent_start", payload: { childSessionId: CHILD } };
+      appendFileSync(log, `${JSON.stringify(start)}\n`);
+      asked(dir, CHILD, "about-child");
+      mkdirSync(path.join(dir, PEOPLE), { recursive: true });
+      const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: USED };
+      writeFileSync(path.join(dir, PEOPLE, "touched.jsonl"), `${JSON.stringify(row)}\n`);
+      writeFileSync(path.join(dir, SESSIONS, ".people"), "");
+    }
+    const mined = async (args: Record<string, unknown> = {}) => {
+      const out = await callJson(permissionsSuggest, args);
+      expect(JSON.stringify(out)).not.toMatch(/about-(?:used|child)/);
+      const { mined: ids, conversationsLeftOut } = out["mined"] as Record<string, unknown>;
+      const patterns = (out["suggestions"] as Array<{ pattern: string }>).map((s) => s.pattern);
+      return { ids, conversationsLeftOut, patterns, unknown: JSON.stringify(out["unknown"]) };
+    };
+
+    test("give no rule and no count, in this harness or another", async () => {
+      makeHarness(tmp, "bot");
+      // The other one first, while this one has no record of its own.
+      for (const dir of ["bot", "."]) {
+        conversations(path.join(tmp, dir));
+        asked(path.join(tmp, dir), PLAIN, "docs");
+        const args = dir === "." ? {} : { dir };
+        const { unknown, ...read } = await mined(args);
+        expect(read).toEqual({
+          ids: [PLAIN],
+          conversationsLeftOut: 2,
+          patterns: ["Read(docs.md)"],
+        });
+        expect(unknown).toContain("2 conversation(s) used a person's profile");
+      }
+    });
+
+    test("nor does any other, when which ones they are can't be told", async () => {
+      conversations(tmp);
+      asked(tmp, PLAIN, "docs");
+      rmSync(path.join(tmp, PEOPLE), { recursive: true });
+      const { unknown, ...read } = await mined();
+      expect(read).toEqual({ ids: [], conversationsLeftOut: 3, patterns: [] });
+      expect(unknown).toContain("could not be read whole");
+    });
+
+    test("are known by what a log or the trace beside it says, where no record is", async () => {
+      appendFileSync(asked(tmp, USED, "about-used"), '{"kind":"people_projected","payload":{}}\n');
+      asked(tmp, CHILD, "about-child");
+      const trace = { kind: "people_context", slot: "asker", grant: "pgr_x", rev: 1, items: 1 };
+      const beside = path.join(tmp, SESSIONS, `${CHILD}.events.jsonl`);
+      writeFileSync(beside, `${JSON.stringify(trace)}\n`);
+      asked(tmp, PLAIN, "docs");
+      const { ids, conversationsLeftOut } = await mined();
+      expect([ids, conversationsLeftOut]).toEqual([[PLAIN], 2]);
+    });
   });
 
   test("below the ask threshold nothing is proposed", async () => {

@@ -279,6 +279,7 @@ import {
   peopleGuardCovers,
   peopleGuardFor,
   peopleGuardOf,
+  recordCarriedOn,
   underPeopleGuard,
 } from "./people-guard";
 import { type PeopleSeam, createPeopleTurns } from "./people-seam";
@@ -5304,6 +5305,17 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       : createRunContext({ sessionId }),
   );
   if (resumedMessages !== undefined) tagReplayedToolResults(runContext, resumedMessages);
+  // A run that carries on a conversation that used profile notes is on record as one of its
+  // runs before anything else of the run is written, and before a model is asked.
+  if (opts.resume !== undefined) {
+    const { parent } = runFactsOf(runContext, opts, sessionId);
+    const run = { run: runContext.runId, ...(parent !== undefined ? { parent } : {}) };
+    if (!(await recordCarriedOn(opts, peoplePlaces(opts), run))) {
+      throw new RuntimeError(
+        `cannot --resume "${sessionId}": it used private profile notes, and that this run carries it on could not be recorded in .crewhaus/run/control/people/touched.jsonl. Check that the harness's .crewhaus folder can be written to, then resume it again.`,
+      );
+    }
+  }
 
   // G01 — surface the max-tokens lift once, at boot (see `effectiveMaxTokens`).
   if (effectiveMaxTokens !== maxTokens) {
@@ -6409,16 +6421,11 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         .join(", ")}\n`,
     );
   }
-  // The loop's digest key, resolved once for its manifests and its
-  // knowledge usage alike.
-  let loopDigestKey: Promise<CryptoKey | undefined> | undefined;
-  const digestKey = (): Promise<CryptoKey | undefined> => {
-    loopDigestKey ??= contextDigestKey(
-      ledgerRoot(opts, opts.settingsDir),
-      opts.runLedgerDir !== null,
-    );
-    return loopDigestKey;
-  };
+  // The loop's digest key, one for its manifests and its knowledge usage alike.
+  const digestKey = contextDigestKey(
+    ledgerRoot(opts, opts.settingsDir),
+    opts.runLedgerDir !== null,
+  );
   // Run records (`./run-records`): what each main model call is given, by
   // reference, and the counts-only `context_assembled` event.
   const manifestRecorder = createManifestRecorder({

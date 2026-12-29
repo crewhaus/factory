@@ -137,6 +137,9 @@ puts the reason in its result:
   it, and so do its malformed lines. `auditRecords` is a count of records that
   were read, and anything standing between it and the whole directory is in
   `incomplete`.
+- `SpecAdvise` goes by no conversation that used a person's profile, nor one it
+  started, and by none when which ones they are can't be told. `incomplete` and
+  `sources.sessions.leftOut` count their files.
 - `SpecAdvise` reads the proof bundles the provability gate saved for its
   failing turns, because the session log carries only the counts and the
   provability finding needs the reasons to name the most common one.

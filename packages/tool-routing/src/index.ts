@@ -51,6 +51,7 @@
 
 import { constants, accessSync, existsSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { callerLeftOut } from "@crewhaus/control-records";
 import {
   clearRouteFreeze,
   openScoreboard,
@@ -415,6 +416,9 @@ export const routeControl: RegisteredTool = buildTool({
     }
 
     if (input.action === "freeze") {
+      // The marker keeps the caller's note.
+      const leftOut = callerLeftOut(ctx, process.cwd(), process.env);
+      if (leftOut !== undefined) return refusal(tool, "refused", leftOut);
       // `writeRouteFreeze` THROWS on a version that trims to empty, and
       // `z.string().min(1)` happily admits " ". Checking the trimmed value —
       // the one the library acts on — rather than the spelling the caller
@@ -940,6 +944,9 @@ export const experimentLedger: RegisteredTool = buildTool({
       if (input.version === undefined || input.outcome === undefined) {
         return refusal(tool, "bad-input", "record needs both a version and an outcome");
       }
+      // The ledger keeps the names and the source as the caller gives them.
+      const leftOut = callerLeftOut(ctx, process.cwd(), process.env);
+      if (leftOut !== undefined) return refusal(tool, "refused", leftOut);
       // The schema says `.finite()`, and the schema is advisory: `execute`
       // takes `unknown` and nothing between here and the tool call is
       // guaranteed to have run it. The check is repeated on the value that

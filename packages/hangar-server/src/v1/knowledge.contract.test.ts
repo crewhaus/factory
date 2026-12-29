@@ -1047,16 +1047,20 @@ describe("what a receipt says of search", () => {
 
 /** Record that a conversation used a person's profile. */
 async function touch(dir: string, session: string): Promise<void> {
-  const written = await appendTouchedRow(dir, {
-    at: "2026-12-01T00:00:00.000Z",
-    session,
-    grant: mintId("pgr"),
-    rev: 1,
-    slot: "asker",
-    purpose: "communication",
-    domains: ["work"],
-    claims: 1,
-  });
+  const written = await appendTouchedRow(
+    dir,
+    {
+      at: "2026-12-01T00:00:00.000Z",
+      session,
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "asker",
+      purpose: "communication",
+      domains: ["work"],
+      claims: 1,
+    },
+    { sessionRoot: join(dir, ".crewhaus", "sessions") },
+  );
   expect(written).toBe(true);
 }
 
@@ -1323,9 +1327,11 @@ describe("what was written in a conversation that used a person's profile", () =
     const { h, offered, back, files } = await versions("linked-logs");
     const outside = join(home.t.workspace, "linked-logs-elsewhere");
     mkdirSync(outside);
+    expect(await offered()).toBe(true);
     rmSync(join(h.dir, ".crewhaus", "sessions"), { recursive: true, force: true });
     symlinkSync(outside, join(h.dir, ".crewhaus", "sessions"), "junction");
-    expect(await offered()).toBe(true);
+    // The harness's people mark may be in that folder, with no other people record there.
+    expect(await offered()).not.toBe(true);
     await touch(h.dir, SESSION);
     const before = files();
     // Every version that names one may be about a person, the current one too.

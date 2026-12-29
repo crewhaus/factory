@@ -52,7 +52,7 @@ export function isSpecName(name: string): boolean {
 
 /** One place a store can be: the harness's own, or a customer's. */
 export type StoreRoot = {
-  /** Relative to the harness: `.crewhaus`, or a customer's directory. */
+  /** Relative to the harness: its state folder (`.crewhaus`), or a customer's directory. */
   readonly base: string;
   readonly partition?: string;
 };
@@ -62,7 +62,7 @@ export type StoreRoot = {
  * are noted and never read.
  */
 export function storeRoots(read: HarnessRead): StoreRoot[] {
-  const roots: StoreRoot[] = [{ base: ".crewhaus" }];
+  const roots: StoreRoot[] = [{ base: read.stateDirName }];
   const dir = read.directory(read.tenantsRoot, "customers");
   if (dir === undefined) {
     if (read.notes().some((n) => n.store === "customers" && n.code === "outside-harness")) {
@@ -144,7 +144,7 @@ export function sessionEvidence(
 ): KnowledgeItem["evidence"] {
   if (session === undefined) return { status: "not-recorded" };
   // The harness's own sessions folder is asked only when it is its own.
-  if (base === ".crewhaus" && read.sessionsRel() === undefined) return { status: "evicted" };
+  if (base === read.stateDirName && read.sessionsRel() === undefined) return { status: "evicted" };
   const log = join(base, "sessions", `${session}.jsonl`);
   const written = read.modifiedAt(log);
   if (written === undefined) return { status: "evicted" };

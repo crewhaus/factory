@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionSummary } from "@crewhaus/session-store";
@@ -78,4 +79,54 @@ describe("summarizeSessionIntoIndex (#57)", () => {
     const events = parseSessionLog('{"kind":"a"}\nnot json\n{"kind":"b"}\n');
     expect(events.map((e) => e.kind)).toEqual(["a", "b"]);
   });
+});
+
+describe("crewhaus sessions summarize --evicted", () => {
+  test("writes no summary of what a conversation that used a profile started, though that goes first", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sessions-evicted-"));
+    try {
+      const sessions = join(root, ".crewhaus", "sessions");
+      const people = join(root, ".crewhaus", "run", "control", "people");
+      for (const dir of [sessions, people]) mkdirSync(dir, { recursive: true });
+      const [parent, child, plain] = ["a1", "a2", "a3"].map((end) => `sess_00000000000000${end}`);
+      const jsonl = (values: readonly unknown[]) =>
+        values.map((value) => `${JSON.stringify(value)}\n`).join("");
+      const old = "2026-01-01T00:00:00.000Z";
+      for (const id of [parent, child, plain]) {
+        const lines: unknown[] = [
+          { kind: "user_message", payload: { content: "hello" } },
+          { kind: "assistant_message", payload: { content: [{ type: "text", text: "done" }] } },
+        ];
+        if (id === parent) {
+          lines.push({ kind: "sub_agent_start", payload: { name: "h", childSessionId: child } });
+        }
+        writeFileSync(join(sessions, `${id}.jsonl`), jsonl(lines));
+        const meta = { id, name: "talk", target: "cli", model: "m", lastTurnIndex: 1 };
+        writeFileSync(
+          join(sessions, `${id}.json`),
+          JSON.stringify({ ...meta, createdAt: old, updatedAt: old }),
+        );
+        for (const ext of ["json", "jsonl"]) {
+          await utimes(join(sessions, `${id}.${ext}`), new Date(old), new Date(old));
+        }
+      }
+      writeFileSync(join(people, "touched.jsonl"), jsonl([{ v: 1, at: old, session: parent }]));
+      const cli = join(import.meta.dir.replace(/([/\\])dist$/, "$1src"), "index.ts");
+      const proc = Bun.spawn([process.execPath, cli, "sessions", "summarize", "--evicted"], {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, HOME: root },
+      });
+      const said = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      expect(said).toContain("evicted 3 expired session(s); indexed 1 into");
+      const summaries = join(root, ".crewhaus", "sessions-index");
+      expect([parent, child, plain].map((id) => existsSync(join(summaries, `${id}.json`)))).toEqual(
+        [false, false, true],
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000); // one command, which a busy computer starts slowly
 });

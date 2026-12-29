@@ -1515,6 +1515,51 @@ describe("session tools", () => {
   test("a missing sessions directory is a readable refusal", async () => {
     expect(await call(sessionSummarize, {})).toContain("does not exist");
   });
+
+  test("a conversation that used a person's profile, or one it started, is in no answer that hands on what logs say", async () => {
+    const [used, child, plain] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`);
+    const words = "about-the-used-one";
+    const said = (text: string) =>
+      [
+        event("error", { message: text }, 1),
+        event("cost_accrual", { costUsdMicros: 5 }, 1),
+        "",
+      ].join("\n");
+    const start = `${event("sub_agent_start", { childSessionId: child }, 2)}\n`;
+    write(`.crewhaus/sessions/${used}.jsonl`, said(words) + start);
+    write(`.crewhaus/sessions/${child}.jsonl`, said(words));
+    write(`.crewhaus/sessions/${plain}.jsonl`, said("about the shop"));
+    write(".crewhaus/sessions/.people", "");
+    const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: used };
+    const records = ".crewhaus/run/control/people/touched.jsonl";
+    write(records, `${JSON.stringify(row)}\n`);
+    for (const tool of [sessionSummarize, traceQuery]) {
+      const swept = await call(tool, {});
+      expect(swept).toContain("about the shop");
+      expect(swept).not.toContain(words);
+      expect(JSON.parse(swept)).toMatchObject({ conversationsLeftOut: 2 });
+      for (const sessionId of [used, child, `${used}.jsonl`, `${used}.events`]) {
+        expect(await call(tool, { sessionId })).toContain("used a person's profile");
+      }
+      expect(await call(tool, { sessionId: plain })).toContain("about the shop");
+    }
+    // A cost is a number: all three are in the total.
+    expect(await callJson(costSummarize, {})).toMatchObject({ totals: { costUsdMicros: 15 } });
+    rmSync(path.join(tmp, records));
+    for (const tool of [sessionSummarize, traceQuery]) {
+      expect(await callJson(tool, {})).toMatchObject({ conversationsLeftOut: 3 });
+      expect(await call(tool, {})).not.toMatch(/about/);
+      expect(await call(tool, { sessionId: plain })).toContain("could not be read whole");
+    }
+    // Where no record is, by the trace beside its log.
+    rmSync(path.join(tmp, ".crewhaus", "run"), { recursive: true });
+    rmSync(path.join(tmp, ".crewhaus", "sessions", ".people"));
+    write(`.crewhaus/sessions/${child}.events.jsonl`, '{"kind":"people_context","items":1}\n');
+    expect(await callJson(sessionSummarize, {})).toMatchObject({
+      files: 2,
+      conversationsLeftOut: 1,
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

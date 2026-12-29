@@ -85,7 +85,7 @@ export function session(dir: string, id: string, at = new Date("2026-10-20T00:00
 
 /** Record that a conversation used a person's profile. */
 export async function touchedSession(dir: string, id: string): Promise<void> {
-  const ok = await appendTouchedRow(dir, {
+  const row = {
     at: NOW.toISOString(),
     session: id,
     grant: mintId("pgr"),
@@ -94,7 +94,8 @@ export async function touchedSession(dir: string, id: string): Promise<void> {
     purpose: "support",
     domains: ["work"],
     claims: 1,
-  });
+  };
+  const ok = await appendTouchedRow(dir, row, { sessionRoot: join(dir, ".crewhaus", "sessions") });
   if (!ok) throw new Error("no touched row was written");
 }
 

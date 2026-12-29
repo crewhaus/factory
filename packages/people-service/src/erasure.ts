@@ -584,7 +584,7 @@ async function partOf(
       grants,
       ...(sessionRoot !== undefined ? { sessionRoot } : {}),
     });
-    if (touched.unread > 0 || touched.truncated) unread();
+    if (touchedUndetermined(touched)) unread();
     sessions = touched.sessions;
     runs = touched.runs;
   }

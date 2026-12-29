@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -18,6 +19,7 @@ import {
   InvalidRetentionDateError,
   LOCAL_TENANT,
   RetentionConfigError,
+  formatExportReport,
   loadRetentionConfig,
   openHarnessRecordStore,
   parseRetentionDate,
@@ -423,6 +425,42 @@ describe("runRetentionExport", () => {
     expect(report.auditDays).toEqual([]);
     expect(report.chainTailCopied).toBe(false);
     expect(existsSync(join(outDir, "audit", "_chain-tail.json"))).toBe(false);
+  });
+
+  test("a conversation that used a profile is not in it, and none is when that can't be told", async () => {
+    const [used, plain] = ["sess_aaaaaaaaaaaaaaaa", "sess_bbbbbbbbbbbbbbbb"];
+    for (const id of [used, plain]) await makeSession(id as string, 40, true);
+    const people = join(root, ".crewhaus", "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    const touched = join(people, "touched.jsonl");
+    const at = "2026-07-01T00:00:00.000Z";
+    writeFileSync(touched, `${JSON.stringify({ v: 1, at, session: used })}\n`);
+    const files = (dir: string) => (existsSync(dir) ? readdirSync(dir).sort() : []);
+    const live = files(sessionsDir());
+    const outDir = join(root, "export");
+    const report = await runRetentionExport({ rootDir: root, outDir });
+    expect(report).toMatchObject({
+      sessions: [plain],
+      conversationsLeftOut: 1,
+      undetermined: false,
+    });
+    expect(files(join(outDir, "sessions"))).toEqual([`${plain}.json`, `${plain}.jsonl`]);
+    expect(readFileSync(join(outDir, "manifest.json"), "utf8")).toContain('"conversationsLeftOut"');
+    expect(formatExportReport(report).join("\n")).toContain("left out 1 session(s) that used");
+    writeFileSync(touched, "not a row\n");
+    const other = join(root, "other");
+    const untold = await runRetentionExport({ rootDir: root, outDir: other });
+    expect(untold).toMatchObject({ sessions: [], conversationsLeftOut: 2, undetermined: true });
+    expect(files(join(other, "sessions"))).toEqual([]);
+    expect(formatExportReport(untold).join("\n")).toContain("could not be read whole");
+    // A caller that has asked in more folders says which.
+    const asked = { sessions: new Set([plain as string]), undetermined: false };
+    const told = await runRetentionExport({ rootDir: root, outDir, dryRun: true, touched: asked });
+    expect([told.sessions, told.conversationsLeftOut]).toEqual([[used as string], 1]);
+    expect(files(sessionsDir())).toEqual(live);
+    // Such a conversation is let go like any other.
+    const { deleted } = await runRetentionSweep({ rootDir: root });
+    expect(deleted.map(({ id }) => id).sort()).toEqual([`session:${used}`, `session:${plain}`]);
   });
 
   test("dry run: export writes NOTHING and appends NO evidence (ops-review F1)", async () => {

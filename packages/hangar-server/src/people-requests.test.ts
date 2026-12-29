@@ -21,6 +21,7 @@ import { approvalItemRef } from "@crewhaus/attention";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
+  PEOPLE_MARKER,
   append,
   appendTouchedRow,
   readTouchedSessions,
@@ -105,18 +106,22 @@ function withSubAgent(dir: string): { readonly parent: Talk; readonly child: Tal
 }
 
 async function touch(dir: string, { session, run }: Talk, parent?: string): Promise<void> {
-  const written = await appendTouchedRow(dir, {
-    at: AT,
-    session,
-    run,
-    ...(parent !== undefined ? { parent } : {}),
-    grant: mintId("pgr"),
-    rev: 1,
-    slot: "asker",
-    purpose: "communication",
-    domains: ["work"],
-    claims: 1,
-  });
+  const written = await appendTouchedRow(
+    dir,
+    {
+      at: AT,
+      session,
+      run,
+      ...(parent !== undefined ? { parent } : {}),
+      grant: mintId("pgr"),
+      rev: 1,
+      slot: "asker",
+      purpose: "communication",
+      domains: ["work"],
+      claims: 1,
+    },
+    { sessionRoot: join(dir, ".crewhaus", "sessions") },
+  );
   expect(written).toBe(true);
 }
 
@@ -587,6 +592,7 @@ test("with every people record gone, a request's own mark still withholds it, an
     await parked(h.dir, conversation(h.dir)),
   ];
   rmSync(join(touchedFile(h.dir), ".."), { recursive: true });
+  rmSync(join(h.dir, ".crewhaus", "sessions", PEOPLE_MARKER));
   await expectServed(h, marked, false);
   await expectServed(h, plain, true);
 }, 30_000);

@@ -3,7 +3,7 @@
  * the list keeps it to its id, times and counts, and the transcript route refuses it.
  */
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logLine, makeFixtureHarness } from "./fixture";
 import { bootTestServer } from "./testkit";
@@ -136,7 +136,7 @@ describe("legacy session routes", () => {
     }
   });
 
-  test("with the sessions folder unreachable, every saved summary is withheld where people records are kept", async () => {
+  test("with the sessions folder unreachable, every saved summary is withheld: a people mark may be in it", async () => {
     const t = bootTestServer({ now: () => NOW });
     try {
       for (const holds of [true, false]) {
@@ -168,17 +168,25 @@ describe("legacy session routes", () => {
             `${JSON.stringify({ v: 1, at: "2026-08-02T00:00:00.000Z", session: TOUCHED, grant: GRANT })}\n`,
           );
         }
-        for (const session of [TOUCHED, PLAIN]) {
-          const rel = `.crewhaus/sessions-index/${session}.json`;
-          const res = await t.api(`/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`);
-          expect([holds, session, res.status]).toEqual([holds, session, holds ? 403 : 200]);
-          expect(JSON.stringify(res.body).includes("hello there")).toBe(!holds);
-          if (holds) expect(res.body["reason"]).toBe("people_withheld");
-        }
+        const summaries = async (served: boolean) => {
+          for (const session of [TOUCHED, PLAIN]) {
+            const rel = `.crewhaus/sessions-index/${session}.json`;
+            const res = await t.api(`/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`);
+            expect([holds, session, res.status]).toEqual([holds, session, served ? 200 : 403]);
+            expect(JSON.stringify(res.body).includes("hello there")).toBe(served);
+            if (!served) expect(res.body["reason"]).toBe("people_withheld");
+          }
+        };
+        await summaries(false);
         // The list is empty, and its note says why.
         const list = await t.api(`/api/h/${id}/sessions`);
         expect([list.status, list.body["sessions"]]).toEqual([200, []]);
         expect(String(list.body["note"])).toContain("unreachable");
+        // A folder of its own that has no mark says that none did, where there are no records.
+        if (holds) continue;
+        rmSync(join(dir, ".crewhaus", "sessions"));
+        mkdirSync(join(dir, ".crewhaus", "sessions"));
+        await summaries(true);
       }
     } finally {
       await t.stop();

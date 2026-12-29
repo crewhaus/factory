@@ -991,7 +991,9 @@ import {
   gradersConfigToYaml,
   mergeFeedback,
   normalizeRating,
+  readOwnFile,
   samplesToJsonl,
+  usualFolder,
 } from "./feedback";
 // Item #54 — few-shot pool harvesting (side-effect-free; FS + redactor wiring
 // lives here in index.ts). Powers `fewshot harvest` and `optimize --few-shot`.
@@ -1357,7 +1359,16 @@ import {
 } from "./optimize-stages";
 import { notAPerson, ownerCheck } from "./owner-check";
 import { recordRetainedCopy } from "./people-retained";
-import { leftOutLine, withoutTouched } from "./people-touched";
+import {
+  type Learnable,
+  filesLeftOutLine,
+  learnable,
+  nothingLeft,
+  sessionFoldersOf,
+  touchedForCopyOf,
+  touchedIn,
+  withoutTouched,
+} from "./people-touched";
 import { guardsOverridden, overrideNote } from "./permissions-override";
 // AUTOMATION-OPPORTUNITIES.md item 51 — `crewhaus pii tune` core (hashed
 // redaction-history aggregation → false-positive over-redaction candidates +
@@ -1668,6 +1679,7 @@ import {
   SESSIONS_INDEX_DIRNAME,
   parseSessionLog,
   summarizeSessionIntoIndex,
+  touchedForSummaries,
 } from "./sessions-index";
 // Loop contract 0.4 (Batch F, item 2) — `sessions tail`: pure event formatting,
 // follow-cursor diffing, and newest-session selection (unit-tested); the CLI
@@ -1687,6 +1699,7 @@ import { specRevisionOf } from "./spec-revision-of";
 // argv switch on import).
 import {
   StateBackupError,
+  conversationsLeftOutLines,
   createStateBackup,
   defaultBackupFileName,
   mergeAllFromArchive,
@@ -9654,7 +9667,9 @@ async function runEvalCoverage(args: ParsedArgs): Promise<void> {
       `no sessions found under ${sessionsDir} — run the harness (crewhaus run) to accumulate production behavior first`,
     );
   }
-  const sessions = ids.map((id) => ({ sessionId: id, events: readSessionEvents(id) }));
+  const learned = learnable("eval coverage", sessionsDir, ids, toStderr);
+  stopWithNothingLeft("eval coverage", ids, learned);
+  const sessions = learned.ids.map((id) => ({ sessionId: id, events: readSessionEvents(id) }));
   const prod = buildProdBehavior(sessions);
 
   // ---- eval coverage: dataset expected_tools ----
@@ -13728,19 +13743,21 @@ async function runDatasetMine(args: ParsedArgs): Promise<void> {
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
   const allIds = sessionIdsByRecency(sessionsDir);
   const wanted = sessionsWanted === "all" ? allIds : allIds.slice(0, sessionsWanted);
-  const { kept: ids, leftOut, undetermined } = withoutTouched(process.cwd(), sessionsDir, wanted);
-  if (leftOut > 0) process.stdout.write(leftOutLine("dataset mine", leftOut, undetermined));
+  const { ids, leaves } = learnable("dataset mine", sessionsDir, wanted, toStdout);
 
   const raw: MineCandidate[] = [];
   // D45 — the in-loop `eval_graded` signal lives on the session's persisted
   // TRACE sidecar (`<id>.events.jsonl`), not the durable transcript; absent
   // sidecar ⇒ empty list ⇒ exactly the pre-D45 signal set.
   let sessionsWithSidecar = 0;
+  let sidecarsLeftOut = 0;
   for (const id of ids) {
     const traceEvents = readSessionTraceEvents(id);
-    if (traceEvents.length > 0) sessionsWithSidecar += 1;
-    raw.push(...mineSession(id, readSessionEvents(id), traceEvents));
+    if (traceEvents === undefined) sidecarsLeftOut += 1;
+    else if (traceEvents.length > 0) sessionsWithSidecar += 1;
+    raw.push(...mineSession(id, readSessionEvents(id), traceEvents ?? []));
   }
+  if (sidecarsLeftOut > 0) toStdout(filesLeftOutLine("dataset mine", sidecarsLeftOut));
   // The sidecar is written ONLY under CREWHAUS_WATCHME=1, and
   // readSessionTraceEvents degrades to [] in silence — so without this line a
   // team with `evaluation:` configured and watchme off reads "no eval-fail
@@ -13756,6 +13773,10 @@ async function runDatasetMine(args: ParsedArgs): Promise<void> {
   const egress = egressBlocksFromAudit(readAuditRecords());
   for (const block of egress) {
     if (block.sessionId === undefined || !existsSync(sessionJsonlPath(block.sessionId))) continue;
+    // One the audit log names may be of any session, not only of those asked for.
+    const blocked = [block.sessionId];
+    if (leaves(block.sessionId)) continue;
+    if (withoutTouched(process.cwd(), sessionsDir, blocked).kept.length === 0) continue;
     const turns = deriveTurns(readSessionEvents(block.sessionId));
     const last = turns[turns.length - 1];
     if (last === undefined) continue;
@@ -14389,12 +14410,13 @@ async function runRefreshGoldens(args: ParsedArgs): Promise<void> {
   const ids = sessionsWanted === "all" ? allIds : allIds.slice(0, sessionsWanted);
   const turns: SessionTurn[] = [];
   const records: FeedbackRecord[] = [];
-  for (const id of ids) {
+  const learned = learnable("dataset refresh-goldens", sessionsDir, ids, toStdout);
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     records.push(...extractFeedbackRecords(events));
   }
-  records.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  records.push(...learned.filed);
 
   // Cross-run pass/fail outcomes for the stale flag — from the recent eval
   // runs for the cwd spec (best-effort; unreadable runs are skipped).
@@ -14850,7 +14872,8 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
   // 0.6.0 §6.2 — `--by-model`: the arm that served each turn, keyed
   // `<sessionId>#<turnNumber>` exactly like the turn index below.
   const armByTurnKey = new Map<string, string>();
-  for (const id of ids) {
+  const learned = learnable("judge calibrate", sessionsDir, ids, toStderr);
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     for (const [turnNumber, arm] of deriveTurnArms(events)) {
@@ -14858,7 +14881,7 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
     }
     records.push(...extractFeedbackRecords(events));
   }
-  records.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  records.push(...learned.filed);
 
   const turnByKey = new Map<string, SessionTurn>();
   for (const t of turns) turnByKey.set(`${t.sessionId}#${t.turnNumber}`, t);
@@ -15499,27 +15522,28 @@ async function runAdvise(args: ParsedArgs): Promise<void> {
   if (sessionFlag !== undefined && args.flags["all"] === true) {
     die("--session and --all are mutually exclusive");
   }
+  if (sessionFlag !== undefined) requireSessionId(sessionFlag);
 
   const sessionsDir = join(process.cwd(), ".crewhaus", "sessions");
-  const sessionFiles: string[] = [];
+  let wanted: string[];
   if (sessionFlag !== undefined) {
     const file = join(sessionsDir, `${sessionFlag}.jsonl`);
     if (!existsSync(file)) die(`session log not found at ${file}`);
-    sessionFiles.push(file);
+    wanted = [sessionFlag];
   } else {
     if (!existsSync(sessionsDir)) {
       die(`no session logs found at ${sessionsDir} — run the agent first, then advise`);
     }
-    for (const f of readdirSync(sessionsDir).sort()) {
-      if (f.endsWith(".jsonl")) sessionFiles.push(join(sessionsDir, f));
-    }
-    if (sessionFiles.length === 0) {
+    wanted = listSessionIds(sessionsDir).sort();
+    if (wanted.length === 0) {
       die(`no session logs found at ${sessionsDir} — run the agent first, then advise`);
     }
   }
-  const sessions: SessionEvents[] = sessionFiles.map((file) => ({
-    sessionId: basename(file).replace(/\.jsonl$/, ""),
-    objects: parseAdviseJsonl(readFileSync(file, "utf-8")),
+  const learned = learnable("advise", sessionsDir, wanted, toStderr);
+  stopWithNothingLeft("advise", wanted, learned);
+  const sessions: SessionEvents[] = learned.ids.map((sessionId) => ({
+    sessionId,
+    objects: parseAdviseJsonl(learned.text(sessionId)),
   }));
 
   // Audit records are optional context (kind counts land in the report's
@@ -15618,18 +15642,38 @@ async function runAdvise(args: ParsedArgs): Promise<void> {
 
 /**
  * Read the `limit` most-recently-modified session JSONLs (or ALL when
- * `limit === "all"`) from `.crewhaus/sessions`, folded into `SessionEvents`.
+ * `limit === "all"`) from `.crewhaus/sessions`, folded into `SessionEvents`,
+ * without the conversations `verb` leaves out (`learnable`).
  * "Recent" is by mtime — session ids are random hex, so name order carries
  * no recency (mirrors `runDoctorContextPressure`). A missing dir yields an
- * empty list; the caller decides whether that is an error.
+ * empty list; the caller decides whether that is an error. It stops, saying so, when there are
+ * some and `verb` may learn from none.
  */
-function readRecentSessionEvents(limit: number | "all"): SessionEvents[] {
-  const ranked = rankedSessionLogs(join(process.cwd(), ".crewhaus", "sessions"));
+function readRecentSessionEvents(verb: string, limit: number | "all"): SessionEvents[] {
+  const dir = join(process.cwd(), ".crewhaus", "sessions");
+  const { sessions, asked, learned } = recentSessions(verb, dir, limit);
+  stopWithNothingLeft(verb, asked, learned);
+  return sessions;
+}
+
+/** The newest `limit` conversations of `sessionsDir` that `verb` may learn from, and the rest it may. */
+function recentSessions(
+  verb: string,
+  sessionsDir: string,
+  limit: number | "all",
+): {
+  readonly sessions: SessionEvents[];
+  readonly asked: readonly string[];
+  readonly learned: Learnable;
+} {
+  const ranked = rankedSessionLogs(sessionsDir).map(({ sessionId }) => sessionId);
   const chosen = limit === "all" ? ranked : ranked.slice(0, limit);
-  return chosen.map((r) => ({
-    sessionId: r.sessionId,
-    objects: parseAdviseJsonl(readFileSync(r.file, "utf-8")),
+  const learned = learnable(verb, sessionsDir, chosen, toStderr);
+  const sessions = learned.ids.map((sessionId) => ({
+    sessionId,
+    objects: parseAdviseJsonl(learned.text(sessionId)),
   }));
+  return { sessions, asked: chosen, learned };
 }
 
 /** Parse the `--sessions N|all` flag shared by tools audit + future miners. */
@@ -15825,7 +15869,7 @@ async function runTools(action: string, args: ParsedArgs): Promise<void> {
 
   if (action === "audit") {
     const limit = parseSessionsLimit(args, DEFAULT_AUDIT_SESSIONS);
-    const sessions = readRecentSessionEvents(limit);
+    const sessions = readRecentSessionEvents("tools audit", limit);
     if (sessions.length === 0) {
       die(
         `no session logs found at ${join(process.cwd(), ".crewhaus", "sessions")} — run the agent first, then audit`,
@@ -15921,7 +15965,7 @@ async function runPermissions(action: string, args: ParsedArgs): Promise<void> {
   }
 
   const limit = parseSessionsLimit(args, DEFAULT_PERMISSIONS_SESSIONS);
-  const sessions = readRecentSessionEvents(limit);
+  const sessions = readRecentSessionEvents("permissions suggest", limit);
   if (sessions.length === 0) {
     die(
       `no session logs found at ${join(process.cwd(), ".crewhaus", "sessions")} — run the agent first, then suggest`,
@@ -16160,12 +16204,15 @@ async function confirmYesNo(prompt: string): Promise<boolean> {
 // -------- response feedback: rate / feedback / distill --------
 
 const SESSIONS_SUBDIR = join(".crewhaus", "sessions");
-const FEEDBACK_SUBDIR = join(".crewhaus", "feedback");
 const FEWSHOT_SUBDIR = join(".crewhaus", "fewshot");
 
 function sessionJsonlPath(session: string): string {
   return join(process.cwd(), SESSIONS_SUBDIR, `${session}.jsonl`);
 }
+
+/** Where a learning verb says what it left out: its own output, or beside output that is data. */
+const toStdout = (line: string): void => void process.stdout.write(line);
+const toStderr = (line: string): void => void process.stderr.write(line);
 
 /** Parse a JSONL blob into objects, skipping blank/malformed lines. */
 function parseJsonlObjects(text: string): unknown[] {
@@ -16182,27 +16229,56 @@ function parseJsonlObjects(text: string): unknown[] {
 }
 
 function readSessionEvents(session: string): Array<{ kind?: string; payload?: unknown }> {
-  const file = sessionJsonlPath(session);
-  if (!existsSync(file)) die(`session log not found at ${file}`);
-  return parseJsonlObjects(readFileSync(file, "utf-8")) as Array<{
-    kind?: string;
-    payload?: unknown;
-  }>;
+  const { folder, within } = usualFolder(process.cwd(), "sessions");
+  const read = readOwnFile(folder, join(within, `${session}.jsonl`));
+  if (!read.ok) {
+    const file = sessionJsonlPath(session);
+    if (read.absent) die(`session log not found at ${file}`);
+    die(`session ${session} could not be read (${file})`);
+  }
+  return parseJsonlObjects(read.text) as Array<{ kind?: string; payload?: unknown }>;
 }
 
 /**
  * D45 — a session's persisted TRACE events (`<id>.events.jsonl` beside the
  * transcript, the same sidecar `sessions export` reads for its reward
  * ladder). Missing/torn files degrade to an empty list: the trace sidecar is
- * optional, and no consumer may fail because a run never wrote one.
+ * optional, and no consumer may fail because a run never wrote one. `undefined`
+ * for one that is there and could not be read.
  */
-function readSessionTraceEvents(session: string): unknown[] {
-  const file = `${sessionJsonlPath(session).slice(0, -".jsonl".length)}.events.jsonl`;
-  if (!existsSync(file)) return [];
-  try {
-    return parseJsonlLoose(readFileSync(file, "utf-8"));
-  } catch {
-    return [];
+function readSessionTraceEvents(session: string): unknown[] | undefined {
+  const { folder, within } = usualFolder(process.cwd(), "sessions");
+  const read = readOwnFile(folder, join(within, `${session}.events.jsonl`));
+  if (read.ok) return parseJsonlLoose(read.text);
+  return read.absent ? [] : undefined;
+}
+
+/** Stop `verb`, saying so, when it may learn from none of the conversations it was asked about. */
+function stopWithNothingLeft(verb: string, asked: readonly string[], learned: Learnable): void {
+  const why = nothingLeft(verb, asked.length, learned.ids.length);
+  if (why !== undefined) die(why);
+}
+
+/**
+ * What `verb` may learn from (`learnable`); it stops, saying so, when the one conversation it
+ * was asked about could not be read.
+ */
+function learnFrom(verb: string, sessionIds: readonly string[]): Learnable {
+  const learned = learnable(verb, join(process.cwd(), SESSIONS_SUBDIR), sessionIds, toStdout);
+  const [only] = learned.refused;
+  if (sessionIds.length === 1 && only !== undefined) {
+    die(`${verb}: session ${only} could not be read, so there is nothing to learn from it`);
+  }
+  return learned;
+}
+
+/**
+ * Stop unless `--session` names a conversation as its records do: the same id is asked about
+ * and names the file that is read.
+ */
+function requireSessionId(session: string): void {
+  if (!SESSION_ID_REGEX.test(session)) {
+    die(`invalid --session "${session}" — expected sess_<16 hex>`);
   }
 }
 
@@ -16244,7 +16320,11 @@ function resolveTurn(args: ParsedArgs, turns: ReadonlyArray<DerivedTurn>): numbe
 function ratedTurn(session: string, args: ParsedArgs): number {
   if (!SESSION_ID_REGEX.test(session))
     die(`invalid --session "${session}" — expected sess_<16 hex>`);
-  const turns = deriveTurns(readSessionEvents(session));
+  // A rating is written down, not learned from: the log is read where `openEventLog` appends.
+  const file = sessionJsonlPath(session);
+  if (!existsSync(file)) die(`session log not found at ${file}`);
+  const events = parseJsonlObjects(readFileSync(file, "utf-8"));
+  const turns = deriveTurns(events as Array<{ kind?: string; payload?: unknown }>);
   if (turns.length === 0) die(`session ${session} has no user turns to rate`);
   return resolveTurn(args, turns);
 }
@@ -16400,18 +16480,6 @@ function listSessionIds(sessionsDir: string): string[] {
     .filter((f) => f.endsWith(".jsonl"))
     .map((f) => f.slice(0, -".jsonl".length))
     .filter((id) => SESSION_ID_REGEX.test(id));
-}
-
-/** Read bare FeedbackRecords from `.crewhaus/feedback/*.jsonl` (the web-UI host
- *  sink, which has no event-log handle). */
-function readFeedbackDir(feedbackDir: string): FeedbackRecord[] {
-  if (!existsSync(feedbackDir)) return [];
-  const objects: unknown[] = [];
-  for (const f of readdirSync(feedbackDir)) {
-    if (!f.endsWith(".jsonl")) continue;
-    objects.push(...parseJsonlObjects(readFileSync(join(feedbackDir, f), "utf-8")));
-  }
-  return extractFeedbackRecords(objects);
 }
 
 const REVIEW_USAGE =
@@ -16621,9 +16689,7 @@ async function runDistill(args: ParsedArgs): Promise<void> {
   const session = args.flags["session"];
   if (!allSessions && typeof session !== "string")
     die("missing --session <id> (or --all-sessions)");
-  if (typeof session === "string" && !SESSION_ID_REGEX.test(session)) {
-    die(`invalid --session "${session}" — expected sess_<16 hex>`);
-  }
+  if (typeof session === "string") requireSessionId(session);
   const minScore = floatFlag(args, "min-score") ?? 0.7;
   if (minScore < 0 || minScore > 1) die(`invalid --min-score "${minScore}" — must be in [0,1]`);
   const useJudge = args.flags["judge"] === true;
@@ -16632,23 +16698,18 @@ async function runDistill(args: ParsedArgs): Promise<void> {
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
   const listed = allSessions ? listSessionIds(sessionsDir) : [session as string];
   if (listed.length === 0) die(`no sessions found under ${sessionsDir}`);
-  const {
-    kept: sessionIds,
-    leftOut,
-    undetermined,
-  } = withoutTouched(process.cwd(), sessionsDir, listed);
-  if (leftOut > 0) process.stdout.write(leftOutLine("distill", leftOut, undetermined));
+  const learned = learnFrom("distill", listed);
 
   // Derive turns per session (tagged with the sessionId join key) and gather
   // feedback from both the in-transcript events and the web-UI feedback dir.
   const turns: SessionTurn[] = [];
   const feedback: FeedbackRecord[] = [];
-  for (const id of sessionIds) {
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     feedback.push(...extractFeedbackRecords(events));
   }
-  feedback.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  feedback.push(...learned.filed);
 
   if (feedback.length === 0) {
     die("no feedback found — record some with `crewhaus rate` / `crewhaus feedback` first");
@@ -16808,19 +16869,16 @@ function distillRatings(
     sessionIds = [ratingsArg];
   }
   if (sessionIds.length === 0) die(`no sessions found under ${sessionsDir}`);
-  const people = withoutTouched(process.cwd(), sessionsDir, sessionIds);
-  if (people.leftOut > 0)
-    process.stdout.write(leftOutLine("optimize --ratings", people.leftOut, people.undetermined));
-  sessionIds = people.kept;
+  const learned = learnFrom("optimize --ratings", sessionIds);
 
   const turns: SessionTurn[] = [];
   const feedback: FeedbackRecord[] = [];
-  for (const id of sessionIds) {
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     feedback.push(...extractFeedbackRecords(events));
   }
-  feedback.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  feedback.push(...learned.filed);
   if (feedback.length === 0) {
     die(
       "no feedback found for --ratings — record some with `crewhaus rate` / `crewhaus feedback` first",
@@ -16883,11 +16941,14 @@ function resolveHarvestSessionIds(sessionsArg: string | undefined, allFlag: bool
   return [sessionsArg];
 }
 
-function gatherTurnsAndFeedback(sessionIds: ReadonlyArray<string>): {
+function gatherTurnsAndFeedback(
+  verb: string,
+  sessionIds: ReadonlyArray<string>,
+): {
   turns: SessionTurn[];
   feedback: FeedbackRecord[];
 } {
-  const { turns, logged, filed } = gatherTurnsAndFeedbackBySource(sessionIds);
+  const { turns, logged, filed } = gatherTurnsAndFeedbackBySource(verb, sessionIds);
   return { turns, feedback: [...logged, ...filed] };
 }
 
@@ -16895,20 +16956,25 @@ function gatherTurnsAndFeedback(sessionIds: ReadonlyArray<string>): {
  * {@link gatherTurnsAndFeedback}, with the feedback kept by where it was read:
  * `logged` from the session logs, `filed` from `.crewhaus/feedback/*.jsonl`.
  */
-function gatherTurnsAndFeedbackBySource(sessionIds: ReadonlyArray<string>): {
+function gatherTurnsAndFeedbackBySource(
+  verb: string,
+  sessionIds: ReadonlyArray<string>,
+): {
+  /** The conversations it read: none that used a person's profile. */
+  ids: readonly string[];
   turns: SessionTurn[];
   logged: FeedbackRecord[];
-  filed: FeedbackRecord[];
+  filed: readonly FeedbackRecord[];
 } {
   const turns: SessionTurn[] = [];
   const logged: FeedbackRecord[] = [];
-  for (const id of sessionIds) {
+  const { ids, filed } = learnFrom(verb, sessionIds);
+  for (const id of ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     logged.push(...extractFeedbackRecords(events));
   }
-  const filed = readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR));
-  return { turns, logged, filed };
+  return { ids, turns, logged, filed };
 }
 
 /**
@@ -16961,7 +17027,7 @@ async function runFewshot(args: ParsedArgs): Promise<void> {
     args.flags["all-sessions"] === true,
   );
   if (sessionIds.length === 0) die("no sessions found under .crewhaus/sessions/");
-  const { turns, feedback } = gatherTurnsAndFeedback(sessionIds);
+  const { turns, feedback } = gatherTurnsAndFeedback("fewshot harvest", sessionIds);
   if (feedback.length === 0) {
     die("no feedback found — record some with `crewhaus rate` / `crewhaus feedback` first");
   }
@@ -17046,7 +17112,7 @@ async function runFaq(args: ParsedArgs): Promise<void> {
 
   const sessionIds = resolveScanSessionIds(strFlag(args, "sessions"));
   if (sessionIds.length === 0) die("no sessions found under .crewhaus/sessions/");
-  const { turns, feedback } = gatherTurnsAndFeedback(sessionIds);
+  const { turns, feedback } = gatherTurnsAndFeedback("faq distill", sessionIds);
   if (feedback.length === 0) {
     die("no feedback found — record some with `crewhaus rate` / `crewhaus feedback` first");
   }
@@ -17119,16 +17185,15 @@ async function runLessons(args: ParsedArgs): Promise<void> {
 
   const scanned = resolveScanSessionIds(strFlag(args, "sessions"));
   if (scanned.length === 0) die("no sessions found under .crewhaus/sessions/");
-  const {
-    kept: sessionIds,
-    leftOut,
-    undetermined,
-  } = withoutTouched(process.cwd(), join(process.cwd(), SESSIONS_SUBDIR), scanned);
-  if (leftOut > 0) process.stdout.write(leftOutLine("lessons", leftOut, undetermined));
   // The two feedback sources stay apart: only the session-log entries
   // `crewhaus rate` and `crewhaus feedback` record (`source: "cli"`) count as
   // the operator's own.
-  const { turns, logged, filed } = gatherTurnsAndFeedbackBySource(sessionIds);
+  const {
+    ids: sessionIds,
+    turns,
+    logged,
+    filed,
+  } = gatherTurnsAndFeedbackBySource("lessons", scanned);
   const feedback = [...logged, ...filed];
   const operatorFeedback = logged.filter((fb) => fb.source === "cli");
 
@@ -17333,21 +17398,14 @@ async function runSessions(args: ParsedArgs): Promise<void> {
     if (ids.length === 0) die(`no sessions found under ${sessionsDir}`);
     const steps: TrajectoryStep[] = [];
     let sessionsWithSteps = 0;
-    for (const id of ids) {
-      let text: string;
-      try {
-        text = readFileSync(join(sessionsDir, `${id}.jsonl`), "utf-8");
-      } catch {
-        continue; // evicted between listing and read — skip, never abort
-      }
-      const events = parseSessionLog(text);
+    const learned = learnable("sessions export", sessionsDir, ids, toStderr);
+    stopWithNothingLeft("sessions export", ids, learned);
+    for (const id of learned.ids) {
+      const events = parseSessionLog(learned.text(id));
       // A session's persisted trace events, when present (the eval
       // per-sample artifact convention, `<id>.events.jsonl` here) — the
       // carrier of `eval_graded` reward signal.
-      const tracePath = join(sessionsDir, `${id}.events.jsonl`);
-      const traceEvents = existsSync(tracePath)
-        ? parseJsonlLoose(readFileSync(tracePath, "utf-8"))
-        : [];
+      const traceEvents = parseJsonlLoose(learned.text(id, "trace"));
       const sessionSteps = assembleTrajectory(id, events, traceEvents);
       if (sessionSteps.length > 0) sessionsWithSteps += 1;
       steps.push(...sessionSteps);
@@ -17376,17 +17434,23 @@ async function runSessions(args: ParsedArgs): Promise<void> {
     // session is indexed the instant before its files are unlinked.
     const ttlDays = intFlag(args, "ttl-days") ?? undefined;
     let indexed = 0;
+    // Before the first log goes: a conversation may be known by the log of the one that
+    // started it.
+    const touched = touchedForSummaries(indexDir, sessionsDir);
     const { evictedIds } = await evictExpiredSessions({
       rootDir: sessionsDir,
       ...(ttlDays !== undefined ? { ttlDays } : {}),
       onBeforeEvict: async (id, rootDir) => {
-        const s = summarizeSessionIntoIndex(id, join(rootDir, `${id}.jsonl`), indexDir);
+        const s = summarizeSessionIntoIndex(id, join(rootDir, `${id}.jsonl`), indexDir, undefined, {
+          touched,
+        });
         if (s !== undefined) indexed += 1;
       },
     });
     process.stdout.write(
       `[sessions] evicted ${evictedIds.length} expired session(s); indexed ${indexed} into ${indexDir}\n`,
     );
+    if (touched.undetermined) process.stderr.write(NO_SUMMARIES_LINE);
     return;
   }
 
@@ -17404,6 +17468,7 @@ async function runSessions(args: ParsedArgs): Promise<void> {
   if (ids.length === 0) die(`no sessions found under ${sessionsDir}`);
   let indexed = 0;
   const leftOut: string[] = [];
+  const touched = touchedForSummaries(indexDir, sessionsDir);
   for (const id of ids) {
     const logPath = join(sessionsDir, `${id}.jsonl`);
     if (beforeMs !== undefined) {
@@ -17414,17 +17479,23 @@ async function runSessions(args: ParsedArgs): Promise<void> {
       if (mtimeMs >= beforeMs) continue;
     }
     try {
-      if (summarizeSessionIntoIndex(id, logPath, indexDir) !== undefined) indexed += 1;
+      const s = summarizeSessionIntoIndex(id, logPath, indexDir, undefined, { touched });
+      if (s !== undefined) indexed += 1;
     } catch (err) {
       // The other sessions are summarized all the same.
       leftOut.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   process.stdout.write(`[sessions] summarized ${indexed} session(s) into ${indexDir}\n`);
+  if (touched.undetermined) process.stderr.write(NO_SUMMARIES_LINE);
   if (leftOut.length > 0) {
     die(`${leftOut.length} session(s) could not be summarized:\n  ${leftOut.join("\n  ")}`);
   }
 }
+
+/** What `sessions` says when it wrote no summary at all. */
+const NO_SUMMARIES_LINE =
+  "[sessions] no summary was written: which conversations used a person's profile could not be read whole\n";
 
 /**
  * Loop contract 0.4 (Batch F, item 2) — `crewhaus sessions tail [<session>]`.
@@ -17958,12 +18029,14 @@ async function runGradersSuggest(args: ParsedArgs): Promise<void> {
   // ratings + the web-UI feedback dir).
   const turns: SessionTurn[] = [];
   const records: FeedbackRecord[] = [];
-  for (const id of listSessionIds(join(process.cwd(), SESSIONS_SUBDIR))) {
+  const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
+  const learned = learnable("graders suggest", sessionsDir, listSessionIds(sessionsDir), toStderr);
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     records.push(...extractFeedbackRecords(events));
   }
-  records.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  records.push(...learned.filed);
   const feedbackEvidence = evidenceFromFeedback(turns, records, minScore);
   failures.push(...feedbackEvidence.failures);
   passes.push(...feedbackEvidence.passes);
@@ -18318,15 +18391,13 @@ async function runFeedbackTeardown(
   const sessionsDir = join(process.cwd(), SESSIONS_SUBDIR);
   const turns: SessionTurn[] = [];
   const records: FeedbackRecord[] = [];
-  const people = withoutTouched(process.cwd(), sessionsDir, listSessionIds(sessionsDir));
-  if (people.leftOut > 0)
-    process.stderr.write(leftOutLine("auto-distill", people.leftOut, people.undetermined));
-  for (const id of people.kept) {
+  const learned = learnable("auto-distill", sessionsDir, listSessionIds(sessionsDir), toStderr);
+  for (const id of learned.ids) {
     const events = readSessionEvents(id);
     for (const t of deriveTurns(events)) turns.push({ ...t, sessionId: id });
     records.push(...extractFeedbackRecords(events));
   }
-  records.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  records.push(...learned.filed);
   await maybeAutoDistill({
     specName: ir.name,
     feedback: ir.feedback,
@@ -18388,8 +18459,13 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         "              with a warning. --exclude still wins. The tarball is\n" +
         "              readable only by its owner.\n" +
         "  --include-people  keeps the files under .crewhaus/run/control/people/\n" +
-        "              and every file of a conversation that used a person's\n" +
-        "              profile, which a backup leaves out by default. Erasing\n" +
+        "              and the files of a conversation that used a person's\n" +
+        "              profile, with what it saved: facts, wiki versions,\n" +
+        "              its own working state, ratings, review entries, run\n" +
+        "              inputs, incidents, captured output and what rehearsals\n" +
+        "              showed. A backup leaves these out by default. With such\n" +
+        "              a conversation there, it also leaves out, and names, what\n" +
+        "              could not be read and what may hold its words. Erasing\n" +
         "              that person then names this backup.\n" +
         "\n" +
         "restore: unpack a backup into <dir>/.crewhaus (default: cwd). By\n" +
@@ -18425,6 +18501,7 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         outFile,
         excludeGlobs,
         includeGlobs,
+        touched: () => touchedForCopyOf(process.cwd()),
         ...(includePeople
           ? {
               includePeople: {
@@ -18438,16 +18515,25 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
       if (result.excluded.length > 0) {
         process.stdout.write(`[state] excluded ${result.excluded.length} file(s) via --exclude\n`);
       }
-      const tokensLeftOut = result.defaultExcluded.length - result.peopleLeftOut.length;
+      const tokensLeftOut =
+        result.defaultExcluded.length - result.peopleLeftOut.length - result.rehearsalFiles;
       if (tokensLeftOut > 0) {
         process.stdout.write(
           `[state] left out ${tokensLeftOut} run token file(s) a daemon makes again at start (--include <path> keeps one)\n`,
+        );
+      }
+      if (result.rehearsalFiles > 0) {
+        process.stdout.write(
+          `[state] left out ${result.rehearsalFiles} file(s) of the copies its rehearsals ran in\n`,
         );
       }
       if (result.peopleLeftOut.length > 0) {
         process.stdout.write(
           `[state] left out ${result.peopleLeftOut.length} people file(s): profile records and conversations that used a profile (--include-people keeps them)\n`,
         );
+      }
+      for (const line of conversationsLeftOutLines(result.conversationsLeftOut)) {
+        process.stdout.write(`[state] ${line}\n`);
       }
       const { totals } = result.manifest;
       process.stdout.write(
@@ -19044,7 +19130,7 @@ async function runKnowledge(args: ParsedArgs, action: string): Promise<void> {
         ]);
         const graders = readHarnessGraders(h.dir);
         // Live, non-personal facts only; corrected or expired ones are retracted.
-        const facts = await readHarnessFactStates(h.dir);
+        const facts = await readHarnessFactStates(h.dir, { sessionRoots: sessionFoldersOf(h.dir) });
         const plan: PushPlan = await planPush({
           harness: basename(h.dir),
           memories: facts.live,
@@ -19144,8 +19230,12 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         "  destructive move (state left intact) unless --force-unverified. --dry-run\n" +
         "  prints the plan and touches nothing. --archive defaults to\n" +
         "  ./retired-<spec>-<date>. The backup and the archived state leave out\n" +
-        "  the people records and every conversation that used a person's profile;\n" +
-        "  --include-people keeps them, and erasing that person then names them.\n",
+        "  the people records and the conversations that used a person's profile,\n" +
+        "  with what they saved: facts, wiki versions, their own working state,\n" +
+        "  ratings, review entries, run inputs, incidents, captured output and what\n" +
+        "  rehearsals showed. Where it can't be told what they left, it refuses before\n" +
+        "  it changes anything and names the places. --include-people keeps all of it,\n" +
+        "  and erasing that person then names the archive.\n",
     );
     return;
   }
@@ -19206,6 +19296,7 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         const result = await createStateBackup({
           stateDir,
           outFile,
+          touched: () => touchedForCopyOf(harnessDir),
           ...(includePeople
             ? {
                 includePeople: {
@@ -19298,7 +19389,9 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         );
         const redact = await buildProductionKnowledgeRedactor();
         const graders = readHarnessGraders(harnessDir);
-        const facts = await readHarnessFactStates(harnessDir);
+        const facts = await readHarnessFactStates(harnessDir, {
+          sessionRoots: sessionFoldersOf(harnessDir),
+        });
         const sharedMemoriesNow = readSharedMemories(sharedDir);
         const plan2 = await planPush({
           harness: registryName,
@@ -21013,14 +21106,9 @@ async function runFailuresReport(args: ParsedArgs): Promise<void> {
 
   // 1) run_failed events from the session logs (the ONE failure each run died
   //    with — payload `{ class, message, remediation?, exitCode }`).
-  for (const id of sessionIds) {
-    let events: unknown[];
-    try {
-      events = parseJsonlObjects(readFileSync(join(sessionsDir, `${id}.jsonl`), "utf-8"));
-    } catch {
-      continue; // a vanished/unreadable log is skipped, not fatal
-    }
-    for (const ev of events) {
+  const learned = learnable("failures report", sessionsDir, sessionIds, toStderr);
+  for (const id of learned.ids) {
+    for (const ev of parseJsonlObjects(learned.text(id))) {
       if (ev === null || typeof ev !== "object") continue;
       const e = ev as { kind?: unknown; ts?: unknown; payload?: unknown };
       if (e.kind !== "run_failed") continue;
@@ -21052,6 +21140,7 @@ async function runFailuresReport(args: ParsedArgs): Promise<void> {
       } catch {
         continue;
       }
+      if (learned.leaves(String(manifest.sessionId))) continue;
       const kind = typeof manifest.kind === "string" ? manifest.kind : "incident";
       const ts =
         typeof manifest.incidentTs === "string" ? Date.parse(manifest.incidentTs) : Number.NaN;
@@ -21065,6 +21154,8 @@ async function runFailuresReport(args: ParsedArgs): Promise<void> {
     }
   }
 
+  // That there was no failure is no answer to draw from logs nobody read.
+  if (records.length === 0) stopWithNothingLeft("failures report", sessionIds, learned);
   const clusters = clusterFailureRecords(records);
   const proposeTax = args.flags["propose-taxonomy"] === true;
 
@@ -22347,6 +22438,7 @@ async function runRetention(args: ParsedArgs, action: string): Promise<void> {
         rootDir,
         outDir,
         dryRun,
+        touched: touchedForCopyOf(rootDir),
         ...(since !== undefined ? { since } : {}),
       });
       process.stdout.write(
@@ -22543,9 +22635,14 @@ async function runSecurityCorpus(args: ParsedArgs, action: "build" | "check"): P
   const window = parseCorpusSince(
     typeof args.flags["since"] === "string" ? args.flags["since"] : undefined,
   );
-  const harvest = harvestBlockedAttempts({ rootDir, window });
+  const sessionsDir = join(rootDir, SESSIONS_SUBDIR);
+  const sessionIds = listSessionIds(sessionsDir).sort();
+  const learned = learnable("security corpus", sessionsDir, sessionIds, toStderr);
+  stopWithNothingLeft("security corpus", sessionIds, learned);
+  const logs = learned.ids.map((id) => learned.text(id));
+  const harvest = harvestBlockedAttempts({ logs, window });
   const corpus = await buildSecurityCorpus(harvest, window.label);
-  const nearMisses = harvestNearMisses({ rootDir, window });
+  const nearMisses = harvestNearMisses({ logs, window });
   const minSupport = intFlag(args, "min-support") ?? 3;
   const candidates = clusterCandidateRules(nearMisses, minSupport);
 
@@ -22720,42 +22817,29 @@ async function runPiiTune(args: ParsedArgs): Promise<void> {
   // OUTPUT to accepted/rejected; unrated turns default to not-accepted (an
   // unreviewed output is not evidence of a false positive).
   const sessionsDir = join(rootDir, ".crewhaus", "sessions");
-  // Bare-record feedback (the web-UI host writes `.crewhaus/feedback/*.jsonl`).
-  const feedbackDirRecords: FeedbackRecord[] = [];
-  const feedbackDir = join(rootDir, ".crewhaus", "feedback");
-  if (existsSync(feedbackDir)) {
-    for (const f of readdirSync(feedbackDir).sort()) {
-      if (!f.endsWith(".jsonl")) continue;
-      feedbackDirRecords.push(
-        ...extractFeedbackRecords(parseAdviseJsonl(readFileSync(join(feedbackDir, f), "utf-8"))),
-      );
-    }
-  }
+  // Bare-record feedback (the web-UI host writes `.crewhaus/feedback/*.jsonl`) comes with them.
+  const { sessions, asked, learned } = recentSessions("pii tune", sessionsDir, limit);
+  stopWithNothingLeft("pii tune", asked, learned);
 
   const units: ScanUnit[] = [];
   let sessionCount = 0;
-  {
-    const files = rankedSessionLogs(sessionsDir);
-    const chosen = limit === "all" ? files : files.slice(0, limit);
-    for (const { file, sessionId: id } of chosen) {
-      sessionCount += 1;
-      const objects = parseAdviseJsonl(readFileSync(file, "utf-8"));
-      // Feedback lives in the session event log too (`user_feedback`); merge it
-      // with the bare-record feedback dir, then keep only THIS session's turns.
-      const records = mergeFeedback([
-        ...extractFeedbackRecords(objects),
-        ...feedbackDirRecords.filter((r) => r.sessionId === id),
-      ]);
-      const acceptedTurns = new Set<number>();
-      for (const r of records) {
-        if (r.sessionId !== id) continue;
-        const score = normalizeRating(r);
-        if (score !== undefined && score >= 0.5) acceptedTurns.add(r.turnNumber);
-      }
-      for (const turn of deriveTurns(objects as { kind?: string; payload?: unknown }[])) {
-        if (turn.output === "") continue;
-        units.push({ content: turn.output, accepted: acceptedTurns.has(turn.turnNumber) });
-      }
+  for (const { sessionId: id, objects } of sessions) {
+    sessionCount += 1;
+    // Feedback lives in the session event log too (`user_feedback`); merge it
+    // with the bare-record feedback dir, then keep only THIS session's turns.
+    const records = mergeFeedback([
+      ...extractFeedbackRecords(objects),
+      ...learned.filed.filter((r) => r.sessionId === id),
+    ]);
+    const acceptedTurns = new Set<number>();
+    for (const r of records) {
+      if (r.sessionId !== id) continue;
+      const score = normalizeRating(r);
+      if (score !== undefined && score >= 0.5) acceptedTurns.add(r.turnNumber);
+    }
+    for (const turn of deriveTurns(objects as { kind?: string; payload?: unknown }[])) {
+      if (turn.output === "") continue;
+      units.push({ content: turn.output, accepted: acceptedTurns.has(turn.turnNumber) });
     }
   }
 
@@ -22841,7 +22925,21 @@ async function runJustification(
       auditObjects.push(...parseAdviseJsonl(readFileSync(join(auditDir, f), "utf-8")));
     }
   }
-  const records = extractJustificationRecords(auditObjects);
+  // Neither learns from what a conversation that is left out was asked to justify.
+  const sessionsDir = join(rootDir, ".crewhaus", "sessions");
+  const { sessions, learned } = recentSessions(
+    `justification ${action}`,
+    sessionsDir,
+    action === "calibrate" ? parseSessionsLimit(args, 50) : 0,
+  );
+  const records = extractJustificationRecords(
+    auditObjects.filter((record) => {
+      const { sessionId } = ((record as { payload?: unknown }).payload ?? {}) as {
+        sessionId?: unknown;
+      };
+      return typeof sessionId !== "string" || !learned.leaves(sessionId);
+    }),
+  );
 
   if (action === "preflight") {
     // Session goal: --goal > the positional spec's agent.instructions > "".
@@ -22874,26 +22972,7 @@ async function runJustification(
     return;
   }
 
-  // calibrate — fold the per-tool outcome proxy from recent sessions under
-  // <rootDir> (read directly so --dir works; readRecentSessionEvents is
-  // cwd-bound).
-  const limit = parseSessionsLimit(args, 50);
-  const sessionsDir = join(rootDir, ".crewhaus", "sessions");
-  const sessions: SessionEvents[] = [];
-  if (existsSync(sessionsDir)) {
-    const ranked = readdirSync(sessionsDir)
-      .filter((f) => f.endsWith(".jsonl"))
-      .map((f) => ({
-        file: join(sessionsDir, f),
-        id: f.replace(/\.jsonl$/, ""),
-        mtimeMs: statSync(join(sessionsDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const chosen = limit === "all" ? ranked : ranked.slice(0, limit);
-    for (const { file, id } of chosen) {
-      sessions.push({ sessionId: id, objects: parseAdviseJsonl(readFileSync(file, "utf-8")) });
-    }
-  }
+  // calibrate — fold the per-tool outcome proxy from recent sessions under <rootDir>.
   const outcomes = buildToolOutcomes(sessions);
   const result = calibrateJustification(records, outcomes);
 
@@ -23134,7 +23213,9 @@ async function runIntents(args: ParsedArgs): Promise<void> {
   // Scan chronologically (oldest→newest) so the `order` ordinal + rising split
   // reflect real recency.
   const chronological = [...ids].reverse();
-  const perSession = chronological.map((id) => ({ sessionId: id, events: readSessionEvents(id) }));
+  const learned = learnable("intents", sessionsDir, chronological, toStderr);
+  stopWithNothingLeft("intents", chronological, learned);
+  const perSession = learned.ids.map((id) => ({ sessionId: id, events: readSessionEvents(id) }));
 
   const turns = orderedTurnsFromSessions(perSession, deriveTurns);
   if (turns.length === 0) {
@@ -23144,7 +23225,7 @@ async function runIntents(args: ParsedArgs): Promise<void> {
   // Feedback (event-log + web-UI sink) across the scanned sessions.
   const feedback: FeedbackRecord[] = [];
   for (const { events } of perSession) feedback.push(...extractFeedbackRecords(events));
-  feedback.push(...readFeedbackDir(join(process.cwd(), FEEDBACK_SUBDIR)));
+  feedback.push(...learned.filed);
 
   // Struggle signals per turn — the same negative signals `dataset mine`
   // recognizes (error / tool-error / loop / retry) mark UNMET intents.
@@ -23449,24 +23530,26 @@ function loadWatchmeIr(args: ParsedArgs): { specPath: string; spec: Spec; ir: Wa
 }
 
 /** Sessions of one harness dir, oldest→newest (the intents `order` contract),
- *  as the `{ sessionId, events }` rows the intents/turn helpers take. */
-function watchmeSessionRows(
-  sessionsDir: string,
-): Array<{ sessionId: string; events: Array<{ kind?: string; payload?: unknown }> }> {
+ *  as the `{ sessionId, events }` rows the intents/turn helpers take: none that
+ *  used a person's profile, and none whose log could not be read; `listed` counts those too. */
+function watchmeSessionRows(sessionsDir: string): {
+  readonly rows: Array<{
+    sessionId: string;
+    events: Array<{ kind?: string; payload?: unknown }>;
+  }>;
+  readonly listed: number;
+} {
   const rows: Array<{ sessionId: string; events: Array<{ kind?: string; payload?: unknown }> }> =
     [];
-  for (const id of [...sessionIdsByRecency(sessionsDir)].reverse()) {
-    const file = join(sessionsDir, `${id}.jsonl`);
-    if (!existsSync(file)) continue;
-    rows.push({
-      sessionId: id,
-      events: parseJsonlObjects(readFileSync(file, "utf-8")) as Array<{
-        kind?: string;
-        payload?: unknown;
-      }>,
-    });
+  const oldestFirst = [...sessionIdsByRecency(sessionsDir)].reverse();
+  const { folder, within } = usualFolder(dirname(dirname(sessionsDir)), "sessions");
+  for (const id of learnable("watchme", sessionsDir, oldestFirst, toStderr).ids) {
+    const read = readOwnFile(folder, join(within, `${id}.jsonl`));
+    if (!read.ok) continue;
+    const events = parseJsonlObjects(read.text) as Array<{ kind?: string; payload?: unknown }>;
+    rows.push({ sessionId: id, events });
   }
-  return rows;
+  return { rows, listed: oldestFirst.length };
 }
 
 /** The watch-me judge's period: its ledger in the spec's directory, and the spec's declared prices. */
@@ -23505,6 +23588,7 @@ async function runWatchmeHarnessReport(opts: {
       : undefined;
   const deps: WatchmeReportDeps = {
     fs: nodeReportFs,
+    touched: () => touchedIn(dirname(opts.crewhausDir), join(opts.crewhausDir, "sessions")),
     now: Date.now,
     store: openWatchmeStore(opts.crewhausDir, { specName: opts.ir.name }),
     deriveTurns,
@@ -23884,6 +23968,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       }
       const { ir, specPath } = loadWatchmeIr(args);
       const sessionFlag = strFlag(args, "session");
+      if (sessionFlag !== undefined) requireSessionId(sessionFlag);
       const result = await runWatchmeHarnessReport({
         ir,
         specPath,
@@ -23926,16 +24011,26 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
         dir: string;
         rows: typeof perSession;
       }> = [];
+      // How many conversations there were, those that are left out among them.
+      let asked = 0;
       if (args.flags["all"] === true) {
         for (const entry of openHarnessRegistry(globalRoot).list()) {
-          const rows = watchmeSessionRows(join(entry.dir, SESSIONS_SUBDIR));
+          const { rows, listed } = watchmeSessionRows(join(entry.dir, SESSIONS_SUBDIR));
+          asked += listed;
           perHarness.push({ specName: entry.specName, dir: entry.dir, rows });
           perSession.push(...rows);
         }
       } else {
-        perSession.push(...watchmeSessionRows(join(cwd, SESSIONS_SUBDIR)));
+        const { rows, listed } = watchmeSessionRows(join(cwd, SESSIONS_SUBDIR));
+        asked += listed;
+        perSession.push(...rows);
       }
-      if (perSession.length === 0) die("no sessions to analyze — run the harness first");
+      if (perSession.length === 0) {
+        die(
+          nothingLeft("watchme intents", asked, 0) ??
+            "no sessions to analyze — run the harness first",
+        );
+      }
       const turns = orderedTurnsFromSessions(perSession, deriveTurns);
       if (turns.length === 0) die("scanned sessions have no user turns to analyze");
       const feedback: FeedbackRecord[] = [];
@@ -24011,7 +24106,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
       if (observations.length === 0) {
         die("no watchme observations to synthesize from — run `crewhaus watchme report` first");
       }
-      const perSession = watchmeSessionRows(join(cwd, SESSIONS_SUBDIR));
+      const { rows: perSession } = watchmeSessionRows(join(cwd, SESSIONS_SUBDIR));
       const turns = orderedTurnsFromSessions(perSession, deriveTurns);
       const feedback: FeedbackRecord[] = [];
       const failedTurnKeys: TurnSignal[] = [];

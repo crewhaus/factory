@@ -8,7 +8,10 @@
  * - {@link eraseVersions} removes the versions written in the named sessions. An article
  *   whose current version goes rolls back to the newest version left, or goes with it.
  *
- * Both hold the store's lock, resolve every path inside the store before anything is
+ * {@link wikiConversations} says which conversations wrote a wiki, and removes nothing.
+ * {@link renewIndex} brings `index.json` up to the articles that are there.
+ *
+ * The two purges hold the store's lock, resolve every path inside the store before anything is
  * unlinked, rebuild `index.json` from the articles left, and find nothing on a re-run.
  */
 import {
@@ -21,10 +24,12 @@ import {
   unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type ErasureGrant, erasureTargets } from "@crewhaus/control-contract/knowledge";
 import { openForReadSync, resolveContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import {
   ARTICLE_MAX_BYTES,
+  INDEX_MAX_BYTES,
   type WikiArticle,
   WikiStoreError,
   extractWikilinks,
@@ -116,14 +121,17 @@ function filesOf(at: WikiErasureAt) {
   }
 
   /** The files in a store directory; none when it is not there. */
-  function names(rel: string): string[] {
+  function names(rel: string, folders = false): string[] {
     const dir = directory(rel);
     if (dir === undefined) return [];
     return readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
+      .filter((entry) => (folders ? entry.isDirectory() : entry.isFile()))
       .map((entry) => entry.name)
       .sort();
   }
+
+  /** The folders in one. */
+  const dirs = (rel: string): string[] => names(rel, true);
 
   function removeDir(rel: string): void {
     const dir = directory(rel);
@@ -160,7 +168,7 @@ function filesOf(at: WikiErasureAt) {
     }
   }
 
-  return { storeDir, found, removeFile, removeDir, removeEmptyDir, names, read, write };
+  return { storeDir, found, removeFile, removeDir, removeEmptyDir, names, dirs, read, write };
 }
 
 type Files = ReturnType<typeof filesOf>;
@@ -184,8 +192,8 @@ function tryParse(text: string | undefined): WikiArticle | undefined {
   }
 }
 
-/** Write `index.json` from the articles that are left, replacing a link planted at its name. */
-function rebuildIndex(files: Files): void {
+/** What `index.json` says of the articles that are there. */
+function indexOf(files: Files): { readonly version: 1; readonly articles: object } {
   const articles: Record<string, unknown> = {};
   for (const slug of slugsIn(files)) {
     const article = tryParse(files.read(articleRel(slug)));
@@ -201,13 +209,18 @@ function rebuildIndex(files: Files): void {
       status: article.status,
     };
   }
+  return { version: 1, articles };
+}
+
+/** Write `index.json` from the articles that are left, replacing a link planted at its name. */
+function rebuildIndex(files: Files): void {
   const index = join(files.storeDir, "index.json");
   try {
     if (lstatSync(index).isSymbolicLink()) unlinkSync(index);
   } catch {
     // Nothing there yet.
   }
-  files.write("index.json", `${JSON.stringify({ version: 1, articles }, null, 2)}\n`);
+  files.write("index.json", `${JSON.stringify(indexOf(files), null, 2)}\n`);
 }
 
 function locked<T>(files: Files, fn: () => T): Promise<T> {
@@ -320,4 +333,81 @@ export function versionsWrittenIn(
     }
   }
   return out;
+}
+
+/** What `index.json` holds: `"absent"`, or `undefined` for what is no index of any wiki. */
+function indexIn(files: Files): object | "absent" | undefined {
+  if (files.found("index.json") === undefined) return "absent";
+  const got = openForReadSync(files.storeDir, "index.json", {
+    maxBytes: INDEX_MAX_BYTES,
+    followLeafSymlink: false,
+  });
+  if (!got.ok || got.truncated) return undefined;
+  try {
+    const index = JSON.parse(got.text) as Record<string, unknown>;
+    const { version, articles } = index;
+    if (version !== 1 || typeof articles !== "object" || articles === null) return undefined;
+    return Object.keys(articles).every(isWikiSlug) ? index : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Write `index.json` again where it says anything else than the articles that are there do, as
+ * the store does before it goes by one: an article a person removed by hand is still in it. One
+ * that is right keeps its bytes. Answers whether it was written.
+ *
+ * First consumer: the erasure door's filter for a copy of a state directory.
+ */
+export function renewIndex(at: WikiErasureAt): Promise<boolean> {
+  const files = filesOf(at);
+  const held = indexIn(files);
+  if (held === "absent" || isDeepStrictEqual(held, indexOf(files))) return Promise.resolve(false);
+  return locked(files, () => {
+    rebuildIndex(files);
+    return true;
+  });
+}
+
+/** The conversations a wiki's versions name, and what of it says nothing that can be read. */
+export type WikiConversations = {
+  /** Every conversation that wrote a version, current ones included, sorted. */
+  readonly sessions: readonly string[];
+  /**
+   * How many articles and versions are there and can't be told apart by who wrote them: one
+   * that does not parse or is too large. An `index.json` that is no index is one too; one of
+   * articles that are gone is not, since the store builds it again ({@link renewIndex}).
+   */
+  readonly unread: number;
+  /** The folders of versions with no article, by name, sorted: nobody asks who wrote those. */
+  readonly orphans: readonly string[];
+};
+
+/**
+ * Which conversations wrote this wiki. Reads only, and throws what a file it may not open
+ * throws. A link in the store's folders is not followed and not counted here.
+ *
+ * First consumer: the erasure door's filter for a copy of a state directory, which leaves out
+ * what any conversation wrote when it can't be told which of them used a person's profile.
+ */
+export function wikiConversations(at: WikiErasureAt): WikiConversations {
+  const files = filesOf(at);
+  const sessions = new Set<string>();
+  let unread = 0;
+  const note = (rel: string): void => {
+    const article = tryParse(files.read(rel));
+    if (article === undefined) unread += 1;
+    else if (article.createdBy !== undefined) sessions.add(article.createdBy.sessionId);
+  };
+  const slugs = slugsIn(files);
+  for (const slug of slugs) {
+    note(articleRel(slug));
+    const dir = versionsRel(slug);
+    for (const name of files.names(dir)) if (VERSION_FILE_RE.test(name)) note(join(dir, name));
+  }
+  const known = new Set(slugs);
+  const orphans = files.dirs("versions").filter((name) => !known.has(name));
+  if (indexIn(files) === undefined) unread += 1;
+  return { sessions: [...sessions].sort(), unread, orphans };
 }

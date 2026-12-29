@@ -49,7 +49,6 @@ import {
   type LedgerRecord,
   type RecordSource,
   type RunSensitivityMarks,
-  holdsPeopleRecords,
   readPage,
   runsLedger,
 } from "@crewhaus/control-records";
@@ -79,7 +78,7 @@ import {
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { RUN_LEDGER_NAME, readPrunedRuns, runEventsPath } from "@crewhaus/harness-supervisor";
 import { readHarnessEnvFiles } from "../env-file";
-import { touchedKept, touchedOf } from "../sessions";
+import { holdsPeople, touchedKept, touchedOf } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
@@ -263,7 +262,7 @@ export function rowsIn(dir: string, runId: string): LedgerRecord[] {
 
 /** What one read of a harness's runs model says of its runs' marks ({@link runLineageOf}). */
 export function lineageOfRead(dir: string, read: ModelRead<RunsState> | undefined): RunLineage {
-  return runLineageOf(read, { peopleHeld: holdsPeopleRecords(dir) });
+  return runLineageOf(read, { peopleHeld: holdsPeople(dir) });
 }
 
 /** A harness's runs read model as of now; `undefined` when it cannot be read. */
@@ -326,9 +325,10 @@ export function peopleWithheld(
   const touched = touchedOf(ctx.access, found.dir);
   const caller = { access: ctx.access, harness: found.entry.id };
   if (touchedKept(touched, { run: runId }, caller) !== undefined) return true;
-  return found.rows.some(({ session }) => {
-    return typeof session === "string" && touchedKept(touched, { session }, caller) !== undefined;
-  });
+  const named = found.rows.flatMap(({ session }) => (typeof session === "string" ? [session] : []));
+  // A run that names no conversation may be of one that can't be placed.
+  if (named.length === 0 && touched.untold.size > 0) return true;
+  return named.some((session) => touchedKept(touched, { session }, caller) !== undefined);
 }
 
 /** The refusal for a run whose records name a person's, to a caller they are not released to. */

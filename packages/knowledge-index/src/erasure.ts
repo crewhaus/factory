@@ -25,14 +25,29 @@
  * them, and a link at one of those names is not followed. What cannot be reached is named as
  * residue before anyone confirms; a part of this harness's own stores that cannot be looked in
  * also fails the erasure, since what it holds is still there.
+ *
+ * {@link leaveOutConversations} is no erasure: it takes what the conversations that used a
+ * profile saved out of a copy of a state directory, by the same purges, and a live harness is
+ * never handed to it.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import {
+  constants,
+  accessSync,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  rmdirSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   type ContinuityErasure,
   purgeSessions,
   purgeTrashSnapshot,
+  stateConversations,
   stateFromSessions,
   stateUnread,
   trashHolding,
@@ -45,10 +60,12 @@ import {
   parseKnowledgeId,
 } from "@crewhaus/control-contract/knowledge";
 import {
+  type TouchedAnswer,
   append,
   controlPaths,
   ensureDigestKey,
   harnessLedger,
+  isLeftBehind,
   storedLocalActor,
   writeNudgeMarker,
 } from "@crewhaus/control-records";
@@ -60,14 +77,33 @@ import {
   maskKnowledgeSecrets,
   memoryContentHash,
 } from "@crewhaus/harness-lifecycle/knowledge-sync";
-import { type MemoryEntry, createMemoryStore } from "@crewhaus/memory-store";
+import {
+  type MemoryEntry,
+  createMemoryStore,
+  isMemoryAnnotation,
+  isMemoryEntry,
+  isMemorySpecName,
+  isMemoryTombstone,
+} from "@crewhaus/memory-store";
 import { purge, purgeWhere } from "@crewhaus/memory-store/erasure";
 import { purgeSummaries, summariesHeld } from "@crewhaus/session-store/erasure";
-import { openForReadSync } from "@crewhaus/tool-safety/fs";
-import { eraseVersions, versionsWrittenIn } from "@crewhaus/wiki-store/erasure";
-import { NOT_PERSONAL, type SpecStore, loadSpecFacts, specStores } from "./adapters/facts";
+import { lstatEntry, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { withoutEvidenceQuotes } from "@crewhaus/tool-work/work-items";
+import {
+  eraseVersions,
+  renewIndex,
+  versionsWrittenIn,
+  wikiConversations,
+} from "@crewhaus/wiki-store/erasure";
+import {
+  LEGACY_SHARED_FILE,
+  NOT_PERSONAL,
+  type SpecStore,
+  loadSpecFacts,
+  specStores,
+} from "./adapters/facts";
 import { sessionEvidence, storePlaces, storeRoots } from "./adapters/types";
-import { HarnessRead, relOf } from "./context";
+import { HarnessRead, UNREGISTERED_HRN, relOf } from "./context";
 import { knowledgeIndexEffect } from "./effect";
 import { factByHandle } from "./places";
 import { KNOWLEDGE_PROJECTION, Shard, deleteShard } from "./shard";
@@ -648,20 +684,26 @@ type LeftBehind = {
 type CouldNotLook = (store: ErasureTargetStore, places: number) => void;
 
 /**
- * How many entries of a folder are links, or anything else but a file or a folder: every
- * reader here passes over one, so what it leads to was never looked at.
+ * The entries of a folder that are links, or anything else but a file or a folder, by name:
+ * every reader here passes over one, so what it leads to was never looked at. None for a
+ * folder that is not there; `undefined` for one that can't be looked in.
  */
-function passedOver(read: HarnessRead, rel: string): number {
+function notFollowed(read: HarnessRead, rel: string): readonly string[] | undefined {
   const at = read.directory(rel);
-  if (at === undefined) return 0;
+  if (at === undefined) return [];
   try {
-    return readdirSync(at, { withFileTypes: true }).filter(
-      (entry) => !entry.isFile() && !entry.isDirectory(),
-    ).length;
+    accessSync(at, constants.R_OK | constants.X_OK);
+    return readdirSync(at, { withFileTypes: true })
+      .filter((entry) => !entry.isFile() && !entry.isDirectory())
+      .map((entry) => entry.name);
   } catch {
-    // A folder that can't be listed is one place nobody looked in.
-    return 1;
+    return undefined;
   }
+}
+
+/** How many of them: a folder that can't be looked in is one place nobody did. */
+function passedOver(read: HarnessRead, rel: string): number {
+  return notFollowed(read, rel)?.length ?? 1;
 }
 
 /**
@@ -1291,4 +1333,456 @@ export async function factItemId(
     if (id !== undefined) found.push(id);
   }
   return found.length === 1 ? found[0] : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Copies of a state directory
+// ---------------------------------------------------------------------------
+
+export type { TouchedAnswer };
+
+/** What {@link leaveOutConversations} took out of a copy. */
+export type LeftOutCounts = {
+  /** Facts, each with the whole of its correction chain. */
+  readonly facts: number;
+  readonly wikiVersions: number;
+  /** Conversations' own working state, the requirements they asked for, and frozen proofs. */
+  readonly workingMemory: number;
+  /** Trash snapshots. */
+  readonly trash: number;
+  readonly evidenceQuotes: number;
+  /** Stores, and parts of one, that could not be read: each is left out whole. */
+  readonly unread: number;
+  /** Where those were, relative to the copy, sorted. */
+  readonly unreadPlaces: readonly string[];
+};
+
+/** Remove what is at `path` in a copy, whatever its folders' modes: a link itself, never what it leads to. */
+function removeWhole(path: string): void {
+  if (!lstatSync(path).isDirectory()) {
+    rmSync(path, { force: true });
+    return;
+  }
+  chmodSync(path, 0o700);
+  for (const name of readdirSync(path)) removeWhole(join(path, name));
+  rmdirSync(path);
+}
+
+/**
+ * Remove the locks in a folder of a copy, and what a system left there: no writer of the live
+ * store is here, and none of it is a record.
+ */
+function removeLeftBehind(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isFile() && isLeftBehind(entry.name)) rmSync(join(dir, entry.name));
+  }
+}
+
+/** A line of a fact file as the store writes it, and an older sync did: a fact, or ids. */
+function isFactLine(line: unknown): boolean {
+  if (isMemoryEntry(line) || isMemoryTombstone(line) || isMemoryAnnotation(line)) return true;
+  const { v, archivedAt, line: kept } = (line ?? {}) as Readonly<Record<string, unknown>>;
+  // A compaction keeps one it could not read as it was, in `raw`.
+  return v === 1 && typeof archivedAt === "string" && kept !== undefined && isFactLine(kept);
+}
+
+/** A line of the trash's own record: which command put which snapshot back, and when. */
+function isRestoredLine(line: unknown): boolean {
+  const row = (line ?? {}) as Readonly<Record<string, unknown>>;
+  const { v, at, snapshot, cmd } = row;
+  return (
+    v === 1 &&
+    Object.keys(row).length === 4 &&
+    typeof at === "string" &&
+    typeof snapshot === "string" &&
+    typeof cmd === "string" &&
+    [at, snapshot, cmd].every((value) => /^[\w:.-]{1,128}$/.test(value))
+  );
+}
+
+/**
+ * What is done with a part nobody could read: a copy is thinner without it (`leave-out`); the
+ * only one left may not lose it, so nothing goes on (`refuse`); or it is only named, and
+ * nothing is written at all (`look`).
+ */
+type UnreadPart = "leave-out" | "refuse" | "look";
+
+/** One copy as it is filtered. */
+class StateCopy {
+  readonly counts = { facts: 0, wikiVersions: 0, workingMemory: 0, trash: 0, evidenceQuotes: 0 };
+  readonly unread = new Set<string>();
+  readonly read: HarnessRead;
+  /** The conversations that go, when they could be told. */
+  private readonly named: readonly string[];
+
+  constructor(
+    private readonly dir: string,
+    private readonly touched: TouchedAnswer,
+    private readonly unreadPart: UnreadPart,
+  ) {
+    // The copy is the whole of what is read: nothing in the folder around it is looked at.
+    this.read = new HarnessRead({
+      harnessDir: dir,
+      stateDirName: ".",
+      hrn: UNREGISTERED_HRN,
+      harnessName: "copy",
+      sessionMaxAgeDays: 1,
+    });
+    this.named = [...touched.sessions].filter((id) => SESSION_ID_RE.test(id)).sort();
+  }
+
+  /** Whether what `session` left goes. */
+  private goes(session: string | undefined): boolean {
+    if (session === undefined) return false;
+    return this.touched.undetermined || this.touched.sessions.has(session);
+  }
+
+  /** What is at `rel`, a link itself; `undefined` for nothing. Throws when that can't be told. */
+  private at(rel: string): ReturnType<typeof lstatEntry> | undefined {
+    try {
+      return lstatEntry(join(this.dir, rel));
+    } catch (cause) {
+      const code = (cause as { code?: unknown } | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+      throw cause;
+    }
+  }
+
+  /** Whether anything is written: a look changes nothing. */
+  private get writes(): boolean {
+    return this.unreadPart !== "look";
+  }
+
+  /** Name a part nobody could read. Throws where nothing may be lost because of it. */
+  private notRead(rel: string): void {
+    if (this.unreadPart === "refuse") throw new Error(`${rel} could not be read`);
+    this.unread.add(rel);
+  }
+
+  /** Take a part nobody could look in out of the copy whole. */
+  private drop(rel: string): void {
+    this.notRead(rel);
+    if (this.writes) removeWhole(join(this.dir, rel));
+  }
+
+  /** Remove the locks in a folder of the copy, and what a system left there. */
+  private unlock(dir: string): void {
+    if (this.writes) removeLeftBehind(dir);
+  }
+
+  /**
+   * Whether a folder of the copy's own is at `rel` and can be looked in. Anything else there
+   * goes, and so does each link in it.
+   */
+  private isOpen(rel: string): boolean {
+    const stats = this.at(rel);
+    if (stats === undefined) return false;
+    const links = stats.isDirectory() ? notFollowed(this.read, rel) : undefined;
+    if (links === undefined) {
+      this.drop(rel);
+      return false;
+    }
+    for (const name of links) this.drop(relOf(rel, name));
+    return true;
+  }
+
+  /** What a store's purge may take, inside this copy and nowhere else. */
+  private grantFor(scope: ErasureScope): ErasureGrant {
+    const rel = relative(realOr(this.dir), realOr(scope.root));
+    if (rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) {
+      throw new Error("knowledge-index: a store of this copy is kept outside it");
+    }
+    return { nonce: randomBytes(8).toString("hex"), digest: "copy", scopes: [scope] };
+  }
+
+  /** Filter one store by `filter`; what it can't answer for (`false`, a throw) goes whole. */
+  private async store(places: readonly string[], filter: () => Promise<boolean>): Promise<void> {
+    let whole = false;
+    try {
+      whole = await filter();
+    } catch {
+      // Not read whole.
+    }
+    if (whole) return;
+    for (const rel of places) {
+      if (this.at(rel) !== undefined) this.drop(rel);
+    }
+  }
+
+  async filter(): Promise<void> {
+    accessSync(this.dir, constants.R_OK | constants.X_OK);
+    const customers = this.read.tenantsRoot;
+    const roots = this.isOpen(customers) ? storeRoots(this.read) : [{ base: "." }];
+    const known = new Set(roots.map(({ base }) => base));
+    for (const name of this.read.names(customers, "dirs")) {
+      // A name no customer has: no reader looks in it.
+      if (!known.has(relOf(customers, name))) this.drop(relOf(customers, name));
+    }
+    for (const root of roots) {
+      if (root.base !== "." && !this.isOpen(root.base)) continue;
+      await this.facts(root);
+      await this.wiki(root.base);
+      await this.state(root.base);
+      await this.trash(root.base);
+    }
+    this.quotes();
+  }
+
+  private async facts(root: SpecStore["root"]): Promise<void> {
+    const rel = relOf(root.base, "memories");
+    if (!this.isOpen(rel)) return;
+    const archive = relOf(rel, "archive");
+    const archived = this.isOpen(archive) ? this.read.names(archive, "dirs", "facts") : [];
+    const live = specStores(this.read)
+      .filter((at) => at.rel === rel)
+      .map(({ spec }) => spec);
+    const rootDir = join(this.dir, rel);
+    for (const name of this.read.names(rel, "files")) {
+      if (!name.endsWith(".jsonl") || isLeftBehind(name)) continue;
+      const file = relOf(rel, name);
+      if (name === LEGACY_SHARED_FILE) {
+        await this.store([file], async () => {
+          this.dropOtherLines(file, isFactLine);
+          return true;
+        });
+      }
+      // A name no store has: no reader looks in it.
+      else if (!isMemorySpecName(name)) this.drop(file);
+    }
+    for (const spec of new Set([...live, ...archived])) {
+      if (isLeftBehind(`${spec}.jsonl`)) continue;
+      const segments = relOf(archive, spec);
+      await this.store([relOf(rel, `${spec}.jsonl`), segments], async () => {
+        if (!isMemorySpecName(spec) || passedOver(this.read, segments) > 0) return false;
+        this.unlock(rootDir);
+        const store = createMemoryStore({ specName: spec, rootDir, now: () => new Date(0) });
+        const facts = await loadSpecFacts({ root, rel, spec, store });
+        const ids = new Set<string>();
+        for (const entry of [...facts.live.map((item) => item.entry), ...facts.archived]) {
+          if (!this.goes(entry.provenance?.sessionId)) continue;
+          for (const id of facts.chainOf.get(entry.id) ?? [entry.id]) ids.add(id);
+        }
+        if (this.writes && ids.size > 0) {
+          const targets = [...ids].sort();
+          const scope = { store: "memory" as const, root: rootDir, spec, targets };
+          await purge({ rootDir, specName: spec }, targets, this.grantFor(scope));
+        }
+        this.counts.facts += ids.size;
+        for (const file of [
+          relOf(rel, `${spec}.jsonl`),
+          ...this.read.names(segments, "files").map((name) => relOf(segments, name)),
+        ]) {
+          if (file.endsWith(".jsonl")) this.dropOtherLines(file, isFactLine);
+        }
+        return true;
+      });
+    }
+  }
+
+  /**
+   * Take the lines out of a record file that are not `own`, the kinds its writer has: a torn
+   * one, or another writer's, says no conversation.
+   */
+  private dropOtherLines(rel: string, own: (line: unknown) => boolean): void {
+    if (this.read.sourceMark(rel) === "-") return;
+    const text = this.read.text(rel, "facts");
+    if (text === undefined) throw new Error(`${rel} could not be read`);
+    const lines = text.split("\n");
+    const kept = lines.filter((line) => {
+      if (line.trim() === "") return true;
+      try {
+        return own(JSON.parse(line));
+      } catch {
+        return false;
+      }
+    });
+    if (kept.length === lines.length) return;
+    this.notRead(rel);
+    if (this.writes) this.write(rel, kept.join("\n"));
+  }
+
+  private write(rel: string, text: string): void {
+    const written = writeFileSafe(this.dir, rel, text, { overwrite: true, mode: 0o600 });
+    if (!written.ok) throw new Error(`${rel} could not be written: ${written.reason}`);
+  }
+
+  /**
+   * The stores of one area under `base`, once every folder there is one that can be looked in.
+   * Each folder there is asked as one, also when none of a store's own files says that it is.
+   */
+  private places(
+    base: string,
+    area: "wiki" | "state",
+  ): readonly { readonly rel: string; readonly rootDir: string; readonly name: string }[] {
+    const rel = relOf(base, area);
+    if (!this.isOpen(rel)) return [];
+    for (const name of this.read.names(rel, "dirs")) {
+      if (notFollowed(this.read, relOf(rel, name)) === undefined) this.drop(relOf(rel, name));
+    }
+    const stores = storePlaces(this.read, area).filter((place) => place.root.base === base);
+    // An older tree has the one store's files right here.
+    if (stores.some(({ spec }) => spec === "-")) return stores;
+    const known = new Set(stores.map(({ name }) => name));
+    const rest = this.read.names(rel, "dirs").filter((name) => !known.has(name));
+    const rootDir = join(this.dir, rel);
+    return [...stores, ...rest.map((name) => ({ rel: relOf(rel, name), rootDir, name }))];
+  }
+
+  private async wiki(base: string): Promise<void> {
+    for (const { rel, rootDir, name } of this.places(base, "wiki")) {
+      await this.store([rel], async () => {
+        const versions = relOf(rel, "versions");
+        const slugs = this.read.names(versions, "dirs").map((slug) => relOf(versions, slug));
+        const folders = [rel, relOf(rel, "articles"), versions, ...slugs];
+        if (folders.some((folder) => passedOver(this.read, folder) > 0)) return false;
+        this.unlock(join(this.dir, rel));
+        const at = { rootDir, specName: name };
+        const { sessions, unread, orphans } = wikiConversations(at);
+        if (unread > 0) return false;
+        // Versions whose article is gone are a part of their own, and the rest is read.
+        for (const slug of orphans) this.drop(relOf(versions, slug));
+        const from = this.touched.undetermined ? sessions : this.named;
+        const written = versionsWrittenIn(at, from).length;
+        if (this.writes && written > 0) {
+          const scope = { store: "wiki" as const, root: rootDir, spec: name, targets: from };
+          await eraseVersions(at, { sessions: from }, this.grantFor(scope));
+        }
+        if (this.writes) await renewIndex(at);
+        this.counts.wikiVersions += written;
+        return true;
+      });
+    }
+  }
+
+  private async state(base: string): Promise<void> {
+    for (const { rel, rootDir, name } of this.places(base, "state")) {
+      await this.store([rel], async () => {
+        const at = { rootDir, specName: name };
+        const { sessions, unread } = stateConversations(at);
+        const from = this.touched.undetermined ? sessions : this.named;
+        if (unread > 0 || passedOver(this.read, rel) > 0 || stateUnread(at, from) > 0) return false;
+        const own = relOf(rel, "sessions");
+        for (const scope of [rel, ...this.read.names(own, "dirs").map((id) => relOf(own, id))]) {
+          this.unlock(join(this.dir, scope));
+        }
+        const scope = { store: "continuity" as const, root: rootDir, spec: name, targets: from };
+        if (!this.writes) return true;
+        this.counts.workingMemory += sumOf(await purgeSessions(at, from, this.grantFor(scope)));
+        return true;
+      });
+    }
+  }
+
+  private async trash(base: string): Promise<void> {
+    const rel = relOf(base, "trash");
+    if (!this.isOpen(rel)) return;
+    const root = join(this.dir, base);
+    if (this.touched.undetermined) {
+      this.counts.trash += this.read.names(rel, "dirs").length;
+      if (this.writes) removeWhole(join(this.dir, rel));
+      return;
+    }
+    await this.store([rel], async () => {
+      this.unlock(join(this.dir, rel));
+      const { stamps, unread } = trashHolding(root, this.named, isLeftBehind);
+      if (unread > 0) return false;
+      this.dropOtherLines(relOf(rel, "restored.jsonl"), isRestoredLine);
+      if (!this.writes) return true;
+      const scope = { store: "trash" as const, root, targets: stamps };
+      for (const stamp of stamps) await purgeTrashSnapshot(root, stamp, this.grantFor(scope));
+      this.counts.trash += stamps.length;
+      return true;
+    });
+  }
+
+  /** The words a work item's evidence quotes from these conversations. */
+  private quotes(): void {
+    const items = relOf("run", "control", "work", "items");
+    for (const folder of [relOf("run"), relOf("run", "control"), dirname(items), items]) {
+      // Through a link nothing is a file of this copy.
+      if (this.at(folder)?.isDirectory() !== true) return;
+    }
+    if (!this.isOpen(items)) return;
+    for (const wi of this.read.names(items, "dirs")) {
+      const item = relOf(items, wi);
+      if (!this.isOpen(item)) continue;
+      this.unlock(join(this.dir, item));
+      for (const name of this.read.names(item, "files").filter((each) => !isLeftBehind(each))) {
+        const rel = relOf(item, name);
+        // Each revision has its number for a name; another file is none.
+        const revision = /^\d+\.json$/.test(name) ? this.read.json(rel) : undefined;
+        if (revision === undefined) {
+          this.drop(rel);
+          continue;
+        }
+        const left = withoutEvidenceQuotes(revision, (session) => this.goes(session));
+        if (left.removed === 0) continue;
+        if (this.writes) this.write(rel, `${JSON.stringify(left.revision)}\n`);
+        this.counts.evidenceQuotes += left.removed;
+      }
+    }
+  }
+}
+
+/**
+ * Take what conversations that used a person's profile saved out of a state directory that is
+ * a copy: the facts captured in them, each with its whole correction chain, live and archived;
+ * the wiki versions they wrote, an article rolling back to its newest version left; their
+ * working state; the trash snapshots that hold any of it; and the words a work item's evidence
+ * quotes from them. In the harness's own stores and in each customer's. When which ones used a
+ * profile can't be told (`undetermined`), everything in those stores that names a conversation
+ * goes, and the whole trash. A store that can't be read whole goes whole, counted in `unread`
+ * and named in `unreadPlaces`. With `unreadPart: "refuse"`, for a copy that is the only one
+ * left, it throws instead, before it takes anything. What such conversations left
+ * in files of their own is `@crewhaus/harness-lifecycle`'s `peopleArtifactsIn` to name.
+ *
+ * It uses the erasure's own purges, each on a grant made here for a store inside `stateCopy`;
+ * no other erasure is granted, no receipt is written, and nothing outside the copy is read.
+ * Never for a live harness. With no such conversation it writes nothing. Throws when
+ * `stateCopy` is a link, or no directory, and when a part of it could not be taken out: such
+ * a copy is not one to keep.
+ *
+ * First consumers: `crewhaus state backup` on its staged files, and `crewhaus retire` on the
+ * state it archived.
+ */
+export async function leaveOutConversations(
+  stateCopy: string,
+  touched: TouchedAnswer,
+  options: { readonly unreadPart?: "leave-out" | "refuse" } = {},
+): Promise<LeftOutCounts> {
+  if (options.unreadPart === "refuse") {
+    // Asked of all of it first: a purge writes a file again without a line it can't read.
+    const [first] = await unreadForConversations(stateCopy, touched);
+    if (first !== undefined) throw new Error(`knowledge-index: ${first} could not be read`);
+  }
+  return filterCopy(stateCopy, touched, options.unreadPart ?? "leave-out");
+}
+
+/**
+ * The parts of a state directory's stores that {@link leaveOutConversations} could not read
+ * whole, sorted: what it would leave out of a copy whole, or refuse. Where it is empty, only
+ * what these conversations saved would go. Of the live directory or a copy: it writes nothing.
+ *
+ * First consumer: `crewhaus retire`, before it moves the state.
+ */
+export async function unreadForConversations(
+  stateDir: string,
+  touched: TouchedAnswer,
+): Promise<readonly string[]> {
+  return (await filterCopy(stateDir, touched, "look")).unreadPlaces;
+}
+
+async function filterCopy(
+  stateDir: string,
+  touched: TouchedAnswer,
+  unreadPart: UnreadPart,
+): Promise<LeftOutCounts> {
+  const dir = resolve(stateDir);
+  if (!lstatEntry(dir).isDirectory()) {
+    throw new Error(`knowledge-index: ${stateDir} is not a directory of its own`);
+  }
+  const copy = new StateCopy(dir, touched, unreadPart);
+  if (touched.undetermined || touched.sessions.size > 0) await copy.filter();
+  const unreadPlaces = [...copy.unread].sort();
+  return { ...copy.counts, unread: unreadPlaces.length, unreadPlaces };
 }

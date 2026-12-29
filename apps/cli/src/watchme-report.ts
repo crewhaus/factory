@@ -43,6 +43,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import type { TouchedAnswer } from "@crewhaus/control-records";
 import type {
   CandidateProvider,
   CapabilityRequirement,
@@ -59,7 +60,7 @@ import {
 } from "@crewhaus/cost-tracker";
 import type { Sample } from "@crewhaus/eval-dataset";
 import type { GradeResult, Grader, RunResult, ToolCall } from "@crewhaus/eval-grader";
-import { isPeopleTouched } from "@crewhaus/event-log";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import type { AdviceFinding } from "@crewhaus/harness-advice/advise-rules";
 import { buildSuggestionsFile } from "@crewhaus/harness-advice/advise-rules";
 import type { ArmStats, Scoreboard } from "@crewhaus/routing-store";
@@ -76,12 +77,21 @@ import type {
   WatchmeProvability,
   WatchmeStore,
 } from "@crewhaus/watchme-store";
-import type { DerivedTurn, FeedbackRecord, LoggedEvent, SessionTurn } from "./feedback";
+import type {
+  DerivedTurn,
+  FeedbackRecord,
+  LoggedEvent,
+  OwnFile,
+  OwnFolder,
+  SessionTurn,
+} from "./feedback";
 import {
   buildFeedbackRecord,
   extractFeedbackRecords,
   mergeFeedback,
   normalizeRating,
+  ownFileNames,
+  readOwnFile,
 } from "./feedback";
 import { harvestFewShot } from "./fewshot";
 import type { IntentDigest, OrderedTurn, TurnSignal } from "./intents";
@@ -188,6 +198,10 @@ export type WatchmeReportFs = {
   exists(path: string): boolean;
   /** File text, or undefined when missing/unreadable. */
   readFile(path: string): string | undefined;
+  /** One of the harness's own session or feedback files, whole (`@crewhaus/feedback-distill`). */
+  readOwnFile(folder: string, name: string): OwnFile;
+  /** The `.jsonl` files in one of the harness's own folders; undefined when it can't be read. */
+  ownFileNames(folder: OwnFolder): string[] | undefined;
   /** Directory entries; [] when the directory is missing. */
   listDir(dir: string): string[];
   statMtimeMs(path: string): number | undefined;
@@ -208,6 +222,8 @@ export const nodeReportFs: WatchmeReportFs = {
       return undefined;
     }
   },
+  readOwnFile,
+  ownFileNames: (folder) => ownFileNames(folder, ".jsonl"),
   listDir: (dir) => {
     try {
       return readdirSync(dir);
@@ -289,6 +305,11 @@ export type SharedWatchmeFinding = {
 
 export type WatchmeReportDeps = {
   readonly fs: WatchmeReportFs;
+  /**
+   * Which of the harness's conversations used a person's profile, or that it can't be told.
+   * Asked once a run, before anything is read: none of them is observed, judged or counted.
+   */
+  readonly touched: () => TouchedAnswer;
   readonly now: () => number;
   readonly store: WatchmeStore;
   /** The ONE turnNumber authority (feedback.ts deriveTurns). */
@@ -1663,21 +1684,24 @@ function intentKeysBySession(
 // the report driver
 // ---------------------------------------------------------------------------
 
+/** The ratings of the observed sessions and of the feedback files, none that `leaves` picks. */
 function readFeedbackRecords(
   fs: WatchmeReportFs,
   crewhausDir: string,
   sessionEvents: ReadonlyMap<string, ReadonlyArray<LoggedEvent>>,
-): FeedbackRecord[] {
+  leaves: (sessionId: string) => boolean,
+): { readonly records: FeedbackRecord[]; readonly filesLeftOut: number } {
   const objects: unknown[] = [];
   for (const events of sessionEvents.values()) objects.push(...events);
-  const feedbackDir = join(crewhausDir, "feedback");
-  for (const file of fs.listDir(feedbackDir).sort()) {
-    if (!file.endsWith(".jsonl")) continue;
-    const text = fs.readFile(join(feedbackDir, file));
-    if (text === undefined) continue;
-    objects.push(...parseSessionLog(text));
+  const names = fs.ownFileNames({ folder: crewhausDir, within: "feedback" });
+  let filesLeftOut = names === undefined ? 1 : 0;
+  for (const name of names ?? []) {
+    const read = fs.readOwnFile(crewhausDir, join("feedback", name));
+    if (read.ok) objects.push(...parseSessionLog(read.text));
+    else if (!read.absent) filesLeftOut += 1;
   }
-  return extractFeedbackRecords(objects);
+  const records = extractFeedbackRecords(objects).filter((record) => !leaves(record.sessionId));
+  return { records, filesLeftOut };
 }
 
 function isoDirStamp(nowMs: number): string {
@@ -1723,16 +1747,31 @@ async function runLocked(
   // for sessions the cursor has never tracked.
   const observedCursor = state.observed ?? {};
 
+  // A conversation that used a person's profile, or was started by one that did, is never
+  // observed; when which ones did can't be told, none is.
+  const people = deps.touched();
+  /** Those found on the way: its own log says so, or could not be read. */
+  const skipped = new Set<string>();
+  const leaves = (sessionId: string): boolean =>
+    people.undetermined || people.sessions.has(sessionId) || skipped.has(sessionId);
+  if (people.undetermined) {
+    warn(
+      "watchme: observed no conversation: which ones used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs)",
+    );
+  }
+
   // -- step 1: enumerate sessions past the durable cursor --
-  const candidates: Array<{ sessionId: string; path: string; mtimeMs: number }> = [];
-  const dirEntries = deps.fs.listDir(sessionsDir);
+  const candidates: Array<{ sessionId: string; mtimeMs: number }> = [];
+  const listed = deps.fs.ownFileNames({ folder: opts.crewhausDir, within: "sessions" });
+  let filesLeftOut = listed === undefined ? 1 : 0;
+  const dirEntries = listed ?? [];
   for (const file of [...dirEntries].sort()) {
     const match = file.match(SESSION_FILE_REGEX);
     if (match === null) continue;
     const sessionId = match[1] as string;
     if (opts.sessionId !== undefined && sessionId !== opts.sessionId) continue;
-    const path = join(sessionsDir, file);
-    const mtimeMs = deps.fs.statMtimeMs(path) ?? 0;
+    if (leaves(sessionId)) continue;
+    const mtimeMs = deps.fs.statMtimeMs(join(sessionsDir, file)) ?? 0;
     if (opts.sessionId === undefined) {
       const cursor = observedCursor[sessionId];
       if (cursor !== undefined) {
@@ -1749,12 +1788,16 @@ async function runLocked(
         continue;
       }
     }
-    candidates.push({ sessionId, path, mtimeMs });
+    candidates.push({ sessionId, mtimeMs });
   }
   candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.sessionId.localeCompare(b.sessionId));
 
   const anySessionFiles = dirEntries.some((f) => SESSION_FILE_REGEX.test(f));
+  const sayFilesLeftOut = (): void => {
+    if (filesLeftOut > 0) warn(`watchme: left out ${filesLeftOut} file(s) that could not be read`);
+  };
   if (!anySessionFiles && priorRaw.length === 0 && aggregates.length === 0) {
+    sayFilesLeftOut();
     return { outcome: "no-sessions", files: [] };
   }
 
@@ -1762,17 +1805,29 @@ async function runLocked(
   const sessionEvents = new Map<string, ReadonlyArray<LoggedEvent>>();
   const siblingEvents = new Map<string, ReadonlyArray<LoggedEvent>>();
   for (const c of candidates) {
-    const text = deps.fs.readFile(c.path);
-    if (text === undefined) continue;
-    const parsed = parseSessionLog(text);
-    // A conversation that used a person's profile is never observed.
-    if (isPeopleTouched(parsed)) continue;
-    sessionEvents.set(c.sessionId, parsed);
-    const siblingText = deps.fs.readFile(join(sessionsDir, `${c.sessionId}.events.jsonl`));
-    siblingEvents.set(c.sessionId, siblingText === undefined ? [] : parseSessionLog(siblingText));
+    const own = join("sessions", c.sessionId);
+    const read = deps.fs.readOwnFile(opts.crewhausDir, `${own}.jsonl`);
+    if (!read.ok) {
+      if (read.absent) continue;
+      filesLeftOut += 1;
+      skipped.add(c.sessionId);
+      continue;
+    }
+    const sibling = deps.fs.readOwnFile(opts.crewhausDir, `${own}.events.jsonl`);
+    // Its own files are asked too: the answer above can be older than they are.
+    if (saysPeopleUse(read.text) || (sibling.ok && saysPeopleUse(sibling.text))) {
+      skipped.add(c.sessionId);
+      continue;
+    }
+    sessionEvents.set(c.sessionId, parseSessionLog(read.text));
+    if (!sibling.ok && !sibling.absent) filesLeftOut += 1;
+    siblingEvents.set(c.sessionId, sibling.ok ? parseSessionLog(sibling.text) : []);
   }
 
-  const feedback = readFeedbackRecords(deps.fs, opts.crewhausDir, sessionEvents);
+  const filed = readFeedbackRecords(deps.fs, opts.crewhausDir, sessionEvents, leaves);
+  const feedback = filed.records;
+  filesLeftOut += filed.filesLeftOut;
+  sayFilesLeftOut();
   const registry = await deps.graderRegistry();
 
   // -- steps 2–4, 7: per-session analysis --
@@ -1823,7 +1878,19 @@ async function runLocked(
   const windowKey = deps.store.windowKey(nowMs, windowMs);
   const judgeSessionsDir = join(opts.crewhausDir, "watchme", "judge-sessions");
   let judgeReport: WatchmeReportJson["judge"];
-  if (opts.judge !== undefined && opts.judge.budgetUsd > 0 && opts.noModel !== true) {
+  const judges = opts.judge !== undefined && opts.judge.budgetUsd > 0 && opts.noModel !== true;
+  if (opts.judge !== undefined && judges && people.undetermined) {
+    // The window is not used up: the next report judges once it can be told.
+    judgeReport = {
+      model: opts.judge.model,
+      windowKey,
+      outcome: "skipped",
+      reason: "which conversations used a person's profile could not be read whole",
+      sampled: 0,
+      judged: 0,
+      spentUsd: 0,
+    };
+  } else if (judges) {
     judgeReport = await runJudgePhase({
       opts,
       deps,
@@ -1948,7 +2015,8 @@ async function runLocked(
       mergedFeedback,
       deps,
       scoreboard,
-      sessionsDir,
+      crewhausDir: opts.crewhausDir,
+      leaves,
     });
   }
 
@@ -2248,11 +2316,14 @@ function feedRoutingArms(input: {
   mergedFeedback: ReadonlyArray<FeedbackRecord>;
   deps: WatchmeReportDeps;
   scoreboard: Scoreboard;
-  /** The harness `sessions` directory — durable `model_route` recovery for
-   *  scored sessions that have already fallen past the analysis watermark. */
-  sessionsDir: string;
+  /** The harness `.crewhaus` directory — durable `model_route` recovery, from its
+   *  `sessions`, for scored sessions that have already fallen past the analysis
+   *  watermark. */
+  crewhausDir: string;
+  /** Whether nothing may be learned from a conversation. */
+  leaves: (sessionId: string) => boolean;
 }): NonNullable<WatchmeReportJson["feedRouting"]> {
-  const { deps, sessionsDir } = input;
+  const { deps, crewhausDir, leaves } = input;
   // Durable dedup set: `sessionId#turnNumber` keys already recorded as arms.
   const fed = new Set<string>(deps.store.state().fedRoutingKeys ?? []);
 
@@ -2338,9 +2409,10 @@ function feedRoutingArms(input: {
     if (!analyzed.has(sid)) durableSessions.add(sid);
   }
   for (const sid of durableSessions) {
-    const text = deps.fs.readFile(join(sessionsDir, `${sid}.jsonl`));
-    if (text === undefined) continue;
-    addRoutes(sid, parseSessionLog(text) as ReadonlyArray<LoggedEvent>);
+    if (leaves(sid)) continue;
+    const read = deps.fs.readOwnFile(crewhausDir, join("sessions", `${sid}.jsonl`));
+    if (!read.ok) continue;
+    addRoutes(sid, parseSessionLog(read.text) as ReadonlyArray<LoggedEvent>);
   }
 
   // Record shadow arms for every scored, unfed route decision — one row per

@@ -27,6 +27,8 @@
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { isBesideLogs, isSessionId } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import { type SafePath, ToolPermissionError, resolveSafe, toPosix } from "../paths";
 import { type Loaded, compareStrings, fail, renderGiven } from "./result";
 
@@ -92,7 +94,8 @@ export function listSessions(
   const ids: string[] = [];
   const skipped: string[] = [];
   for (const name of [...names].sort(compareStrings)) {
-    if (name.endsWith(TRACE_SUFFIX)) continue; // a sidecar, not a session
+    // A sidecar, or what waits for approval: no session.
+    if (name.endsWith(TRACE_SUFFIX) || isBesideLogs(name)) continue;
     if (!name.endsWith(".jsonl")) {
       skipped.push(`${name}: not a .jsonl transcript`);
       continue;
@@ -107,21 +110,16 @@ export function listSessions(
   };
 }
 
-/** A session id is a filename component: never a path, never a traversal. */
+/**
+ * A session id as every record writes it: the same one is asked about and names the file, so
+ * no other spelling of it, no file name and no path is one.
+ */
 export function checkSessionId(sessionId: string): Loaded<string> {
-  if (
-    sessionId === "" ||
-    sessionId.includes("/") ||
-    sessionId.includes("\\") ||
-    sessionId.includes("..") ||
-    sessionId.includes("\u0000")
-  ) {
-    return fail(
-      "refused",
-      `"${renderGiven(sessionId)}" is not a session id — it looks like a path`,
-    );
-  }
-  return { ok: true, value: sessionId.endsWith(".jsonl") ? sessionId.slice(0, -6) : sessionId };
+  if (isSessionId(sessionId)) return { ok: true, value: sessionId };
+  return fail(
+    "refused",
+    `"${renderGiven(sessionId)}" is not a session id — one is sess_ and 16 lowercase hex digits`,
+  );
 }
 
 export type JsonlRead = {
@@ -130,6 +128,8 @@ export type JsonlRead = {
   readonly malformed: number;
   /** True when the record cap cut the read short. */
   readonly truncated: boolean;
+  /** Whether any line of the file, read or cut, says that a person's profile was used. */
+  readonly usedProfile: boolean;
 };
 
 /** Read one contained `.jsonl` as objects, counting the lines that were not. */
@@ -182,7 +182,8 @@ export function readJsonl(toolName: string, rel: string, maxRecords: number): Lo
       malformed += 1;
     }
   }
-  return { ok: true, value: { records, malformed, truncated } };
+  const usedProfile = saysPeopleUse(text);
+  return { ok: true, value: { records, malformed, truncated, usedProfile } };
 }
 
 /** The path of a session transcript inside the sessions directory. */
@@ -201,7 +202,7 @@ export function traceRel(dirRel: string, id: string): string {
  * open the log": a directory whose every file is unreadable yields zero
  * records, and zero records is an ANSWER only when something was read.
  */
-export type AuditRead = JsonlRead & {
+export type AuditRead = Omit<JsonlRead, "usedProfile"> & {
   /** Audit files opened successfully. */
   readonly filesRead: number;
   /** Audit files that are there and could not be read, with why. Never folded
