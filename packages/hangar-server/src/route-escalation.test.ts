@@ -10,8 +10,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
-import { mintId } from "@crewhaus/control-contract";
+import { loadAccessSnapshot, mintScopedToken, openAccess } from "@crewhaus/access-control";
+import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { append, foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { appendBaselineMove, appendBaselineMoveOutcome } from "@crewhaus/eval-report";
@@ -101,7 +101,9 @@ type Home = {
   readonly owner: Record<string, string>;
   member(role: string, scope?: string): Promise<{ headers: Record<string, string>; id: string }>;
   /** A service token over this harness, with these permissions. */
-  service(permissions: readonly string[]): Promise<{ headers: Record<string, string> }>;
+  service(
+    permissions: readonly string[],
+  ): Promise<{ headers: Record<string, string>; credential: string }>;
 };
 
 async function home(options: { readonly lanHost?: string } = {}): Promise<Home> {
@@ -140,7 +142,7 @@ async function home(options: { readonly lanHost?: string } = {}): Promise<Home> 
         { service: `service-${n}`, permissions: [...permissions], harnesses: [id] },
       );
       if (!minted.ok) throw new Error(minted.reason);
-      return { headers: bearer(minted.result.secret) };
+      return { headers: bearer(minted.result.secret), credential: minted.result.token.id };
     },
   };
 }
@@ -583,6 +585,226 @@ describe("spec writes that touch security or spending", () => {
     expect(tighter.status).toBe(200);
     expect(specText(h)).toContain("on_fail: escalate");
   });
+});
+
+describe("a protected bar is loosened only by a person who holds the security edit permission", () => {
+  const PROTECTED = (threshold: string): string =>
+    `${SPEC(5)}evaluation:\n  protected: true\n  threshold: ${threshold}\n  grader: { type: llm_judge, criteria: right }\n`;
+  const LOWER = { path: "evaluation.threshold", value: 0.5 };
+  const NAME = "escalation-fixture";
+  const SPEC_PERMISSIONS = [...BAR_PERMISSIONS, "h.spec.edit"];
+
+  async function guarded(): Promise<Home> {
+    const h = await home();
+    writeFileSync(join(h.dir, "crewhaus.yaml"), PROTECTED("0.8"));
+    return h;
+  }
+
+  /** One way in, with and without the typed name: its answer. */
+  type Door = (
+    h: Home,
+    headers: Record<string, string>,
+    named: boolean,
+  ) => Promise<{ status: number; body: Record<string, unknown> }>;
+  const v1 = (h: Home, headers: Record<string, string>, body: Record<string, unknown>) =>
+    call(
+      h,
+      { ...headers, "idempotency-key": mintId("cmd") },
+      "POST",
+      `/api/v1/harnesses/${h.id}/spec/commits`,
+      body,
+    );
+  const doors: Readonly<Record<string, Door>> = {
+    "the editor's save": (h, headers, named) =>
+      call(h, headers, "PUT", `/api/h/${h.id}/spec`, {
+        edits: [LOWER],
+        expectedRev: specRev(specText(h)),
+        ...(named ? { confirmName: NAME } : {}),
+      }),
+    "one patch": (h, headers, named) =>
+      call(h, headers, "POST", `/api/h/${h.id}/spec/patch`, {
+        edit: LOWER,
+        expectedRev: specRev(specText(h)),
+        ...(named ? { confirmName: NAME } : {}),
+      }),
+    "a versioned commit of edits": (h, headers, named) =>
+      v1(h, headers, {
+        edits: [{ path: ["evaluation", "threshold"], value: 0.5 }],
+        expectedRev: specRev(specText(h)),
+        ...(named ? { confirmName: NAME } : {}),
+      }),
+    "a versioned commit of the whole text": (h, headers, named) =>
+      v1(h, headers, {
+        replace: PROTECTED("0.5"),
+        expectedRev: specRev(specText(h)),
+        ...(named ? { confirmName: NAME } : {}),
+      }),
+    "an advice apply": async (h, headers, named) => {
+      await Bun.write(
+        join(h.dir, ".crewhaus", "advice", "suggestions.json"),
+        JSON.stringify({
+          suggestions: [
+            {
+              findingId: "adv_bar",
+              severity: "high",
+              summary: "a lower bar",
+              patch: {
+                target: "cli",
+                path: ["evaluation", "threshold"],
+                op: "replace",
+                value: 0.5,
+              },
+            },
+          ],
+        }),
+      );
+      return call(h, headers, "POST", `/api/h/${h.id}/feedback/advice/adv_bar/apply`, {
+        confirm: true,
+        expectedRev: specRev(specText(h)),
+        ...(named ? { confirmName: NAME } : {}),
+      });
+    },
+  };
+  /** The refusal's own fields, wherever the door carries them. */
+  const refusalOf = (body: Record<string, unknown>): Record<string, unknown> => {
+    const error = body["error"];
+    if (typeof error !== "object" || error === null) return body;
+    const { details } = error as { readonly details?: Record<string, unknown> };
+    return { ...(error as Record<string, unknown>), ...details };
+  };
+
+  test("a service credential is refused at every door, with and without the typed name, and the spec keeps its bytes", async () => {
+    const h = await guarded();
+    const service = await h.service(SPEC_PERMISSIONS);
+    const before = specText(h);
+    for (const [door, open] of Object.entries(doors)) {
+      for (const named of [true, false]) {
+        const answer = await open(h, service.headers, named);
+        expect([door, named, answer.status]).toEqual([door, named, 403]);
+        expect([door, refusalOf(answer.body)]).toEqual([
+          door,
+          expect.objectContaining({
+            code: "forbidden",
+            reason: "permission",
+            needs: "h.spec.edit.security",
+            paths: ["evaluation.threshold"],
+          }),
+        ]);
+        expect([door, specText(h)]).toEqual([door, before]);
+      }
+    }
+  }, 60_000); // ten writes over HTTP, each through the spec's own checks
+
+  test("a scoped token is refused at every door", async () => {
+    const h = await guarded();
+    const service = await h.service(SPEC_PERMISSIONS);
+    const token = await mintScopedToken(
+      h.t.hangarRoot,
+      {
+        credential: service.credential,
+        refs: [`${h.id}/run/${mintRunId()}`],
+        acts: ["run.result.read"],
+      },
+      { now: Date.now },
+    );
+    if (!token.ok) throw new Error(token.message);
+    const before = specText(h);
+    for (const [door, open] of Object.entries(doors)) {
+      const answer = await open(h, bearer(token.token), true);
+      expect([door, answer.status]).toEqual([door, 403]);
+      expect([door, specText(h)]).toEqual([door, before]);
+    }
+  }, 60_000); // five writes over HTTP
+
+  test("the owner loosens it with the typed name, at every door that takes the change", async () => {
+    // An advice apply sends a change of what a person set to the editor, whoever asks.
+    const { "an advice apply": advice, ...taking } = doors;
+    const other = await guarded();
+    expect((await (advice as Door)(other, other.owner, true)).status).toBe(409);
+    expect(specText(other)).toBe(PROTECTED("0.8"));
+    for (const [door, open] of Object.entries(taking)) {
+      const h = await guarded();
+      const asked = await open(h, h.owner, false);
+      expect([door, asked.status, specText(h)]).toEqual([door, 409, PROTECTED("0.8")]);
+      const answer = await open(h, h.owner, true);
+      expect([door, answer.status < 300]).toEqual([door, true]);
+      expect([door, specText(h).includes("threshold: 0.5")]).toEqual([door, true]);
+    }
+  }, 90_000); // five Homes, one per door
+
+  test("a service credential still tightens the bar, and changes another security setting", async () => {
+    const h = await guarded();
+    const service = await h.service(SPEC_PERMISSIONS);
+    for (const [path, value, held] of [
+      ["evaluation.threshold", 0.9, "threshold: 0.9"],
+      ["permissions.mode", "auto", "mode: auto"],
+    ] as const) {
+      const saved = await call(h, service.headers, "PUT", `/api/h/${h.id}/spec`, {
+        edits: [{ path, value }],
+        confirmName: NAME,
+        expectedRev: specRev(specText(h)),
+      });
+      expect([path, saved.status, specText(h).includes(held)]).toEqual([path, 200, true]);
+    }
+  }, 30_000);
+
+  test("a spec that cannot be read is replaced whole by the owner, never by a service credential", async () => {
+    const h = await guarded();
+    const service = await h.service(SPEC_PERMISSIONS);
+    const broken = `${PROTECTED("0.8")}x: [unclosed\n`;
+    writeFileSync(join(h.dir, "crewhaus.yaml"), broken);
+    const body = { replace: PROTECTED("0.8"), confirmName: NAME, expectedRev: specRev(broken) };
+    const refused = await v1(h, service.headers, body);
+    expect(refused.status).toBe(403);
+    expect(refusalOf(refused.body)).toMatchObject({ needs: "h.spec.edit.security", paths: [] });
+    expect((refused.body["error"] as Record<string, unknown>)["message"]).toBe(
+      "The current spec cannot be read, so only an owner can replace it.",
+    );
+    expect(specText(h)).toBe(broken);
+    expect((await v1(h, h.owner, body)).status).toBe(200);
+    expect(specText(h)).toBe(PROTECTED("0.8"));
+  }, 30_000);
+
+  test("inside the commit, the owner's rule is asked again: outside a request it refuses, and the command line's own answer decides", async () => {
+    const h = await guarded();
+    const before = specText(h);
+    const entry = { id: h.id, dir: h.dir, specName: NAME, target: "cli" };
+    const commit = (extra: { readonly mayMoveBars?: () => boolean }) => {
+      const ctx = {
+        entry,
+        harnessDir: h.dir,
+        adopted: false,
+        query: new URLSearchParams(),
+        body: {},
+        env: {},
+        principal: "prn_01jc0000000000000000000009",
+        authorize: () => ({ allow: true, grant: "grt_test" }),
+        contain: (segments: readonly string[]) => resolveInside(h.dir, segments) as string,
+        ...extra,
+      } as unknown as M3Context;
+      const edits: SpecEdit[] = [{ path: ["evaluation", "threshold"], value: 0.5 }];
+      return commitHomeEdits(ctx, readSpecFile(ctx), edits, {
+        writer: "home.spec",
+        expectedRev: specRev(before),
+        restrict: false,
+        confirmName: NAME,
+      });
+    };
+    for (const extra of [{}, { mayMoveBars: () => false }]) {
+      const thrown = (await commit(extra).catch((err: unknown) => err)) as {
+        status?: number;
+        body?: Record<string, unknown>;
+      };
+      expect([thrown.status, thrown.body?.["needs"], thrown.body?.["paths"]]).toEqual([
+        403,
+        "h.spec.edit.security",
+        ["evaluation.threshold"],
+      ]);
+      expect(specText(h)).toBe(before);
+    }
+    expect(await commit({ mayMoveBars: () => true })).toMatchObject({ ok: true });
+    expect(specText(h)).toContain("threshold: 0.5");
+  }, 30_000);
 });
 
 describe("handlers that escalate by what is asked", () => {
@@ -1035,6 +1257,138 @@ describe("handlers that escalate by what is asked", () => {
     expect(confirmed.status).toBe(200);
     expect(readFileSync(gradersPath, "utf8")).toContain("mode: observe");
   });
+
+  /** A harness's checks file with one criterion, protected or not. */
+  const CHECKS = (isProtected: boolean): string =>
+    [
+      "graders:",
+      "  - name: exact",
+      "    type: exact_match",
+      "criteria:",
+      "  - id: dates",
+      "    measured_by: [exact]",
+      ...(isProtected ? ["    protected: true"] : []),
+      "",
+    ].join("\n");
+  /** The jobs that calibrate a judge, as Home's records hold them. */
+  const calibrations = (h: Home): Record<string, unknown>[] => {
+    let text = "";
+    try {
+      text = readFileSync(join(h.t.hangarRoot, "jobs.jsonl"), "utf8");
+    } catch {
+      return [];
+    }
+    const jobs = new Map<string, Record<string, unknown>>();
+    for (const line of text.trim().split("\n")) {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      const id = String(row["jobId"]);
+      jobs.set(id, { ...jobs.get(id), ...row });
+    }
+    return [...jobs.values()].filter(
+      (job) => Array.isArray(job["argv"]) && (job["argv"] as string[])[0] === "judge",
+    );
+  };
+  const calibrate = (h: Home, headers: Record<string, string>, body: Record<string, unknown>) =>
+    call(h, headers, "POST", `/api/h/${h.id}/evals/judge`, body);
+  const APPLY = { apply: true, confirm: true };
+  const put = (h: Home, rel: string, text: string): void => {
+    mkdirSync(dirname(join(h.dir, rel)), { recursive: true });
+    writeFileSync(join(h.dir, rel), text);
+  };
+  /** A pinned baseline of `spec`, measured with a protected criterion. */
+  const pinned = (spec: string): string =>
+    `${JSON.stringify({
+      [`${spec}::smoke`]: {
+        specName: spec,
+        datasetName: "smoke",
+        runId: "run_00000000000000a1",
+        outDir: "x",
+        datasetHash: "d",
+        protectedCriteria: [{ id: "dates", digest: "d1" }],
+        ts: "2026-12-01T00:00:00.000Z",
+      },
+    })}\n`;
+
+  test("a judge calibration is applied only by the owner while a criterion is protected, wherever it is", async () => {
+    const h = await home();
+    const maintainer = await h.member("maintainer");
+    const service = await h.service(BAR_PERMISSIONS);
+    const states: ReadonlyArray<readonly [string, () => void]> = [
+      ["the checks file", () => put(h, "eval/graders.yaml", CHECKS(true))],
+      [
+        "a pinned baseline",
+        () => {
+          put(h, "eval/graders.yaml", CHECKS(false));
+          put(h, ".crewhaus/evals/baselines.json", pinned("escalation-fixture"));
+        },
+      ],
+      [
+        "a pin under the name the spec has now",
+        () => {
+          put(h, "crewhaus.yaml", SPEC(5).replace("escalation-fixture", "renamed-fixture"));
+          put(h, ".crewhaus/evals/baselines.json", pinned("renamed-fixture"));
+        },
+      ],
+      [
+        "a checks file nobody can read",
+        () => {
+          put(h, ".crewhaus/evals/baselines.json", "{}\n");
+          put(h, "eval/graders.yaml", "graders: [unclosed\n");
+        },
+      ],
+      [
+        "the checks file the calibration names",
+        () => {
+          rmSync(join(h.dir, "eval", "graders.yaml"));
+          put(h, "other.yaml", CHECKS(true));
+        },
+      ],
+    ];
+    for (const [what, arrange] of states) {
+      arrange();
+      const body = what.includes("names") ? { ...APPLY, graders: "other.yaml" } : APPLY;
+      const before = calibrations(h).length;
+      for (const [who, headers] of [
+        ["a service credential", service.headers],
+        ["a maintainer", maintainer.headers],
+      ] as const) {
+        const refused = await calibrate(h, headers, body);
+        expect([what, who, refused.status, refused.body["needs"]]).toEqual([
+          what,
+          who,
+          403,
+          "h.spec.edit.security",
+        ]);
+        expect([refused.body["code"], refused.body["reason"]]).toEqual(["forbidden", "permission"]);
+      }
+      expect(calibrations(h)).toHaveLength(before);
+      const kind = "evals.judge.calibrate";
+      expect(receiptsOf(h.dir, kind).filter((r) => r.startsWith("succeeded"))).toEqual([]);
+      const applied = await calibrate(h, h.owner, body);
+      expect([what, applied.status]).toEqual([what, 200]);
+      const [, ...older] = calibrations(h).reverse();
+      expect(older).toHaveLength(before);
+      expect(calibrations(h).at(-1)?.["needs"]).toEqual(["h.spec.edit.security"]);
+    }
+  }, 60_000); // five states, each asked three times over HTTP, and a job started for each
+
+  test("a preview, and a calibration with nothing protected, ask for nothing more than the route does", async () => {
+    const h = await home();
+    const maintainer = await h.member("maintainer");
+    put(h, "eval/graders.yaml", CHECKS(true));
+    const preview = await calibrate(h, maintainer.headers, {});
+    expect([preview.status, preview.body["mode"]]).toEqual([200, "preview"]);
+    put(h, "eval/graders.yaml", CHECKS(false));
+    put(h, ".crewhaus/evals/baselines.json", pinned("another-spec"));
+    const applied = await calibrate(h, maintainer.headers, APPLY);
+    expect([applied.status, applied.body["mode"]]).toEqual([200, "apply"]);
+    const needs = calibrations(h).map((job) => job["needs"] ?? []);
+    expect(needs).toHaveLength(2);
+    expect(needs.flat()).not.toContain("h.spec.edit.security");
+    // Without the confirmation it asks for that first, whoever sends it.
+    put(h, "eval/graders.yaml", CHECKS(true));
+    expect((await calibrate(h, maintainer.headers, { apply: true })).status).toBe(409);
+  }, 30_000); // each accepted call starts a job
 
   test("a service credential holding the security edit permission never loosens a protected criterion, in either form, even with the typed name", async () => {
     const h = await home();

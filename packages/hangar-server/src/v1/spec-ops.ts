@@ -66,6 +66,7 @@ function writeContext(ctx: V1Context, { entry, dir }: Seen): SpecWriteContext {
     query: ctx.url.searchParams,
     // The environment a spec's own check reads names from: none, so no value can be shown.
     env: {},
+    scrub: ctx.deps.harnessScrub(dir),
     principal: ctx.access.caller.principal,
     authorize: (permission, target) =>
       ctx.access.authorize(permission, target ?? { harness: entry.id }),

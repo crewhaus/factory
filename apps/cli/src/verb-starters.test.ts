@@ -503,6 +503,7 @@ describe("a verb that asks for itself", () => {
       "eval baselines: index.ts",
       "eval suite: index.ts",
       "eval-report baseline: index.ts",
+      "judge calibrate: judge-calibrate.ts",
       "knowledge erase: knowledge-cmd.ts",
       "rehearse run: rehearse-cmd.ts",
       "runs resume: graph-resume.ts",

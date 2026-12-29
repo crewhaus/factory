@@ -75,6 +75,7 @@ import {
   protectedPinChanges,
   readBaselineMoveReceipts,
   readBaselineMoves,
+  untoldPinOf,
 } from "@crewhaus/eval-report";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { BUNDLE_DIR_CANDIDATES, entryFileFor } from "@crewhaus/harness-supervisor";
@@ -105,6 +106,7 @@ import {
   readCriteriaHistory,
   reconcileBaselineMoves,
   requiredClassFor,
+  rollbackClassOf,
   verifiedEvidence,
   watchSignals,
   withdrawChange,
@@ -134,6 +136,7 @@ import { evalArgv, launchOffers } from "../eval-inputs";
 import { isRunId } from "../evals";
 import { HttpError } from "../http";
 import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
+import { placeOfHit } from "../masked-values";
 import { sessionWithheld } from "../people-marks";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
 import { resolveContained, resolveInside } from "../safety";
@@ -1346,9 +1349,18 @@ const criteriaSave: V1Handler = async (ctx) => {
   }
   const { edited } = editedGradersOr409(ctx, dir, graders.value, edits.data);
   // The criteria a person sees are served masked: a save never writes a masked span back
-  // over the value it hid. Counted, so a span the file already holds stays the author's.
-  const mark = newlyMaskedSpan(graders.value, edited.yaml);
-  if (mark !== null) {
+  // over the value it hid. A span the file already holds at its place stays the author's.
+  const hit = newlyMaskedSpan(graders.value, edited.yaml, ctx.deps.harnessScrub(dir));
+  if (hit !== null && "unbounded" in hit) {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "graders_unreadable",
+      message: `Nothing was saved: ${hit.unbounded}.`,
+      verb: CRITERIA_APPLY_CMD,
+    });
+  }
+  if (hit !== null) {
     throw new V1Error({
       status: 409,
       code: "conflict",
@@ -1356,7 +1368,7 @@ const criteriaSave: V1Handler = async (ctx) => {
       message: said(
         ctx,
         dir,
-        `These edits carry ${mark}, a hidden value from a masked view, which would replace what it hid. Make this edit from the command line.`,
+        `Nothing was saved: ${hit.mark} at ${placeOfHit(hit)} could stand for a value Home does not show. Type the value in full, make this edit from the command line, or take the hidden entry out in a save of its own.`,
       ),
       verb: CRITERIA_APPLY_CMD,
     });
@@ -1465,7 +1477,8 @@ const criteriaSave: V1Handler = async (ctx) => {
  * inside a protected criterion's scope that the run no longer holds, or a replaced run
  * whose results cannot be read while its pin lists protected criteria. On a lineage with
  * no live pin, the pin an agent's tool cleared is the one replaced, as the pin itself
- * takes it, and `held` says why only a person pins this run there, when that is so.
+ * takes it, and `held` says why only a person pins this run there, when that is so. A
+ * baseline before it that cannot be told counts as protected.
  * `undefined` when the run is not in the index (the pin itself refuses that).
  */
 function protectedMovesOf(
@@ -1498,13 +1511,15 @@ function protectedMovesOf(
     const cleared = clearedPinOf(evals, lookup.key, index, runId);
     held = clearedPinRefusal(run, cleared)?.reason;
     if (cleared.state === "cleared") replaced = cleared.pin;
-    else if (cleared.state === "unknown" && cleared.run !== undefined) {
-      replaced = { runId: cleared.run };
-    }
+    // What the baseline before it protected cannot be told: it counts as protected.
+    else if (cleared.state === "unknown") replaced = untoldPinOf(cleared);
   }
   const hold = held !== undefined ? { held } : {};
   if (replaced === undefined) return { moves: [], specName: run.specName, ...hold };
-  const digests = protectedDigestChanges(replaced.protectedCriteria, run.protectedCriteria);
+  const digests =
+    "known" in replaced
+      ? []
+      : protectedDigestChanges(replaced.protectedCriteria, run.protectedCriteria);
   const results = protectedPinChanges(evals, run, replaced);
   return {
     moves: [...digests, ...results.filter((r) => !digests.includes(r))],
@@ -1989,8 +2004,8 @@ const adopt: V1Handler = async (ctx) => {
 const rollback: V1Handler = async (ctx) => {
   const { entry, dir } = harnessDir(ctx);
   const chg = String(ctx.params["chg"]);
-  const row = changeOr404(dir, chg);
-  const decider = requiredClassFor(row.touches);
+  // The class of what undoing the change writes, which the job decides again at its start.
+  const decider = await rollbackClassOf(dir, changeOr404(dir, chg));
   requireDecider(ctx, entry, dir, decider);
   return queueJob(ctx, entry, dir, {
     kind: QUALITY_CHANGE_JOB_KIND,
