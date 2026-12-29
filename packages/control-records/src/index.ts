@@ -59,6 +59,7 @@ export {
   type RunStart,
   type RunStarters,
   type SessionRoots,
+  type SummaryRun,
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
@@ -67,9 +68,11 @@ export {
   holdsPeopleRecords,
   readTouchedConversation,
   readTouchedSessions,
+  isOwnRunId,
   runStartersIn,
   startedByNothing,
   subAgentsStartedBy,
+  summaryRunsOf,
   touchedUndetermined,
 } from "./people";
 export { type IoTap, _setIoTapForTest } from "./io";

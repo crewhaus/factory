@@ -486,6 +486,7 @@ describe("credential hygiene (the seams, below the dispatcher)", () => {
     // see an opaque value under `note`, and no shape rule can either.
     const body = inspectStore({
       params: { store: "environments" },
+      entry: null,
       harnessDir: dir,
       env: { HOME: "/tmp" },
       contain: (segments: readonly string[]) => join(dir, ...segments),

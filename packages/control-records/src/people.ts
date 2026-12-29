@@ -25,6 +25,15 @@ const TOUCHED_RUN_ROWS = 65_536;
 const TOUCHED_CHILD_DEPTH = 8;
 /** The most session logs read for the sub-agents they started. */
 const TOUCHED_LOGS = 4096;
+/**
+ * The most saved summaries read for who started a conversation whose log is gone. A cap of its
+ * own: logs are let go of after a while, and their summaries stay.
+ */
+const SUMMARIES_READ = 16_384;
+/** The most of one saved summary read. */
+const SUMMARY_MAX_BYTES = 1024 * 1024;
+/** The most bytes of all of them together: they are read at once, and any file can be large. */
+const SUMMARIES_MAX_BYTES = 64 * 1024 * 1024;
 /** The most of one session log read for the sub-agents it started. */
 const TOUCHED_LOG_MAX_BYTES = 256 * 1024 * 1024;
 const LOG_CHUNK_BYTES = 1024 * 1024;
@@ -746,21 +755,29 @@ export type RunStarters = {
     string,
     { readonly sessions: readonly string[]; readonly first: boolean }
   >;
+  /** By a sub-agent's run: the conversations it ran in, as the lines that started it say. */
+  readonly ranIn: ReadonlyMap<string, readonly string[]>;
   /** Logs and lines that could not be used. */
   readonly unread: number;
   /** Whether a cap stopped the scan: then there may be more starts than this says. */
   readonly truncated: boolean;
 };
 
-/** A run of this harness: one that ran on a federated peer left no log here. */
-const isOwnRunId = (value: unknown): value is string =>
+/**
+ * Whether a value is the id of a run of this harness: one that ran on a federated peer left no
+ * log here. The one test of whether a recorded start can be told.
+ *
+ * First consumers: the reads here, and session-store's `touchedAmong`.
+ */
+export const isOwnRunId = (value: unknown): value is string =>
   isRunId(value) && classifyRunId(value).family !== "federation";
 
 /**
  * Who started each run and each child conversation, from the session logs in the folders of
  * `sessionRoot`, joined: a `run_stamp` line says which run runs in that conversation and which one
  * started it, and a `sub_agent_start` line names the child's conversation and run, started by
- * the run of the nearest stamp above it. Only ids of a run's or a conversation's shape are
+ * the run of the nearest stamp above it. Such a line says where that run ran, too, and nothing
+ * else may once the child's own log is gone. Only ids of a run's or a conversation's shape are
  * taken; a stamp that names no such run leaves the lines after it to the conversation. A
  * child on a federated peer is left out.
  *
@@ -768,21 +785,49 @@ const isOwnRunId = (value: unknown): value is string =>
  * the answer is `truncated`. Reads only, with no link followed. A reader that must not miss a
  * start treats `unread`, `truncated` and a run that is in neither map as one it cannot place.
  *
+ * `summaries` is the folder of saved session summaries, or each folder that holds some. For a
+ * conversation no log here has a stamp of, what its summary says of its runs
+ * ({@link summaryRunsOf}) is read as the stamps of its log would be; one whose log has a stamp
+ * is told by that log. A log that is there says no more than its lines do: an empty one, or one
+ * that holds a rating alone, says nothing of who started the conversation. A summary that names
+ * no runs adds nothing; one that can't be read whole counts `unread`, and past
+ * {@link SUMMARIES_READ} of them, or {@link SUMMARIES_MAX_BYTES} in all, the answer is
+ * `truncated`.
+ *
  * First consumer: Home's people check, which decides what a sub-agent wrote by the run that
- * started it. Next: a saved summary's own record of who started its conversation joins this
- * answer, and {@link readTouchedSessions} reads the children from it.
+ * started it. Next: {@link readTouchedSessions} reads the children from it.
  */
-export function runStartersIn(sessionRoot: SessionRoots): RunStarters {
+export function runStartersIn(
+  sessionRoot: SessionRoots,
+  options: { readonly summaries?: SessionRoots } = {},
+): RunStarters {
   const starts = new Map<string, RunStart[]>();
   const stamps = new Map<string, { sessions: string[]; first: boolean }>();
+  const ranIn = new Map<string, string[]>();
+  /** The conversations a stamp was read of. */
+  const told = new Set<string>();
   const logs = sessionLogsIn(sessionRoot);
   let { unread, truncated } = logs;
+  /** What was read, each once, however often the lines repeat it. */
+  const seen = new Set<string>();
+  const isNew = (...said: readonly string[]): boolean => {
+    const before = seen.size;
+    return seen.add(said.join(" ")).size > before;
+  };
   const started = (id: string, by: RunStart): void => {
+    if (!isNew("start", id, by.run ?? "", by.session)) return;
     const held = starts.get(id);
     if (held === undefined) starts.set(id, [by]);
-    else if (!held.some((each) => each.run === by.run && each.session === by.session)) {
-      held.push(by);
-    }
+    else held.push(by);
+  };
+  /** One stamp in a conversation. `parent`: the run it names, when that is one of this harness. */
+  const stamped = (session: string, run: string, parent: string | undefined, first: boolean) => {
+    told.add(session);
+    const stamp = stamps.get(run) ?? { sessions: [], first: false };
+    if (isNew("stamp", run, session)) stamp.sessions.push(session);
+    if (first) stamp.first = true;
+    stamps.set(run, stamp);
+    if (parent !== undefined) started(run, { run: parent, session });
   };
   for (const { root, id: session } of logs.logs) {
     const scanned = scanStarts(root, `${session}.jsonl`, (line) => {
@@ -791,19 +836,113 @@ export function runStartersIn(sessionRoot: SessionRoots): RunStarters {
         const by = { ...(parent !== undefined ? { run: parent } : {}), session };
         if (run !== undefined) started(run, by);
         if (line.session !== undefined) started(line.session, by);
+        if (run !== undefined && line.session !== undefined && isNew("child", run, line.session)) {
+          const held = ranIn.get(run);
+          if (held === undefined) ranIn.set(run, [line.session]);
+          else held.push(line.session);
+        }
         return;
       }
-      if (run === undefined) return;
-      const stamp = stamps.get(run) ?? { sessions: [], first: false };
-      if (!stamp.sessions.includes(session)) stamp.sessions.push(session);
-      if (line.first) stamp.first = true;
-      stamps.set(run, stamp);
-      if (parent !== undefined) started(run, { run: parent, session });
+      if (run !== undefined) stamped(session, run, parent, line.first);
     });
     unread += scanned.unread + scanned.damagedStamps;
     truncated ||= scanned.truncated;
   }
-  return { starts, stamps, unread, truncated };
+  if (options.summaries !== undefined) {
+    const saved = summariesIn(options.summaries, told);
+    unread += saved.unread;
+    truncated ||= saved.truncated;
+    for (const { session, runs } of saved.summaries) {
+      for (const { run, parent } of runs) {
+        if (!isOwnRunId(run)) continue;
+        stamped(session, run, isOwnRunId(parent) ? parent : undefined, parent === undefined);
+      }
+    }
+  }
+  return { starts, stamps, ranIn, unread, truncated };
+}
+
+/** One entry of a saved summary's `runs`: `parent` is `""` for a start that names no run. */
+export type SummaryRun = { readonly run: string; readonly parent?: string };
+
+/**
+ * The runs a saved session summary says ran in its conversation, each with the run it says
+ * started it. `whole` is false when that record can't be read, in full or in part: then there
+ * may be more than `runs` says. A summary with no such record, as an earlier release saved
+ * them, names none and is whole.
+ *
+ * First consumers: {@link runStartersIn}, and the readers of summaries that leave out those of
+ * a conversation that used a person's profile.
+ */
+export function summaryRunsOf(summary: unknown): {
+  readonly runs: readonly SummaryRun[];
+  readonly whole: boolean;
+} {
+  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
+    return { runs: [], whole: false };
+  }
+  const listed = (summary as Readonly<Record<string, unknown>>)["runs"];
+  if (listed === undefined) return { runs: [], whole: true };
+  if (!Array.isArray(listed)) return { runs: [], whole: false };
+  const runs: SummaryRun[] = [];
+  let whole = true;
+  for (const entry of listed as readonly unknown[]) {
+    const { run, parent } = (entry ?? {}) as { run?: unknown; parent?: unknown };
+    if (!isRunId(run) || (parent !== undefined && typeof parent !== "string")) whole = false;
+    else runs.push(parent === undefined ? { run } : { run, parent });
+  }
+  return { runs, whole };
+}
+
+/** What the summaries in `folders` say of the runs of each conversation that is not in `told`. */
+function summariesIn(
+  folders: SessionRoots,
+  told: ReadonlySet<string>,
+): {
+  readonly summaries: readonly { readonly session: string; readonly runs: readonly SummaryRun[] }[];
+  readonly unread: number;
+  readonly truncated: boolean;
+} {
+  const saved: { folder: string; session: string }[] = [];
+  let unread = 0;
+  for (const folder of rootsIn(folders)) {
+    let names: string[];
+    try {
+      names = readdirSync(folder);
+    } catch (cause) {
+      if ((cause as { code?: unknown } | null)?.code !== "ENOENT") unread += 1;
+      continue;
+    }
+    for (const name of names.sort()) {
+      const session = name.slice(0, -".json".length);
+      if (!name.endsWith(".json") || !SESSION_ID_RE.test(session) || told.has(session)) continue;
+      saved.push({ folder, session });
+    }
+  }
+  const summaries: { session: string; runs: readonly SummaryRun[] }[] = [];
+  let bytes = 0;
+  for (const [i, { folder, session }] of saved.entries()) {
+    if (i >= SUMMARIES_READ || bytes >= SUMMARIES_MAX_BYTES) {
+      return { summaries, unread, truncated: true };
+    }
+    const read = readRecordFile(folder, `${session}.json`, SUMMARY_MAX_BYTES);
+    if (!read.ok) {
+      // One removed since the listing says nothing.
+      if (read.code !== "not-found") unread += 1;
+      continue;
+    }
+    bytes += Buffer.byteLength(read.text);
+    let summary: unknown;
+    try {
+      summary = read.truncated ? undefined : JSON.parse(read.text);
+    } catch {
+      // Not a summary: counted with the ones that can't be read whole.
+    }
+    const { runs, whole } = summaryRunsOf(summary);
+    if (!whole) unread += 1;
+    summaries.push({ session, runs });
+  }
+  return { summaries, unread, truncated: false };
 }
 
 /**

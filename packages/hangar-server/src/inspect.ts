@@ -122,6 +122,7 @@ import {
   peopleMarksOf,
   runRefusal,
 } from "./people-marks";
+import { refuseQuotedText } from "./quoted-text";
 import { spawnEnvScrubber } from "./runs";
 import { peopleWithheldMessage, sessionOfFile, touchedKept, touchedOf } from "./sessions";
 
@@ -1167,7 +1168,8 @@ function approvedRead(
  * bytes are answered, and only once the open file is approved after the open
  * ({@link approvedRead}); anything else reads as empty. Answered as the identity
  * projection when {@link identityAnswer} says it is an identity file, otherwise through
- * `readBody`.
+ * `readBody`. Refused, with nothing of it answered, when it is of a conversation kept from
+ * this caller, or quotes one.
  *
  * First consumers: the store view, a store entry, a skill's `SKILL.md` and the raw read.
  */
@@ -1185,6 +1187,8 @@ function readInspected(
   } finally {
     opened.close();
   }
+  refuseWithheldRecords(ctx, segments, resolved);
+  refuseQuotedText(ctx, [segments, whereItIs(ctx.harnessDir, resolved)], resolved, read);
   const identity = identityAnswer(ctx, segments, resolved, read);
   if (identity !== undefined) return { body: identity, identity: true };
   return { body: readBody(resolved, read, scrubberFor(ctx)), identity: false };
@@ -1519,6 +1523,12 @@ function idsNamed(re: RegExp, segments: readonly string[]): Set<string> {
 /** Where a research run's report and its proof bundle are, under the harness. */
 const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
 
+/** Where a file really is once every link is followed, under the harness; else its name. */
+function whereItIs(harnessDir: string | null, path: string): readonly string[] {
+  const real = realThroughLinks(path);
+  return (harnessDir === null ? undefined : segmentsUnder(harnessDir, real)) ?? [basename(real)];
+}
+
 /**
  * Refuse a file named for a session, a run or a supervisor execution (its own name or a
  * folder it sits in, as asked for and as it really is once every link is followed, in any
@@ -1528,8 +1538,7 @@ const RESEARCH_SEGMENTS = [".crewhaus", "research"] as const;
  */
 function refuseWithheldRecords(ctx: M3Context, segments: readonly string[], path: string): void {
   if (ctx.entry === null || ctx.harnessDir === null) return;
-  const real = realThroughLinks(path);
-  const within = segmentsUnder(ctx.harnessDir, real) ?? [basename(real)];
+  const within = whereItIs(ctx.harnessDir, path);
   const names = [...segments, ...within];
   const access = currentRequestAccess();
   const harness = ctx.entry.id;
@@ -1682,7 +1691,6 @@ export const inspectRaw: M3Handler = (ctx) => {
       truncated,
     };
   }
-  refuseWithheldRecords(ctx, segments, path);
   const { body, identity } = readInspected(ctx, segments, path);
   return {
     present: true,

@@ -983,17 +983,23 @@ describe("every job route carries what it checked into the job's start-time chec
         "v1/spec-ops.ts writeContext",
       ].sort(),
     );
-    // A bare `ctx.authorize(P)` that does not note the need: two, both in the spec editor's
-    // commit path, which only inline routes reach.
+    // A bare `ctx.authorize(P)` that does not note the need: two in the spec editor's commit
+    // path, which only inline routes reach, and one in the reads that leave words out of their
+    // answer, which refuse nothing by it and queue nothing.
     const bare = hits(
       /\bctx\.authorize\s*(?:\?\.\s*)?\(/g,
       (src, masked, open) => argSpans(src, masked, open).length === 1,
     );
-    expect(bare).toEqual(["spec-edit.ts commitHomeChange", "spec-edit.ts homeCommitFailure"]);
+    expect(bare).toEqual([
+      "quoted-text.ts quotedTextIn",
+      "spec-edit.ts commitHomeChange",
+      "spec-edit.ts homeCommitFailure",
+    ]);
     const { reached } = checkJobHandlers(MODULES, jobHandlers());
     expect(reached.has("spec-edit.commitHomeEdits")).toBe(false);
     expect(reached.has("spec-edit.commitHomeChange")).toBe(false);
     expect(reached.has("spec-edit.homeCommitFailure")).toBe(false);
+    expect(reached.has("quoted-text.quotedTextIn")).toBe(false);
   }, 20_000); // reads and masks every source file of the package, several times over
 });
 

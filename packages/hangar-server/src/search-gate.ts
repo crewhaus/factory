@@ -77,7 +77,7 @@ export class HarnessGate {
    */
   runName(id: string): boolean {
     const ran = this.runs.conversationsOf(id);
-    return ran?.every((each) => this.runs.session(each, false) === undefined) === true;
+    return ran?.every((each) => this.runs.listRow(each, false) === undefined) === true;
   }
 
   /** `evicted`: what stands for a conversation whose transcript may be gone (its summary). */
@@ -85,6 +85,12 @@ export class HarnessGate {
     // With no sessions folder of its own, whom a conversation is about can't be told.
     this.reachable ??= reachableSessionRoot(this.harness.dir).reachable;
     return this.reachable && this.runs.session(id, evicted) === undefined;
+  }
+
+  /** Whether a conversation may be found by its own row, as the sessions list names it. */
+  row(id: string): boolean {
+    this.reachable ??= reachableSessionRoot(this.harness.dir).reachable;
+    return this.reachable && this.runs.listRow(id, false) === undefined;
   }
 
   /** A thing the harness knows. */
@@ -149,7 +155,7 @@ export function searchGate(
         if (doc.contentTitle === undefined || doc.ownTitle === true) return true;
         return gate.runName(idOf(doc)) || "names";
       case "session":
-        return gate.session(idOf(doc), false);
+        return gate.row(idOf(doc));
       case "decision":
         return gate.decision(idOf(doc));
       default:
