@@ -418,12 +418,13 @@ and on a module nothing reaches.
 |---|---|
 | `assets/js/keys.js` | the app-level keyboard reducer: who owns ⌘K, Escape and `?` (HM-190) |
 | `assets/js/omnibox.js` | the ⌘K overlay — navigation rows are links, ACTION rows are proposals |
-| `assets/js/assistant/` | Home's assistant: `ask.js` says where "Ask about this" shows, `panel.js` is the conversation, `suggestion.js` one suggested action, `model.js` the words and what the tab keeps, for the person who wrote it |
+| `assets/js/assistant/` | Home's assistant: `ask.js` says where "Ask about this" shows, `panel.js` is the conversation, `suggestion.js` one suggested action, `plan.js` the plan a member confirms or cancels, `model.js` the words and what the tab keeps, for the person who wrote it |
 | `assets/js/ui/side.js` | one panel beside the page at a time: the inspector or the assistant |
 | `assets/js/notify.js` | the ONE notification poll: the evaluating GET, shared (HM-183) |
 | `assets/js/views/health.js` | the explained score, per harness and as the fleet board |
 | `assets/js/views/onboarding.js` | first boot: scan-root picker, demo mode, direct registration |
 | `assets/js/views/settings.js` | notification rules, read-only mode, the plugin inventory |
+| `assets/js/views/assistant-actions.js` | the owner's rules for what the assistant may carry out: listed, turned on from Home's page, turned off |
 | `assets/js/views/panes.js` | sandboxed plugin panes |
 
 **Keyboard ownership is a reducer, not a race.** The inbox's own keys (j/k, the

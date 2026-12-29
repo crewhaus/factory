@@ -21,6 +21,7 @@ import {
   aboutHeading,
   clearTranscript,
   costWords,
+  endEarlierPlans,
   footerWords,
   forgetOthers,
   keepTranscript,
@@ -40,6 +41,13 @@ import {
   renderReply,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/assistant/panel.js";
+import {
+  PLAN_COPY,
+  confirmed,
+  endedWords,
+  renderPlan,
+  // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+} from "../assets/js/assistant/plan.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { renderSuggestion } from "../assets/js/assistant/suggestion.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -651,6 +659,307 @@ describe("a suggestion", () => {
         "needs-you?item=att_",
       );
     }
+  });
+});
+
+describe("a plan", () => {
+  const PLAN = {
+    plan: 1,
+    planDigest: "a".repeat(64),
+    rule: "rule_01jc0000000000000000000001",
+    revision: 1,
+    operations: [
+      {
+        operation: "controls.pause",
+        title: "Pause new work",
+        consequence: "support-assistant starts nothing new.",
+        details: [{ label: "Harness", text: "support-assistant" }],
+        twin: `crewhaus daemon pause ${HARNESS}`,
+      },
+      {
+        operation: "attention.snooze",
+        title: "Snooze this for you",
+        consequence: "It leaves your list until that time.",
+        details: [{ label: "Until", text: "4 January 2027", at: "2027-01-04T09:00:00.000Z" }],
+        twin: null,
+      },
+    ],
+    cannot: [{ title: "Retry this run", needs: "maintainer" }],
+  };
+  const DONE = {
+    ok: true,
+    status: 200,
+    body: {
+      receipt: { state: "succeeded" },
+      operations: [
+        { operation: "controls.pause", title: "Pause new work", state: "recorded" },
+        { operation: "attention.snooze", title: "Snooze this for you", state: "done" },
+      ],
+    },
+  };
+  const LOST = { ok: false, status: 0, error: { message: "Home could not be reached." } };
+  const refusal = (status: number, reason: string, message = "This plan no longer stands.") => ({
+    ok: false,
+    status,
+    error: { reason, message },
+  });
+  /** What Home answers next; none left means it is still thinking. */
+  let next: unknown[] = [];
+  let sent: { id: string; key: string; opts: unknown }[] = [];
+  let made = 0;
+  beforeEach(() => {
+    next = [];
+    sent = [];
+    made = 0;
+    readTranscript(RUN, ANA);
+  });
+  const deps = {
+    createAction: (id: string, opts: unknown, _fetch: unknown, given?: string) => {
+      made += 1;
+      const key = given ?? `act-${made}`;
+      return {
+        key,
+        run: async () => {
+          sent.push({ id, key, opts });
+          return await (next.length > 0 ? next.shift() : new Promise(() => {}));
+        },
+      };
+    },
+  };
+  const card = (plan: unknown = PLAN, turn = 1, on: object = {}): FakeNode =>
+    renderPlan(plan, {
+      ...on,
+      conversation: answer()["conversation"],
+      action: suggested(ANA, answer({ turn }), "plan"),
+      deps,
+    }) as FakeNode;
+  const status = (node: FakeNode): string =>
+    walk(node).find((n) => n.className === "suggestion-status")?.textContent ?? "none";
+  const held = (node: FakeNode): (string | null)[] =>
+    ["Do it", "Cancel"].map((words) => only(node, "button", words).getAttribute("aria-disabled"));
+  const press = async (node: FakeNode, words = "Do it"): Promise<void> => {
+    await only(node, "button", words).click();
+    await settle();
+  };
+
+  test("shows every operation in Home's words, and what the reader may not do", () => {
+    const reply = renderReply(answer({ kind: "suggestion", plan: PLAN }), {
+      person: ANA,
+    }) as FakeNode;
+    expect(only(reply, "h3", "This will:")).toBeDefined();
+    expect(tagged(reply, "h4").map((n) => n.textContent)).toEqual([
+      "Pause new work",
+      "Snooze this for you",
+    ]);
+    expect(reply.textContent).toContain("support-assistant starts nothing new.");
+    expect(reply.textContent).toContain(`crewhaus daemon pause ${HARNESS}`);
+    expect(tagged(reply, "time").map((n) => n.attrs["datetime"])).toEqual([
+      "2027-01-04T09:00:00.000Z",
+    ]);
+    expect(reply.textContent).toContain("Not in the plan: Retry this run. Needs a maintainer.");
+    expect(held(reply)).toEqual(["false", "false"]);
+    // With nothing the reader may do there is nothing to press.
+    const none = card({ ...PLAN, operations: [] });
+    expect(tagged(none, "button")).toEqual([]);
+    expect(none.textContent).toBe("Not in the plan: Retry this run. Needs a maintainer.");
+  });
+
+  test("two clicks are one request, for this plan and nothing else; the end is said in words", async () => {
+    const node = card();
+    body.appendChild(node);
+    const go = only(node, "button", "Do it");
+    go.focus();
+    void go.click();
+    await go.click();
+    await settle();
+    expect(status(node)).toBe("Sending…");
+    expect(held(node)).toEqual(["true", "true"]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      id: "assistant.act",
+      opts: {
+        params: { cnv: "cnv_01jc0000000000000000000001" },
+        body: { plan: 1, planDigest: "a".repeat(64) },
+      },
+    });
+
+    const other = card(PLAN, 2);
+    // Two cards of one plan say the same.
+    const twin = card(PLAN, 2);
+    next = [DONE];
+    await press(other);
+    const words = "Pause new work: recorded, not enforced. Snooze this for you: done.";
+    expect([status(other), status(twin), status(card(PLAN, 2))]).toEqual([words, words, words]);
+    expect(held(twin)).toEqual(["true", "true"]);
+    await press(twin);
+    expect(sent).toHaveLength(2);
+    // The button that was pressed was never disabled, so it keeps the focus.
+    expect(go.disabled).toBe(false);
+    expect(FakeNode.focused).toBe(go);
+  });
+
+  test("an end nobody saw is asked for with the same key, and so is one that still runs", async () => {
+    const node = card();
+    next = [LOST, { ok: true, status: 202, body: { receipt: {}, operations: [] } }, DONE];
+    await press(node);
+    expect(status(node)).toBe(PLAN_COPY.unheard);
+    // It may have been carried out: there is nothing to cancel.
+    expect(held(node)).toEqual(["false", "true"]);
+    await press(node, "Cancel");
+    expect(status(node)).toBe(PLAN_COPY.unheard);
+    await press(node);
+    expect(status(node)).toBe(PLAN_COPY.running);
+    await press(node);
+    expect(status(node)).toContain("Pause new work: recorded");
+    expect(sent.map((one) => one.key)).toEqual(["act-1", "act-1", "act-1"]);
+  });
+
+  test("a plan that no longer stands ends the card; one that is only in the way does not", async () => {
+    const again = "This was refused. Send it again as new.";
+    const ends: [object, string][] = [
+      [refusal(409, "plan_changed"), "This plan no longer stands."],
+      [refusal(404, "conversation_gone"), "This plan no longer stands."],
+      // Nothing can be sent again from here: the card says what helps instead.
+      [
+        refusal(429, "daily_limit", "You've reached today's limit."),
+        "Nothing was done. You've reached today's limit for actions the assistant carries out.",
+      ],
+      [refusal(503, "not_written", again), "Nothing was done. Ask again for a new plan."],
+      [refusal(409, "command_rejected", again), "Nothing was done. Ask again for a new plan."],
+    ];
+    for (const [i, [end, words]] of ends.entries()) {
+      const node = card(PLAN, 10 + i);
+      next = [end];
+      await press(node);
+      expect([status(node), held(node)]).toEqual([words, ["true", "true"]]);
+      await press(node);
+    }
+    expect(sent).toHaveLength(ends.length);
+    const node = card(PLAN, 20);
+    next = [refusal(409, "turn_running", "Still busy."), DONE];
+    await press(node);
+    expect([status(node), held(node)]).toEqual(["Still busy.", ["false", "false"]]);
+    await press(node);
+    expect(status(node)).toContain("done");
+    // Known not to be made, it is a new request.
+    expect(new Set(sent.slice(-2).map((one) => one.key)).size).toBe(2);
+  });
+
+  test("a Home that was started again since does not say that nothing was done", async () => {
+    const node = card();
+    next = [LOST, refusal(404, "conversation_gone", "This conversation has ended.")];
+    await press(node);
+    await press(node);
+    expect(status(node)).toBe("What came of it is not known here. Look at the harness.");
+    expect(held(node)[0]).toBe("false");
+    // Refused now, the first one may still have run: it stays the same request.
+    expect(confirmed(refusal(403, "permission", "Not yours."), true)).toEqual({
+      state: "unheard",
+      words: "Not yours.",
+    });
+  });
+
+  test("Cancel sends nothing, and the plan is not offered again", async () => {
+    const node = card();
+    await press(node, "Cancel");
+    expect(status(node)).toBe("Cancelled. Nothing was done.");
+    await press(node);
+    expect([sent, held(node), held(card())]).toEqual([[], ["true", "true"], ["true", "true"]]);
+  });
+
+  test("one that stopped on the way says where to look, and can't be pressed again", async () => {
+    const ends = (...states: string[]) => ({
+      ...DONE,
+      body: { operations: states.map((state) => ({ title: "It", state })) },
+    });
+    const on = { harness: HARNESS, harnessName: "support-assistant" };
+    for (const [i, last] of ["refused", "failed", "unknown"].entries()) {
+      const node = card(PLAN, 30 + i, on);
+      next = [ends(last, "not-run")];
+      await press(node);
+      expect(node.textContent).toContain(
+        "Home stopped there. Look at support-assistant before you ask again.",
+      );
+      expect(only(node, "a", "support-assistant").attrs["href"]).toBe(`#/h/${HARNESS}`);
+      expect(held(node)).toEqual(["true", "true"]);
+      // Read again, it still says so.
+      expect(card(PLAN, 30 + i, on).textContent).toContain("Home stopped there.");
+    }
+    const whole = card(PLAN, 40, on);
+    next = [ends("done", "recorded", "started")];
+    await press(whole);
+    expect(whole.textContent).not.toContain("Home stopped there.");
+  });
+
+  test("each plan is named by what it does and where, and so are its buttons", () => {
+    const names = (node: FakeNode) => [
+      node.attrs["aria-label"],
+      ...["Do it", "Cancel"].map((words) => only(node, "button", words).attrs["aria-label"]),
+    ];
+    const what = "Pause new work, Snooze this for you on support-assistant";
+    expect(names(card(PLAN, 1, { harnessName: "support-assistant" }))).toEqual([
+      `Plan: ${what}`,
+      `Do it: ${what}`,
+      `Cancel: ${what}`,
+    ]);
+    const [first] = PLAN.operations;
+    expect(names(card({ ...PLAN, operations: [first] }))[0]).toBe("Plan: Pause new work");
+  });
+
+  test("a finished answer is announced with its plan, and asking again ends that plan", async () => {
+    const withPlan = (turn: number) => ({
+      ok: true,
+      status: 200,
+      body: answer({ turn, text: "Shall I?", kind: "suggestion", plan: PLAN }),
+    });
+    const { field, key } = await panel([
+      () => withPlan(1),
+      () => ({ ok: true, status: 200, body: answer({ turn: 2, actWithheld: true }) }),
+    ]);
+    const send = async (words: string): Promise<string | undefined> => {
+      field().value = words;
+      await key("Enter");
+      await settle();
+      return said.at(-1);
+    };
+    expect(await send("Please pause it.")).toEndWith(
+      "Shall I? A plan with 2 actions waits for you above.",
+    );
+    const node = walk(body).find((n) => n.className.includes("plan")) as FakeNode;
+    expect(held(node)).toEqual(["false", "false"]);
+    expect(await send("Why?")).toEndWith(PLAN_COPY.withheld);
+    expect(status(node)).toBe("You asked something else since, so this plan has ended.");
+    expect(held(node)).toEqual(["true", "true"]);
+  });
+
+  test("asking again leaves what came of a plan that was sent, and another conversation's", async () => {
+    const turns = [1, 2, 3].map((turn) => ({
+      answer: answer({ turn, plan: PLAN, ...(turn === 3 ? { conversation: "cnv_other" } : {}) }),
+    }));
+    next = [LOST];
+    const lost = card(PLAN, 1);
+    await press(lost);
+    endEarlierPlans(ANA, turns, answer({ turn: 4 }), PLAN_COPY.superseded);
+    expect(status(lost)).toBe(PLAN_COPY.unheard);
+    expect(status(card(PLAN, 2))).toBe(PLAN_COPY.superseded);
+    expect(suggested(ANA, turns[2]?.answer, "plan").now()).toBeNull();
+  });
+
+  test("where something read as instructions, it says why there is none", () => {
+    const reply = renderReply(answer({ actWithheld: true }), { person: ANA }) as FakeNode;
+    expect(reply.textContent).toContain(
+      "so the assistant can't carry anything out in this conversation. You still can.",
+    );
+    expect((renderReply(answer(), { person: ANA }) as FakeNode).textContent).not.toContain(
+      "carry anything out",
+    );
+  });
+
+  test("each end an operation can have, in words", () => {
+    const states = ["done", "recorded", "started", "refused", "failed", "unknown", "not-run", "?"];
+    expect(endedWords(states.map((state) => ({ title: "It", state })))).toBe(
+      "It: done. It: recorded, not enforced. It: started. It: refused. It: failed. It: not known. It: not run. It: not known.",
+    );
   });
 });
 

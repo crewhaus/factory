@@ -34,7 +34,7 @@ const localTime = (at) =>
   new Date(at).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" });
 
 /** What it acts on and each value it sends, in Home's words, the target first. */
-function detailList(details) {
+export function detailList(details) {
   return el(
     "dl",
     { class: "suggestion-details" },
