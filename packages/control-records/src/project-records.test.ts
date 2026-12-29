@@ -312,6 +312,37 @@ describe("the usage file record", () => {
     });
   });
 
+  test("a change that could not be written says which it was, with no path and no process, and keeps the raw text for a log", async () => {
+    const dir = harness();
+    await connectProjectUsage(dir, file());
+    const control = dirname(join(dir, projectUsageFileOf(dir)));
+    const lock = join(control, "lock");
+    const says = "The harness's usage file record";
+    writeFileSync(lock, JSON.stringify({ pid: 424242 }));
+    const held = await disconnectProjectUsage(dir);
+    rmSync(lock);
+    expect(held).toEqual({
+      ok: false,
+      reason: `${says} is in use. Try again.`,
+      detail: expect.stringContaining("pid 424242"),
+    });
+    // Where the mode of a folder stops nobody, there is nothing to see.
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    chmodSync(control, 0o500);
+    const closed = [
+      await disconnectProjectUsage(dir),
+      await connectProjectUsage(dir, file({ path: "/srv/b.jsonl" })),
+    ];
+    chmodSync(control, 0o700);
+    for (const answer of closed) {
+      expect(answer).toEqual({
+        ok: false,
+        reason: `${says} cannot be written (EACCES).`,
+        detail: expect.stringContaining(dir),
+      });
+    }
+  }, 20_000); // It waits its whole two seconds for the held lock.
+
   test("disconnecting never follows a link out of the harness", async () => {
     const dir = harness();
     const outside = join(harness(), "kept.json");

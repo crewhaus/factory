@@ -469,7 +469,7 @@ export function usageText(): string {
     "       bind <name> <con> [--scope read|propose] [--base B] | unbind <name> | sync <name>",
     "       grant | ungrant <con> <prn>   who else may bind a connection",
     "  github <verb> ...                    Home's own GitHub App and its one-hour repository tokens:",
-    "       status | connect | install | sync <con> | refresh [--harness <h>]",
+    "       status | connect | install [<con>] | sync <con> | refresh [--harness <h>]",
     "       disconnect <con> --confirm <app name>",
     "  project <verb> ...                   what was read from a harness's repositories, and left out:",
     "       discover [--issue <binding>#<n>]... | sources [<src>] | exclude <src> [--undo]",

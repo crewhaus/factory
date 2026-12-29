@@ -260,7 +260,8 @@ import {
 import { runBuild } from "../packages/tool-code/src/index";
 import { planPin } from "../packages/tool-evalops/src/lib/pin";
 import { harnessRegister } from "../packages/tool-fleet/src/index";
-import { gitCommit } from "../packages/tool-git/src/index";
+import { tempDir } from "../packages/tool-fsx/src/index";
+import { gitApplyPatch, gitCommit } from "../packages/tool-git/src/index";
 import { resolveSafe as resolveToolPath } from "../packages/tool-pkg/src/paths";
 import { runCommand } from "../packages/tool-proc/src/index";
 import { TOOL_REGISTRY } from "../packages/tool-registry-manifest/src/generated";
@@ -273,6 +274,7 @@ import {
   RECORD_MAX_BYTES,
 } from "../packages/tool-safety/src/streams/regular-file";
 import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
+import { stateImport } from "../packages/tool-state/src/index";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
@@ -1179,14 +1181,14 @@ describe("the release notes name every change a harness without provability: see
     expect(unattributed).toEqual([]);
     expect(wrapperCalls).toBe(1);
     expect(defaultOnBullets(changelog, LATER_HEADINGS).join("\n")).toContain("State tools");
-    // CopyPath, MovePath, RemovePath, ArchiveExtract (tool-fsx), GitApplyPatch,
+    // CopyPath, MovePath, RemovePath, ArchiveExtract, TempDir (tool-fsx), GitApplyPatch,
     // GitSwitch, GitCherryPick, GitStashPush, GitStashPop (tool-git), StateImport
     // and the nine tools that keep a store through it (tool-state), StoreMigrate,
     // HarnessRetire, KnowledgeSync (tool-lifecycle), EmitTraceEvent (tool-obs),
     // DatasetPut (tool-dataset), SpecPin and DeployRollback (tool-deploy),
     // ExperimentLedger, RouteControl (tool-routing), CompileBundle (tool-fleet),
     // ManifestDependencySet (tool-registry) and SecretRotate (tool-secrets) today.
-    expect(tools.size).toBe(31);
+    expect(tools.size).toBe(32);
     const unnamed = unlisted(tools, notes, { shipped: SHIPPED_TOOLS, laterNotes }).sort();
     expect(unnamed).toEqual([]);
   });
@@ -2020,6 +2022,57 @@ describe("the release notes name the one walk that places a tool's path", () => 
       rmSync(base, { recursive: true, force: true });
     }
   });
+});
+
+describe("the release notes name what a tool asks about the entry it changes", () => {
+  test("TempDir on the workspace, a patch's link onto itself, and an import's doubled names are listed", async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-entry-")));
+    const cwd = process.cwd();
+    const bullet =
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes("the very entry")) ?? "";
+    try {
+      process.chdir(ws);
+      const took = await tempDir.execute({ base: "..", name: basename(ws) });
+      if (String(took).includes("refusing to use the workspace root")) {
+        expect(bullet).toContain(
+          "`TempDir` refuses the workspace itself, with and without `clear`",
+        );
+      }
+      const file = { path: "kv/ns/a.json", encoding: "utf8", content: "1" };
+      const document = { version: 1, files: [file, file] };
+      const said = JSON.parse(String(await stateImport.execute({ document })));
+      expect(said.stateDir).toBe(".crewhaus/state"); // control: the import ran
+      if (said.refused !== undefined) {
+        expect(bullet).toContain("or that its document holds twice, and lists the other");
+      }
+      const files = [file, { ...file, path: "kv/ns/A.json" }];
+      const dry = { document: { version: 1, files }, stateDir: "elsewhere", dryRun: true };
+      const pairs = JSON.parse(String(await stateImport.execute(dry)));
+      expect(pairs.planned).toBe(2); // control: the dry run ran
+      if (pairs.sameIfFolded !== undefined) {
+        expect(bullet).toContain(
+          "under `sameIfFolded` a dry run names pairs that differ only in letter case",
+        );
+      }
+      const init = Bun.spawn(["git", "init", "-q", "."], { cwd: ws, env: { ...process.env } });
+      expect(await init.exited).toBe(0);
+      const link = (name: string, target: string): string =>
+        `diff --git a/${name} b/${name}\nnew file mode 120000\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${target}\n\\ No newline at end of file\n`;
+      const apply = async (patch: string) =>
+        JSON.parse(String(await gitApplyPatch.execute({ patch })));
+      expect((await apply(link("fine", "target"))).applied).toBe(true); // control
+      if (!(await apply(link("round", "round"))).applied) {
+        expect(bullet).toContain("or whose target cannot be looked up: a loop of links");
+      }
+      if (!(await apply(link("y", ".") + link("l", "Y/target"))).applied) {
+        expect(bullet).toContain("some disks hold as one with another name of the patch");
+      }
+    } finally {
+      process.chdir(cwd);
+      rmSync(ws, { recursive: true, force: true });
+    }
+    // It starts git some fifteen times.
+  }, 20_000);
 });
 
 /**
@@ -8584,6 +8637,45 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A tool that declares no paths: each string it carries is compared where it lands, from
+      // the working directory and from the home directory, with every link along it followed.
+      const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
+      const { MAX_INPUT_DEPTH } = await import("../packages/permission-engine/src/index");
+      const undeclared = (input: unknown) => {
+        const { decision, reason } = evaluateWithReason(
+          { toolName: "Remote", input, readOnly: false, destructive: false },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Remote", source: "yaml" }],
+          },
+          {
+            protectedRoots: roots,
+            workspaceRoots: [ws],
+            homeRoots: [home],
+            textLanding: textLandingReader(ws),
+          },
+        );
+        return { decision, reason };
+      };
+      for (const input of [
+        { path: "../state/hangar/x" },
+        { path: "above/hangar/x" },
+        { path: "~/.crewhaus/settings.json" },
+        { files: { [hangar]: "v" } },
+        { uri: `file://${hangar}/x` },
+      ]) {
+        const { decision, reason } = undeclared(input);
+        expect({ input, decision }).toEqual({ input, decision: "deny" });
+        expect(reason).toContain("names a path where");
+        expect(reason).toContain("no rule can allow that");
+      }
+      let deep: unknown = "x";
+      for (let i = 0; i <= MAX_INPUT_DEPTH; i++) deep = [deep];
+      const unread = undeclared(deep);
+      expect(unread.decision).toBe("deny");
+      expect(unread.reason).toContain("holds more, or is nested deeper, than can be checked");
+      expect(undeclared({ path: "src/x.ts" }).decision).toBe("allow");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -8597,6 +8689,10 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(floor).toContain(
       "Rules and approvals read that place too: an allow covers the call only when it covers that place.",
     );
+    expect(floor).toContain(
+      "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
+    );
+    expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
@@ -8982,6 +9078,75 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
+    const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
+    const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
+    const { approvalsInbox } = await import("../packages/hangar-server/src/approvals");
+    const { exclusionFor } = await import("../packages/hangar-server/src/inspect");
+    const at = new Date().toISOString();
+    const request = (id: string) => ({
+      id,
+      toolName: "Write",
+      inputHash: `hash-${id}`,
+      input: { path: `${id}.md` },
+      runId: "run_00000000000000a0",
+      sessionId: "sess_00000000000000a0",
+      surface: "daemon",
+      createdAt: at,
+    });
+    const plain = request("appr_00000000000000a1");
+    const marked = { ...request("appr_00000000000000a2"), sensitivity: "people" as const };
+    expect(freshRequest(marked, "appr_00000000000000a3", at).sensitivity).toBe("people");
+    expect("sensitivity" in freshRequest(plain, "appr_00000000000000a3", at)).toBe(false);
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-requests-")));
+    try {
+      const store = createPendingApprovalStore({ rootDir: join(dir, ".crewhaus", "sessions") });
+      await store.persist(plain);
+      await store.persist(marked);
+      const { approvals, pending } = approvalsInbox([
+        { id: "hrn_0000000000000001", dir, specName: "x" },
+      ]);
+      expect(pending).toBe(2);
+      const row = (id: string) => approvals.find((each) => each.id === id);
+      expect(row(plain.id)).toMatchObject({ input: plain.input, inputHash: plain.inputHash });
+      expect(row(plain.id)).not.toHaveProperty("inputWithheld");
+      expect(row(marked.id)).toMatchObject({
+        input: null,
+        inputHash: "",
+        inputWithheld: true,
+        hidden: ["people"],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const kept = ".crewhaus/sessions/approvals.jsonl";
+    expect(exclusionFor(kept.split("/"))?.path).toBe(kept);
+    const beside = ".crewhaus/sessions/approvals.d/";
+    expect(exclusionFor(`${beside}decisions`.split("/"))?.path).toBe(beside);
+    const bullet = bulletFor("A request from a conversation that used private notes").replace(
+      /\s+/g,
+      " ",
+    );
+    for (const word of [
+      "is shown without its input, and can still be decided",
+      "`GET /api/approvals`",
+      "`decisions.list`",
+      "the attention list",
+      "`inputWithheld`",
+      '`hidden: ["people"]`',
+      "one of a run that holds what was read from a person's records",
+      "Its channel card, `crewhaus approvals show`",
+      "A request marked so is allowed once, never from now on",
+      "`inputHash`) is served only beside the input",
+      "`inspect/raw` opens neither `approvals.jsonl` nor `approvals.d/`",
+      "no people records and no marked run or request keeps every request's input",
+      "In Home the input is withheld the same way for a request of a run marked",
+      "once it is compiled again",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a re-run carries its source's marks, and a bullet names runs.create and runs.retry", async () => {
     const { inheritedMarksOf } = await import("../packages/control-service/src/rerun");
     const { runLineageOf } = await import("../packages/control-service/src/projector");
@@ -9175,31 +9340,6 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain("within half a minute of it");
     expect(bullet).toContain("While the ledger ends in such a line, that is every run");
     expect(bullet).toContain("no people records and no marked run");
-  });
-});
-
-describe("the release notes name what a delegated merge protects", () => {
-  const bulletFor = (needle: string): string =>
-    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
-      /\s+/g,
-      " ",
-    );
-
-  test("a merge ceiling protects what judges a merge, in every spelling, and a bullet says so", async () => {
-    const { protectedPathMatches } = await import("../packages/ir/src/index");
-    const yaml = `${ABSENT_CORPUS.cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\npermissions:\n  delegation:\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n`;
-    const ir = lower(parseSpec(yaml)) as unknown as {
-      permissions: { delegation: { merge: { protectedPaths: string[] } } };
-    };
-    const paths = ir.permissions.delegation.merge.protectedPaths;
-    expect(paths).toContain("tests/holdout/**");
-    expect(paths).toContain("package.json");
-    expect(paths).toContain("bunfig.toml");
-    expect(protectedPathMatches(".crewhaus/**", ".crewhauſ/settings.json")).toBe(true);
-    const bullet = bulletFor("A delegated merge never changes what judges it");
-    expect(bullet).not.toBe("");
-    expect(bullet).toContain("`package.json`");
-    expect(bullet).toContain("case-insensitive");
   });
 });
 

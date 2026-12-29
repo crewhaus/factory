@@ -529,6 +529,8 @@ export type AttentionItem = {
   readonly body?: unknown;
   /** There is content this caller may not read. */
   readonly bodyWithheld?: true;
+  /** Why it is withheld, when a conversation it is from used private profile notes. */
+  readonly hidden?: readonly "people"[];
   /** `people` when it is about a person's records: Home withholds it from a caller who may not see those. */
   readonly sensitivity?: "people";
   /** The member it is assigned to. Assignment grants nothing. */

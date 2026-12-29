@@ -170,6 +170,7 @@ export {
   runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
+export { type RunInProgress, runMayHoldPeople } from "./run-people";
 export {
   type EventIdOf,
   type EventIdTap,
@@ -242,6 +243,14 @@ export {
   writeConnectionBindings,
   writeSubjects,
 } from "./connections";
+export {
+  OPERATOR_WORDS,
+  type TroubleWords,
+  type WriteTrouble,
+  connectionsTrouble,
+  troubleOf,
+  warnTrouble,
+} from "./trouble";
 export {
   type ProjectEvent,
   type ProjectEventCounts,
@@ -318,6 +327,7 @@ export {
   type OpenClaim,
   appendDelegationLog,
   claimedLog,
+  commitRefOf,
   logComplete,
   SEGMENT_UNREADABLE,
   createDelegationReader,
@@ -329,6 +339,7 @@ export {
   openClaims,
   readDelegationLog,
   readDelegations,
+  refusingGateOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";

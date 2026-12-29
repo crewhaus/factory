@@ -294,6 +294,13 @@ export type Decision = DecisionRecordView & {
   readonly choices?: readonly string[];
   readonly evidenceRefs?: readonly string[];
   /**
+   * The input was left out: this caller may not read it. Its digest (`inputHash`) is served
+   * only beside the input, so it is left out too.
+   */
+  readonly inputWithheld?: true;
+  /** Why, when its conversation used private profile notes. */
+  readonly hidden?: readonly "people"[];
+  /**
    * Who decided, in the words every surface shows: a delegated decision names its rule and
    * revision, a person's names the person. Absent while it waits.
    */
@@ -483,6 +490,8 @@ export type Link = {
   readonly provider: LinkProvider;
   readonly subjectRef: string;
   readonly verifiedVia: string;
+  /** The account's name on GitHub, when Home learned it from GitHub's own sign-in. */
+  readonly login?: string;
   readonly at: string;
   readonly revokedAt?: string;
 };

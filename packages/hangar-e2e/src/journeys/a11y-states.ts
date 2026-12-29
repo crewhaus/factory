@@ -9,6 +9,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   ErrorEnvelope,
+  GithubAppView,
+  GithubInstallationView,
+  GithubStatus,
   QualityCriteria,
   QualityOverview,
   QualityTrends,
@@ -18,12 +21,13 @@ import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
 import { TOURED_TEMPLATES } from "../a11y/gate";
-import type { Home } from "../boot";
+import { type Home, bootHome } from "../boot";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { Fleet, SeededHarness } from "../seed/fleet";
 import type { InspectSeed } from "../seed/inspect";
 import type { ExpectedStatus, Session } from "../session";
 import { settle } from "../settle";
+import { modelOnLoopback, turnAssistantOn } from "./assistant-shared";
 import type { JourneyScope } from "./journey";
 import { type PlantedQuality, plantQuality } from "./planted-evals";
 
@@ -89,7 +93,21 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     seed,
     ...(harness.inspect !== undefined ? { proof: { sessionId: harness.inspect.evalSession } } : {}),
   });
-  const home = scope.home(fleet);
+  // The assistant is on, so what it adds to a page, its panel and its card are swept too.
+  const model = modelOnLoopback(scope);
+  model.script({
+    content: [
+      { type: "text", text: "It finished: its last check passed." },
+      {
+        type: "tool_use",
+        name: "suggest",
+        input: { operation: "controls.pause", params: {}, body: {}, reason: "To be safe." },
+      },
+    ],
+  });
+  const home = bootHome(fleet, { assistant: model.options });
+  scope.defer(() => home.stop());
+  await turnAssistantOn(home);
   // One installed plugin, waiting for the owner's OK, so the plugin review is swept.
   mkdirSync(join(home.pluginsDir, "notes-pane"), { recursive: true });
   writeFileSync(
@@ -333,7 +351,47 @@ export function screenStates(
     await settle(page, `${nav} ${label}`);
     await waitFor(page, `nav[aria-label="${nav}"] [aria-current="true"]`, label);
   };
+  /** The panel's own Close, and nothing of this conversation left for the next state. */
+  const closeAssistant = async (page: Page): Promise<void> => {
+    await page
+      .locator("[data-assistant]")
+      .getByRole("button", { name: /^Close/ })
+      .click();
+    await page.evaluate(() => sessionStorage.removeItem("hangar.assistant"));
+  };
+  const openAssistant = async (page: Page): Promise<void> => {
+    await page.locator("#view").getByRole("button", { name: "Ask about this" }).first().click();
+    await waitFor(page, "[data-assistant] #assistant-question", "the assistant's question field");
+  };
   const states: ScreenState[] = [
+    {
+      template: "#/h/:id",
+      state: "assistant empty",
+      route: h("#/h/:id"),
+      open: openAssistant,
+      leave: closeAssistant,
+    },
+    {
+      template: "#/h/:id",
+      state: "assistant answer and suggestion",
+      route: h("#/h/:id"),
+      open: async (page) => {
+        await openAssistant(page);
+        await page.locator("#assistant-question").fill("Should I pause it?");
+        await page.keyboard.press("Enter");
+        await waitFor(page, "[data-assistant] .suggestion", "the suggestion's card");
+        await page.locator(".assistant-used > summary").first().click();
+      },
+      leave: closeAssistant,
+    },
+    {
+      template: "#/settings/home",
+      state: "assistant card",
+      route: "#/settings/home",
+      open: async (page) => {
+        await waitFor(page, ".assistant-card form.assistant-limits", "the assistant's limits");
+      },
+    },
     {
       template: HOME_ROUTE,
       state: "bindings sheet",
@@ -451,6 +509,7 @@ export function screenStates(
       },
     },
     ...runInspectorStates(harness),
+    ...githubStates(harness),
     {
       template: HARNESSES_ROUTE,
       state: "More open",
@@ -803,6 +862,107 @@ function runInspectorStates(harness: RouteHarness): ScreenState[] {
         await waitFor(page, "dialog[open] .it-equivalents", "the Run again dialog");
       }),
     ),
+  ];
+}
+
+const GITHUB_STATUS_PATH = "/api/v1/connections/github";
+
+/**
+ * The GitHub page over a mocked answer, since each of these needs an app on GitHub: a harness
+ * whose access ran out, a request that waits for approval, a permission not granted yet, an
+ * app removed on GitHub, and the typed confirmation of a disconnect.
+ */
+function githubStates(harness: RouteHarness): ScreenState[] {
+  const id = (n: number) => `con_${String(n).repeat(26)}`;
+  const settings = "https://github.com/organizations/acme/settings";
+  const installation: GithubInstallationView = {
+    connection: id(2),
+    state: "connected",
+    account: "acme",
+    selection: "selected",
+    repositories: 2,
+    permissions: { metadata: "read", contents: "write" },
+    lacks: [],
+    settingsUrl: `${settings}/installations/7`,
+  };
+  const app: GithubAppView = {
+    connection: id(1),
+    state: "connected",
+    name: "CrewHaus for acme",
+    host: "github.com",
+    account: "acme",
+    accountType: "organization",
+    access: "propose",
+    issuesWrite: false,
+    updates: "polling",
+    configured: { pem: true, webhook: true, client: true },
+    settingsUrl: `${settings}/apps/crewhaus-for-acme`,
+    uninstalled: false,
+    recording: false,
+    installations: [installation],
+  };
+  const state = (
+    name: string,
+    over: Partial<GithubAppView>,
+    ready: string,
+    then?: (page: Page) => Promise<void>,
+  ): ScreenState => {
+    const body: GithubStatus = {
+      present: true,
+      note: null,
+      verb: null,
+      store: "file",
+      apps: [{ ...app, ...over }],
+      bound: [
+        {
+          harness: harness.id,
+          binding: "app",
+          repo: "acme/app",
+          leaseUntil: null,
+          why: "expired",
+          note: null,
+          verb: `crewhaus github refresh --harness ${harness.id}`,
+        },
+      ],
+      truncated: false,
+    };
+    const at = (url: URL) => url.pathname === GITHUB_STATUS_PATH;
+    return {
+      template: "#/connections/github",
+      state: name,
+      route: "#/connections/github",
+      open: async (page) => {
+        await page.route(at, (route) =>
+          route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }),
+        );
+        await page.reload();
+        await settle(page, `GitHub: ${name}`);
+        await waitFor(page, `.github-card:has-text("${ready}")`, name);
+        if (then !== undefined) await then(page);
+      },
+      leave: (page) => page.unroute(at),
+    };
+  };
+  return [
+    state("access expired", {}, "Connected", (page) =>
+      waitFor(page, ".github-harnesses button", "Refresh now"),
+    ),
+    state(
+      "waiting for approval",
+      { installations: [{ ...installation, state: "waiting", repositories: 0 }] },
+      "Waiting for approval from acme's owners",
+    ),
+    state(
+      "permission missing",
+      { installations: [{ ...installation, lacks: ["pull_requests:write"] }] },
+      "An owner of acme has to accept",
+    ),
+    state("removed on GitHub", { installations: [], uninstalled: true }, "Install it again"),
+    state("key missing", { configured: { pem: false, webhook: true, client: true } }, "new key"),
+    state("disconnect dialog", {}, "Connected", async (page) => {
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await waitFor(page, "dialog[open] input", "the disconnect dialog");
+    }),
   ];
 }
 

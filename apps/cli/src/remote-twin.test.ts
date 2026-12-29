@@ -47,7 +47,6 @@ import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runCreateCommand } from "./create-cmd";
-import { runGithubCommand } from "./github-cmd";
 import { DOTENV_FILES } from "./hangar-env";
 import { exitLines } from "./printable";
 import { type SecretsStore, remoteStore } from "./remote-homes";
@@ -302,19 +301,26 @@ describe("a twinned verb with --server", () => {
     expect(cancel?.lines).toEqual([`Done (${CMD})`]);
   });
 
-  test("github connect and install say the same against a Home elsewhere as they do here", async () => {
+  test("github connect and install print the page of a Home elsewhere, and ask it nothing", async () => {
     const home = await signedIn(FAKE, TOKEN);
     const fake = fakeHome(() => Response.json({}));
+    const run = (...argv: string[]) =>
+      runRemoteTwin(["github", ...argv, "--server", FAKE], { ...home, fetch: fake.fetch });
+    const page = `${FAKE}/#/connections/github`;
     for (const verb of ["connect", "install"]) {
-      const here = await runGithubCommand([verb], { env: home.env });
-      const there = await runRemoteTwin(["github", verb, "--server", FAKE], {
-        ...home,
-        fetch: fake.fetch,
+      expect(await run(verb)).toMatchObject({
+        lines: [`Open Home's GitHub page: ${page}`, "If Home asks you to sign in, sign in there."],
+        exitCode: 0,
       });
-      expect(there?.lines).toEqual([...here.lines]);
-      expect(there?.lines.join("\n")).toContain("this version of Home does not have");
-      expect(there?.exitCode).toBe(EXIT_FOR_ERROR.unsupported);
+      const json = await run(verb, "--json");
+      expect(JSON.parse((json?.lines ?? []).join("\n"))).toEqual({ url: page });
     }
+    // This computer has no record of that Home's apps: the page says when it has none so named.
+    const con = mintId("con");
+    expect((await run("install", con))?.lines[0]).toBe(
+      `Open Home's GitHub page: ${page}?app=${con}`,
+    );
+    expect((await run("install", "acme"))?.exitCode).toBe(EXIT_FOR_ERROR.invalid);
     expect(fake.seen).toEqual([]);
   });
 
@@ -1329,7 +1335,7 @@ describe("every twin maps to exactly one request", () => {
     expect(Object.keys(REMOTE_UNSUPPORTED).sort()).toEqual(
       [...new Set([...failing, ...atHome, ...ALWAYS_REFUSED])].sort(),
     );
-    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(66);
+    expect(Object.keys(REMOTE_UNSUPPORTED)).toHaveLength(68);
     expect(mapped).toBeGreaterThanOrEqual(2 * 80);
   });
 

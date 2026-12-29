@@ -9,6 +9,7 @@
  */
 
 import { api } from "../api.js";
+import { askSlot } from "../assistant/ask.js";
 import { clear, collapsible, dot, el, emptyState, skeleton } from "../dom.js";
 import { openRunStream } from "../runview/stream.js";
 import { chart, chartModel } from "../ui/chart.js";
@@ -42,6 +43,11 @@ export async function renderOverview(root, ctx) {
     availabilityCard(ctx),
   ]);
   clear(root);
+  root.appendChild(
+    askSlot(`home/harness/${ctx.id}`, {
+      harnessName: ctx.detail?.inventory?.specName ?? ctx.detail?.entry?.specName,
+    }),
+  );
   // Where it runs, under the title: what keeps it running and what can stop it.
   const where = settled(whereRes);
   if (where !== null && where !== undefined) root.appendChild(where);

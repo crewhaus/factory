@@ -121,7 +121,7 @@ function errorOf(status, body) {
 
 /**
  * Call one operation by id. Answers `{ok: true, status, body}` or `{ok: false, status,
- * error}`; never throws. A 401, from the call or from reading the table, asks the tab to
+ * error}`; never throws. `opts.signal` stops the request, which then answers `stopped`. A 401, from the call or from reading the table, asks the tab to
  * sign in again and, when it did, reads the table afresh and sends the call once more.
  */
 export async function call(id, opts = {}, fetchImpl = fetch) {
@@ -178,8 +178,13 @@ async function attempt(id, opts, fetchImpl) {
       headers: headersFor(extra),
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
       ...(opts.file !== undefined ? { body: opts.file } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     });
   } catch {
+    // Stopped by the person who asked: Home is not out of reach.
+    if (opts.signal?.aborted === true) {
+      return { ok: false, status: 0, error: { code: "stopped", message: "Stopped." } };
+    }
     reportReach(false);
     return {
       ok: false,
@@ -198,8 +203,7 @@ async function attempt(id, opts, fetchImpl) {
  * One user action: its key is made once, and every run of it, a retry included, sends
  * that same key, so Home answers a repeat with the receipt it already wrote.
  */
-export function createAction(id, opts = {}, fetchImpl = fetch) {
-  const key = actionKey();
+export function createAction(id, opts = {}, fetchImpl = fetch, key = actionKey()) {
   return {
     key,
     run: (more = {}) => call(id, { ...opts, ...more, idempotencyKey: key }, fetchImpl),

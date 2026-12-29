@@ -19,6 +19,7 @@ import {
 import {
   type HarnessAttention,
   type HarnessFacts,
+  type ItemContext,
   assembleInbox,
   attentionListBody,
   attentionProjection,
@@ -61,6 +62,8 @@ import {
   slugOf,
 } from "@crewhaus/harness-registry";
 import { harnessEnvFacts, systemClock } from "@crewhaus/harness-supervisor";
+import { containedSessionRoot } from "@crewhaus/session-store";
+import { PRIVATE_INPUT, privateInputOf } from "./approvals-cli";
 import { masked } from "./approvals-cmd";
 import { type DaemonCommandOptions, directControl, resolveHarness } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
@@ -205,7 +208,9 @@ function readerOf(
     // A merge decision's pull request and repository, from the harness's own records.
     mergeItem: (dir: string, ref: string) => {
       const item = mergeItemOf(dir, ref);
-      return item === undefined ? undefined : { pr: item.pr, binding: item.binding.name };
+      return item === undefined
+        ? undefined
+        : { pr: item.pr, binding: item.binding.name, head: item.published };
     },
   };
   return {
@@ -233,6 +238,14 @@ async function readHarness(
   const viewer = await readStoredActor(reader.hangarRoot, harness.dir, reader.identity).catch(
     () => undefined,
   );
+  // Which requests used private notes, read once, when the first one is asked about.
+  let isPrivate: ReturnType<typeof privateInputOf> | undefined;
+  const requestShown: NonNullable<ItemContext["requestShown"]> = (request) => {
+    const rootDir = containedSessionRoot(harness.dir, reader.facts.envVars(harness.dir));
+    if (rootDir === undefined) return false;
+    isPrivate ??= privateInputOf(read.state.approvals.facts, { harnessDir: harness.dir, rootDir });
+    return !isPrivate(request);
+  };
   return harnessAttention(
     read.state,
     {
@@ -240,6 +253,7 @@ async function readHarness(
       dir: harness.dir,
       now,
       content: true,
+      requestShown,
       ...(viewer !== undefined ? { viewer } : {}),
       freshness: {
         asOf: new Date(now).toISOString(),
@@ -684,7 +698,9 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
                 .split("\n")
                 .map((l) => `    ${l}`),
             ]
-          : []),
+          : view.hidden?.includes("people") === true
+            ? [`  input: ${PRIVATE_INPUT}`]
+            : []),
       ],
       exitCode: 0,
     };

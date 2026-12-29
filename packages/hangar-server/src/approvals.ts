@@ -59,8 +59,11 @@ export type ApprovalRow = {
   readonly toolName: string;
   /** Verbatim tool input, credential-masked; `null` when the reader may not read content. */
   readonly input: unknown;
-  /** Set when the input exists but this reader may not read this harness's content. */
+  /** Set when the input exists but this reader may not read it. */
   readonly inputWithheld?: true;
+  /** Set when it is withheld because its conversation used private profile notes. */
+  readonly hidden?: readonly ["people"];
+  /** Empty unless the input is served beside it. */
   readonly inputHash: string;
   readonly surface: string;
   readonly createdAt: string;
@@ -170,6 +173,30 @@ export function decidedByLabel(
   return named ?? UNNAMED_DECIDER;
 }
 
+/** Whether a request's input is served, and if not, why. */
+export type InputShown = "shown" | "no-content" | "people";
+
+/** What a served request says in place of an input withheld as private profile notes are. */
+export const PEOPLE_HIDDEN = { inputWithheld: true, hidden: ["people"] } as const;
+
+/**
+ * Whether a reader is served a request's input: only with the harness's content, and only
+ * when the people check (`shown`, `requestShownOf`'s answer for it) says so. The check is
+ * asked of no one who may not read the content. For them, and with no check given, the
+ * request's own mark decides.
+ *
+ * First consumers: this inbox and the decisions of `api/v1`.
+ */
+export function inputShown(
+  record: Pick<PendingApproval, "sensitivity">,
+  content: boolean,
+  shown?: () => boolean,
+): InputShown {
+  const marked = record.sensitivity === "people";
+  if (!content) return marked ? "people" : "no-content";
+  return (shown?.() ?? !marked) ? "shown" : "people";
+}
+
 /** Fold every registered harness's approvals into one inbox, newest first. */
 export function approvalsInbox(
   harnesses: readonly ApprovalHarness[],
@@ -177,6 +204,14 @@ export function approvalsInbox(
     readonly includeSettled?: boolean;
     /** Whether the reader may read this harness's content; the tool input is withheld otherwise. */
     readonly showsContent?: (harnessId: string) => boolean;
+    /**
+     * The people check of one request, for a reader of the content; absent, one marked as
+     * about people has its input withheld and any other has not.
+     */
+    readonly requestShown?: (
+      harness: Pick<ApprovalHarness, "id" | "dir">,
+      record: PendingApproval,
+    ) => boolean;
     /** Who decided, by name, scoped to the harness; absent, every person reads "a person". */
     readonly labelOf?: ApprovalLabelOf;
   } = {},
@@ -194,6 +229,12 @@ export function approvalsInbox(
     for (const a of approvals) {
       const status = statusOf(a);
       if (opts.includeSettled !== true && status !== "pending") continue;
+      const { requestShown } = opts;
+      const shown = inputShown(
+        a,
+        content,
+        requestShown === undefined ? undefined : () => requestShown(harness, a),
+      );
       rows.push({
         id: a.id,
         harnessId: harness.id,
@@ -203,9 +244,10 @@ export function approvalsInbox(
         // Verbatim, then masked: the approver sees the real call, never a
         // credential that happened to be an argument to it. A reader who may not read
         // this harness's content sees that it is withheld, not what it says.
-        input: content ? maskDeep(a.input ?? null) : null,
-        ...(content ? {} : { inputWithheld: true }),
-        inputHash: a.inputHash,
+        input: shown === "shown" ? maskDeep(a.input ?? null) : null,
+        ...(shown === "no-content" ? { inputWithheld: true as const } : {}),
+        ...(shown === "people" ? PEOPLE_HIDDEN : {}),
+        inputHash: shown === "shown" ? a.inputHash : "",
         surface: a.surface,
         createdAt: a.createdAt,
         status,

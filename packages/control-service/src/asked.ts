@@ -23,10 +23,12 @@ export async function askedRequest<T extends PossibleRequest>(
 ): Promise<T | undefined> {
   const key = await readLedgerKey(at.ledger, at.hangarRoot);
   if (key.state !== "present") return undefined;
+  // A request that named no target is recorded under its own receipt, and digested as none.
+  const target = receipt.target === `home/cmd/${receipt.id}` ? "" : receipt.target;
   for (const request of requests) {
     const fingerprint = await fingerprintOf(key.hmac, {
       kind: receipt.kind,
-      target: receipt.target,
+      target,
       params: request.params ?? {},
       body: request.body,
     });

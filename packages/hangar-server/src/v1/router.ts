@@ -12,6 +12,10 @@
  * 4. The handler answers; every answer passes the dispatch masker at this one exit (made
  *    ready for it by `readyForMask`, then `maskDeep`), with the harness's scrubber or the
  *    fleet's.
+ *
+ * A part of Home that reads for a member asks through `invoke`: the same rows, the same
+ * handlers and the same masker, in process, for reads only. It is decided on the access
+ * records as they stand at that read, and nothing about a person is ever in its answer.
  */
 import { createHash } from "node:crypto";
 import {
@@ -23,17 +27,23 @@ import {
   PROTOCOL_ID,
   isId,
   parseRef,
-  renderTwin,
 } from "@crewhaus/control-contract";
 import { EXECUTION_RUN_ID_RE } from "@crewhaus/control-contract";
-import { parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import {
   readRequestBodyCapped,
   readRequestBytesCapped,
 } from "@crewhaus/gateway-protocol/body-limit";
-import { HARNESS_ID_RE } from "@crewhaus/harness-registry";
-import { type Caller, type RequestAccess, currentRequestAccess } from "../access";
+import {
+  type Caller,
+  type RequestAccess,
+  authorizeRequest,
+  currentRequestAccess,
+  requestAccessFor,
+  withRequestAccess,
+  withholdPeople,
+  withoutPeople,
+} from "../access";
 import { HttpError, json } from "../http";
 import { maskDeep, readyForMask } from "../mask";
 import type { RequestMatch } from "../route-match";
@@ -48,14 +58,23 @@ import {
   refResolversOf,
   streamSourcesOf,
 } from "./areas";
-import type { DaemonState, V1Context, V1Deps } from "./context";
+import type {
+  DaemonState,
+  InvokeAnswer,
+  InvokeRead,
+  V1Context,
+  V1Deps,
+  V1Handler,
+} from "./context";
 import { V1Error, protocolHeaders, v1ErrorBody, v1ErrorHeaders } from "./errors";
+import { bodyFor } from "./host-name";
 import { OPERATION_BY_ID, matchOperation } from "./match";
 import { commandLedgerOf, entryOf } from "./resolve";
 import { findExecution, findRun, startedRunIn } from "./runs";
 import { type StreamPlan, v1EventStream } from "./stream";
+import { twinVerb } from "./twin-verb";
 
-const BINARY = "crewhaus";
+export { twinVerb };
 
 /** A body the API takes is a few kilobytes; anything past this is not one. */
 const MAX_BODY_BYTES = 256 * 1024;
@@ -74,6 +93,7 @@ const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
   attentionListQuery: ["harness", "kind", "band", "state", "limit", "cursor"],
   attentionMetricsQuery: ["harness", "since"],
   exportFormatQuery: ["format"],
+  githubStatusQuery: ["flow"],
   inspectTimelineQuery: ["view", "limit", "before", "after"],
   inspectRawQuery: ["before"],
   knowledgeItemsQuery: ["type", "status", "scope", "backend", "tag", "limit", "cursor"],
@@ -103,7 +123,77 @@ export type V1Router = {
   };
   /** `GET /api/v1` for a caller who sent no credential: the protocol and how to sign in. */
   discoverAnonymous(): Response;
+  /**
+   * One read, in process, for a caller Home already knows: what the same request would be
+   * answered, masked, with everything about people withheld, whoever asks. Only a read is
+   * served ({@link notARead}); it is authorized on a fresh view of the access records, so a
+   * grant that ended since the caller's request began is not used again. Never throws.
+   *
+   * First consumer: Home's assistant.
+   */
+  invoke(input: InvokeRead & { readonly caller: Caller }): Promise<InvokeAnswer>;
 };
+
+/** The operations that read although they are a POST: a query never stands in an address. */
+export const INVOKABLE_POSTS: ReadonlySet<string> = new Set(["search.query"]);
+
+/** The one row any signed-in caller may ask that {@link V1Router.invoke} serves. */
+const INVOKABLE_UNSCOPED: ReadonlySet<string> = new Set(["refs.resolve"]);
+
+/**
+ * Why `invoke` never serves an operation, or `undefined` for one that only reads records.
+ * That a row writes no receipt is not enough: minting a scoped token and the sign-in rows
+ * write none either.
+ */
+export function notARead(op: OperationRow): string | undefined {
+  if (op.receipt !== "none") return "writes_receipt";
+  if (op.stream !== undefined) return "streams";
+  if (op.rawBody !== undefined) return "takes_file";
+  if (op.secretFields !== undefined) return "takes_secret";
+  if (
+    (op.permission === "public" || op.permission === "authenticated") &&
+    !INVOKABLE_UNSCOPED.has(op.id)
+  ) {
+    return "no_permission_of_its_own";
+  }
+  if (op.method !== "GET" && !INVOKABLE_POSTS.has(op.id)) return "not_a_read";
+  return undefined;
+}
+
+/**
+ * The decoded path segments an operation's template makes with these params, or
+ * `undefined` when a param is missing, left over, or no value its place takes. A `{ref}`
+ * is its three segments; no other param holds a `/`. The segments have to match the same
+ * row again with the same params, so what is asked is the row that is named.
+ *
+ * First consumers: {@link V1Router.invoke}, and the harness an operation would act on.
+ */
+export function matchOf(
+  op: OperationRow,
+  params: Readonly<Record<string, string>>,
+): { readonly matched: RequestMatch; readonly segments: readonly string[] } | undefined {
+  const used = new Set<string>();
+  const segments: string[] = [];
+  for (const part of op.path.split("/").filter((piece) => piece !== "")) {
+    const name = /^\{(\w+)\}$/.exec(part)?.[1];
+    if (name === undefined) {
+      segments.push(part);
+      continue;
+    }
+    const value = Object.hasOwn(params, name) ? params[name] : undefined;
+    if (typeof value !== "string" || value === "") return undefined;
+    if (name !== "ref" && value.includes("/")) return undefined;
+    used.add(name);
+    segments.push(...value.split("/"));
+  }
+  if (Object.keys(params).some((name) => !used.has(name))) return undefined;
+  const matched = matchOperation(op.method, segments);
+  if (matched === undefined || matched.row.key !== op.id) return undefined;
+  const same =
+    Object.keys(matched.params).length === used.size &&
+    [...used].every((name) => matched.params[name] === params[name]);
+  return same ? { matched, segments } : undefined;
+}
 
 /** The supervisor's state in the API's words. */
 export function daemonStateOf(state: string): DaemonState {
@@ -141,26 +231,6 @@ function viaOf(caller: Caller): V1Context["via"] {
     : "home";
 }
 
-/** The operation's twin with the request's own params, when every placeholder is known. */
-export function twinVerb(
-  op: OperationRow,
-  params: Readonly<Record<string, string>>,
-): string | undefined {
-  if (op.cliTwin === null) return undefined;
-  const values: Record<string, string> = {};
-  for (const [name, value] of Object.entries(params)) {
-    if (name === "h" && HARNESS_ID_RE.test(value)) values["hrn"] = value;
-    else values[name] = value;
-    // A verb that takes a fact or a lesson takes its own id, from the item the path names.
-    const item = name === "item" ? parseKnowledgeId(value) : undefined;
-    if (item?.store === "facts" && item.partition === undefined) values["fact"] = item.localId;
-    if (item?.store === "lessons") values["lesson"] = item.localId;
-  }
-  const rendered = renderTwin(op.cliTwin, values);
-  // The binary's name and the rendered words: a twin is never a template of its own.
-  return "argv" in rendered ? [BINARY, ...rendered.argv].join(" ") : undefined;
-}
-
 /**
  * Build the router once, beside the receipts middleware. A composition with a problem is
  * refused at boot, with the reason.
@@ -183,7 +253,8 @@ export function createV1Router(
 
   const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response => {
     const scrub = scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir);
-    return json(maskDeep(readyForMask(body, scrub), scrub), status, {
+    const shown = bodyFor(body, currentRequestAccess());
+    return json(maskDeep(readyForMask(shown, scrub), scrub), status, {
       ...protocolHeaders(),
       "cache-control": "no-store",
       ...headers,
@@ -353,26 +424,7 @@ export function createV1Router(
           message: "not found",
         });
       }
-      const notServed = V1_NOT_SERVED[op.id];
-      if (notServed !== undefined) {
-        const verb = twinVerb(op, matched.params);
-        throw new V1Error({
-          status: 501,
-          code: "unsupported",
-          reason: "not_served",
-          message: notServed,
-          ...(verb !== undefined ? { verb } : {}),
-        });
-      }
-      const handler = handlers.get(op.id);
-      if (handler === undefined) {
-        throw new V1Error({
-          status: 501,
-          code: "unsupported",
-          reason: "not_served",
-          message: "This operation is not served by this Home.",
-        });
-      }
+      const handler = handlerOf(op, matched.params);
       const access = currentRequestAccess();
       if (access === undefined) {
         throw new V1Error({
@@ -409,56 +461,198 @@ export function createV1Router(
       const file =
         op.rawBody !== undefined ? await fileOf(op, op.rawBody.maxBytes, req) : undefined;
       const body = file !== undefined ? file.body : await bodyOf(op, req);
-      const ctx: V1Context = {
-        req,
-        url,
-        op,
-        params: matched.params,
-        query,
-        body,
-        ...(file !== undefined ? { raw: file.raw } : {}),
-        access,
-        deps,
-        ...(idempotency !== undefined ? { idempotency } : {}),
-        via: viaOf(caller),
-        refResolvers,
-        capabilityProviders,
-        projections,
-        streamSources,
-        ...(caller.actor !== null && isId("prn", caller.principal)
-          ? {
-              actor: caller.principal,
-              ...("credential" in caller.actor ? { credentialRef: caller.actor.credential } : {}),
-              ...(caller.sessionRef !== undefined ? { sessionRef: caller.sessionRef } : {}),
-            }
-          : {}),
-      };
-      const answer = await handler(ctx);
+      const answer = await handler(
+        contextOf({
+          req,
+          url,
+          op,
+          params: matched.params,
+          query,
+          body,
+          ...(file !== undefined ? { raw: file.raw } : {}),
+          access,
+          ...(idempotency !== undefined ? { idempotency } : {}),
+        }),
+      );
       if ("stream" in answer) return streamExit(answer.stream, answer.scrubDir, access);
       return exit(answer.status, answer.body, answer.scrubDir, answer.headers ?? {});
     } catch (err) {
-      if (err instanceof V1Error) return refuse(err);
-      if (err instanceof HttpError) {
-        return refuse(
-          new V1Error({
-            status: err.status,
-            code: codeForStatus(err.status),
-            message: err.message,
-            ...(err.body !== undefined ? { details: err.body } : {}),
+      return refuse(errorOf(err));
+    }
+  };
+
+  /** The handler that serves an operation, or 501 saying what does the same instead. */
+  const handlerOf = (op: OperationRow, params: Readonly<Record<string, string>>): V1Handler => {
+    const notServed = V1_NOT_SERVED[op.id];
+    if (notServed !== undefined) {
+      const verb = twinVerb(op, params);
+      throw new V1Error({
+        status: 501,
+        code: "unsupported",
+        reason: "not_served",
+        message: notServed,
+        ...(verb !== undefined ? { verb } : {}),
+      });
+    }
+    const handler = handlers.get(op.id);
+    if (handler === undefined) {
+      throw new V1Error({
+        status: 501,
+        code: "unsupported",
+        reason: "not_served",
+        message: "This operation is not served by this Home.",
+      });
+    }
+    return handler;
+  };
+
+  /** What a handler is handed, for a request and for an in-process read alike. */
+  const contextOf = (
+    asked: Pick<V1Context, "req" | "url" | "op" | "params" | "query" | "body" | "access"> &
+      Partial<Pick<V1Context, "raw" | "idempotency">>,
+  ): V1Context => {
+    const { caller } = asked.access;
+    return {
+      ...asked,
+      deps,
+      via: viaOf(caller),
+      refResolvers,
+      capabilityProviders,
+      projections,
+      streamSources,
+      invoke: (read) => invoke({ ...read, caller, origin: asked.url.origin }),
+      actsOn: (operation, params) => harnessActedOn(operation, params, asked.url, caller),
+      ...(caller.actor !== null && isId("prn", caller.principal)
+        ? {
+            actor: caller.principal,
+            ...("credential" in caller.actor ? { credentialRef: caller.actor.credential } : {}),
+            ...(caller.sessionRef !== undefined ? { sessionRef: caller.sessionRef } : {}),
+          }
+        : {}),
+    };
+  };
+
+  /** An error as the envelope says it; one nobody expected is told to this computer only. */
+  const errorOf = (err: unknown): V1Error => {
+    if (err instanceof V1Error) return err;
+    if (err instanceof HttpError) {
+      return new V1Error({
+        status: err.status,
+        code: codeForStatus(err.status),
+        message: err.message,
+        ...(err.body !== undefined ? { details: err.body } : {}),
+      });
+    }
+    deps.onWarn(
+      `hangar-server: unhandled API error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return new V1Error({
+      status: 500,
+      code: "internal",
+      reason: "internal",
+      message: "internal error",
+    });
+  };
+
+  const harnessActedOn = (
+    op: OperationRow,
+    params: Readonly<Record<string, string>>,
+    from: URL,
+    caller: Caller,
+  ): string | null | undefined => {
+    const found = matchOf(op, params);
+    return found === undefined
+      ? undefined
+      : (targetOf(found.matched, new URL(from.origin), caller).targetHarness ?? null);
+  };
+
+  const invoke: V1Router["invoke"] = async (input) => {
+    const refused = (
+      status: number,
+      code: string,
+      reason: string,
+      message: string,
+    ): InvokeAnswer => ({ ok: false, status, code, reason, message });
+    try {
+      const op = OPERATION_BY_ID.get(input.operation);
+      if (op === undefined) return refused(404, "not_found", "no_operation", "not found");
+      const why = notARead(op);
+      if (why !== undefined) {
+        return refused(403, "forbidden", why, "Only an operation that reads is served here.");
+      }
+      const found = matchOf(op, input.params);
+      if (found === undefined) {
+        return refused(400, "invalid", "params", "This operation does not take those values.");
+      }
+      const { matched, segments } = found;
+      const url = new URL(input.origin ?? "http://127.0.0.1");
+      url.pathname = `/${segments.map(encodeURIComponent).join("/")}`;
+      for (const [name, value] of Object.entries(input.query ?? {})) {
+        url.searchParams.append(name, value);
+      }
+      // Nothing of the caller's own request is carried over but who they are.
+      const req = new Request(url.href, {
+        method: op.method,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      });
+      const view = deps.viewNow?.();
+      if (view === undefined) {
+        return refused(503, "unavailable", "no_view", "Home's access records cannot be read now.");
+      }
+      const { caller } = input;
+      const access = withoutPeople(requestAccessFor(caller, view));
+      return await withRequestAccess(access, async (): Promise<InvokeAnswer> => {
+        const target = targetOf(matched, url, caller);
+        const decided = authorizeRequest({
+          row: matched.row,
+          params: matched.params,
+          caller,
+          view,
+          ...target,
+        });
+        if (!decided.allow) {
+          const { status, code, reason, message } = decided.refusal;
+          return refused(status, code, reason, message);
+        }
+        const { onlyHarness } = input;
+        if (
+          onlyHarness !== undefined &&
+          target.targetHarness !== undefined &&
+          target.targetHarness !== onlyHarness
+        ) {
+          return refused(404, "not_found", "other_harness", "Nothing by that name is there.");
+        }
+        if (input.signal?.aborted === true) {
+          return refused(503, "unavailable", "stopped", "The read was stopped.");
+        }
+        const answer = await handlerOf(
+          op,
+          matched.params,
+        )(
+          contextOf({
+            req,
+            url,
+            op,
+            params: matched.params,
+            query: queryOf(op, url),
+            body: op.method === "GET" ? {} : checkedBody(op, input.body ?? {}),
+            access,
           }),
         );
-      }
-      deps.onWarn(
-        `hangar-server: unhandled API error: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return refuse(
-        new V1Error({
-          status: 500,
-          code: "internal",
-          reason: "internal",
-          message: "internal error",
-        }),
-      );
+        if ("stream" in answer) return refused(403, "forbidden", "streams", "That is a stream.");
+        const scrub =
+          answer.scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(answer.scrubDir);
+        const shown = withholdPeople(bodyFor(answer.body, access), () => false);
+        return {
+          ok: true,
+          status: answer.status,
+          body: maskDeep(readyForMask(shown, scrub), scrub),
+        };
+      });
+    } catch (err) {
+      const { status, code, reason, message } = errorOf(err).input;
+      const scrub = deps.fleetScrub();
+      return refused(status, String(code), reason ?? String(code), scrub(message));
     }
   };
 
@@ -526,7 +720,7 @@ export function createV1Router(
   const discoverAnonymous = (): Response =>
     exit(200, { protocol: PROTOCOL_ID, signIn: { methods: ["browser", "device"] } });
 
-  return { handle, targetOf, discoverAnonymous };
+  return { handle, targetOf, discoverAnonymous, invoke };
 }
 
 function codeForStatus(status: number): string {

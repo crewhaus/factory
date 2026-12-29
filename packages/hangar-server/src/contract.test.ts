@@ -1747,6 +1747,17 @@ function contractHarness(t: TestServer): string {
         surface: "daemon",
         createdAt: iso(NOW - DAY),
       },
+      {
+        id: "appr_00000000000000a3",
+        toolName: "Fetch",
+        inputHash: "h3",
+        input: { url: "https://example.invalid/private" },
+        runId: SEEDED_RUN,
+        sessionId: "sess_00000000000000aa",
+        surface: "daemon",
+        createdAt: iso(NOW - DAY),
+        sensitivity: "people",
+      },
     ],
     reviewQueue: [
       {
@@ -2411,6 +2422,14 @@ describe("UI route contract", () => {
       }>;
       expect(settled.find((a) => a.id === "appr_00000000000000a1")?.status).toBe("granted");
       expect(settled.find((a) => a.id === "appr_00000000000000a2")?.status).toBe("denied");
+      // A row whose input is withheld keeps every field the view reads (checked above).
+      expect(settled.find((a) => a.id === "appr_00000000000000a3")).toMatchObject({
+        status: "pending",
+        input: null,
+        inputHash: "",
+        inputWithheld: true,
+        hidden: ["people"],
+      });
 
       await drive(
         "adjudicateReview",

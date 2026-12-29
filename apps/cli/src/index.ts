@@ -24883,7 +24883,7 @@ switch (subcommand) {
     // bad arguments, routed through die() like `hangar`.
     try {
       const { runDaemonCommand } = await import("./daemon-cmd");
-      const out = await runDaemonCommand(rest);
+      const out = await runDaemonCommand(rest, { keychain: Bun.secrets });
       for (const line of out.lines) process.stdout.write(`${line}\n`);
       if (out.exitCode !== 0) process.exit(out.exitCode);
     } catch (err) {

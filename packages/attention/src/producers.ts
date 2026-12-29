@@ -261,6 +261,8 @@ const CLOSED_FIELDS: {
   body: "dropped",
   bodyWithheld: ({ item }) =>
     item.body !== undefined || item.bodyWithheld === true ? true : undefined,
+  // Said of a parked request alone.
+  hidden: "dropped",
   // Home withholds the item by this mark, so it is never lost on the way.
   sensitivity: ({ item }) => (item.sensitivity === "people" ? "people" : undefined),
   assignee: ({ item }) => (isId("prn", item.assignee) ? item.assignee : undefined),

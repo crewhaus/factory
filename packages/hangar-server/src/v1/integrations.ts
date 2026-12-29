@@ -3,7 +3,7 @@
  * spread line below and leaves the others alone.
  */
 import type { HomeAreaRuntime } from "./areas";
-import { GITHUB_HANDLERS } from "./github";
+import { GITHUB_CAPABILITIES, GITHUB_HANDLERS } from "./github";
 import { PLUGIN_HANDLERS } from "./plugins";
 
 export const HOME_INTEGRATIONS: HomeAreaRuntime = {
@@ -12,4 +12,5 @@ export const HOME_INTEGRATIONS: HomeAreaRuntime = {
     ...PLUGIN_HANDLERS,
     ...GITHUB_HANDLERS,
   },
+  capabilityProviders: GITHUB_CAPABILITIES,
 };

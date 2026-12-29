@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { HOME_MODULE } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
@@ -315,7 +315,7 @@ describe("Home's own reads", () => {
   let spendA: { id: string; dir: string };
   let spendB: { id: string; dir: string };
   let unpriced: { id: string; dir: string };
-  let opal: { principal: string; secret: string };
+  let opal: { principal: string; secret: string; grant: string };
 
   beforeAll(async () => {
     const { append } = await import("@crewhaus/control-records");
@@ -362,6 +362,49 @@ describe("Home's own reads", () => {
     }
     expect(counts["harnesses"]).toBe(3);
     expect(counts["waitingForBudget"]).toBe(0);
+  });
+
+  test("status, exports and receipts name Home's computer only to people who manage its settings", async () => {
+    // An owner of one harness, who does not manage Home's settings.
+    const hana = await reads.member("Hana", "owner", { scope: `harness:${spendA.id}` });
+    const archives = join(reads.t.hangarRoot, "exports", spendA.id);
+    mkdirSync(archives, { recursive: true });
+    writeFileSync(join(archives, "one.tar.gz"), "x");
+    const said = async (secret?: string) => {
+      const answers: Record<string, unknown>[] = [];
+      for (const [method, path] of [
+        ["GET", "/api/v1/home/status"],
+        ["GET", `/api/v1/harnesses/${spendA.id}/exports`],
+        ["GET", `/api/v1/harnesses/${spendA.id}/spec/export`],
+        // A receipt records the computer its command ran on.
+        ["POST", `/api/v1/harnesses/${spendA.id}/controls/pause`],
+        ["POST", `/api/v1/harnesses/${spendA.id}/controls/resume`],
+        ["GET", `/api/v1/harnesses/${spendA.id}/commands`],
+      ] as const) {
+        const res = await reads.call(method, path, {
+          ...(secret !== undefined ? { secret } : {}),
+          ...(method === "POST" ? { body: {} } : {}),
+        });
+        expect([path, res.status < 300]).toEqual([path, true]);
+        answers.push(res.body);
+      }
+      return answers;
+    };
+    const [status, list, spec, _paused, receipt, receipts] = await said(hana.secret);
+    expect(status?.["host"]).toEqual({
+      loopback: expect.any(Boolean),
+      reachedBy: expect.any(String),
+    });
+    expect(responseOf("home.status")?.safeParse(status).success).toBe(true);
+    expect(list?.["note"]).toStartWith("Saved on this Home's computer in ");
+    expect(spec?.["note"]).toStartWith("On this Home's computer the file is ");
+    for (const body of [receipt, receipts]) {
+      expect(JSON.stringify(body)).toContain('"host":"this Home\'s computer"');
+    }
+    expect(JSON.stringify([status, list, spec, receipt, receipts])).not.toContain(hostname());
+    const owner = await said();
+    expect(owner[0]?.["host"]).toHaveProperty("name", hostname());
+    for (const body of owner) expect(JSON.stringify(body)).toContain(hostname());
   });
 
   test("home.status counts only the harnesses the caller may read, and a harness waiting for budget", async () => {
@@ -433,7 +476,12 @@ describe("Home's own reads", () => {
     const members = res.body["members"] as Record<string, unknown>[];
     const named = members.find((m) => m["principal"] === opal.principal);
     expect(named?.["name"]).toBe("Opal");
-    expect(named?.["grants"]).toEqual([{ role: "operator", scope: "harness" }]);
+    // An owner is told which grant it is, for this harness's own and no other.
+    expect(named?.["grants"]).toEqual([{ id: opal.grant, role: "operator", scope: "harness" }]);
+    const owner = members.find((m) => m["principal"] === reads.owner);
+    for (const grant of owner?.["grants"] as Record<string, unknown>[]) {
+      expect(grant).not.toHaveProperty("id");
+    }
     expect(members.some((m) => m["principal"] === reads.owner)).toBe(true);
     expect(JSON.stringify(res.body)).not.toContain("subjectRef");
     const other = await reads.call("GET", `/api/v1/harnesses/${spendB.id}/access`);
@@ -447,5 +495,113 @@ describe("Home's own reads", () => {
     });
     expect(refused.status).toBe(403);
     expect((refused.body["error"] as Record<string, unknown>)["needs"]).toBe("h.access.view");
+    // A maintainer sees who works here, and no grant's id: only an owner removes one.
+    const mia = await reads.member("Mia", "maintainer", { scope: `harness:${spendA.id}` });
+    const maintained = await reads.call("GET", `/api/v1/harnesses/${spendA.id}/access`, {
+      secret: mia.secret,
+    });
+    expect(maintained.status).toBe(200);
+    expect(JSON.stringify(maintained.body)).toContain(opal.principal);
+    expect(JSON.stringify(maintained.body)).not.toContain("grt_");
+  });
+});
+
+describe("who is told the name of Home's computer", () => {
+  test("the receipt of an older route, sent again too, and of a refused command", async () => {
+    const hana = await home.member("Hana", "owner", { scope: `harness:${a.id}` });
+    const vic = await home.member("Vic", "viewer", { scope: `harness:${a.id}` });
+    const stop = `/api/h/${a.id}/proc/stop`;
+    const past = new Date(Date.now() - 1000).toISOString();
+    const until = new Date(Date.now() + 86_400_000).toISOString();
+    const late = await home.harness("late", {
+      approvals: [
+        {
+          id: "appr_00000000000000c1",
+          toolName: "SendMessage",
+          inputHash: "h",
+          input: {},
+          runId: "run_00000000000000a0",
+          sessionId: "sess_00000000000000aa",
+          surface: "daemon",
+          createdAt: past,
+          expiresAt: past,
+        },
+      ],
+    });
+    const defer = `/api/v1/decisions/${late.id}/decision/appr_00000000000000c1/defer`;
+    const lena = await home.member("Lena", "maintainer", { scope: `harness:${late.id}` });
+    const hostsTo = async (
+      secret: string | undefined,
+      method: string,
+      path: string,
+      body: unknown,
+    ): Promise<unknown[]> => {
+      const hosts: unknown[] = [];
+      const headers = { "idempotency-key": `host-${secret === undefined ? "owner" : "member"}` };
+      for (const again of [false, true]) {
+        const res = await home.call(method, path, {
+          body,
+          headers,
+          ...(secret !== undefined ? { secret } : {}),
+        });
+        expect([path, res.headers.get("idempotent-replayed")]).toEqual([
+          path,
+          again && res.status < 400 ? "true" : null,
+        ]);
+        const error = res.body["error"] as { details?: { receipt?: object } } | undefined;
+        const receipt = (error?.details?.receipt ?? res.body["receipt"]) as Record<string, unknown>;
+        hosts.push((receipt["executor"] as Record<string, unknown>)["host"]);
+        if (secret !== undefined) expect(JSON.stringify(res.body)).not.toContain(hostname());
+      }
+      return hosts;
+    };
+    for (const [secret, method, path, body] of [
+      [hana.secret, "POST", stop, {}],
+      [vic.secret, "PUT", "/api/notifications", { quietHours: null }],
+      [lena.secret, "POST", defer, { until, reason: "scheduled" }],
+    ] as const) {
+      expect([path, await hostsTo(secret, method, path, body)]).toEqual([
+        path,
+        Array(2).fill("this Home's computer"),
+      ]);
+      expect([path, await hostsTo(undefined, method, path, body)]).toEqual([
+        path,
+        Array(2).fill(hostname()),
+      ]);
+    }
+  });
+
+  test("a decision whose input names a machine reads the same to everyone who may decide it", async () => {
+    const input = {
+      action: "wipe",
+      executor: { host: "prod-db.example", pid: 7 },
+      receipt: { id: "x", executor: { host: "prod-db.example" } },
+    };
+    const target = await home.harness("wiper", {
+      approvals: [
+        {
+          id: "appr_00000000000000d1",
+          toolName: "Admin",
+          inputHash: "h",
+          input,
+          runId: "run_00000000000000a0",
+          sessionId: "sess_00000000000000aa",
+          surface: "daemon",
+          createdAt: new Date(Date.now() - 60_000).toISOString(),
+        },
+      ],
+    });
+    const mia = await home.member("Mia", "maintainer", { scope: `harness:${target.id}` });
+    const path = `/api/v1/decisions/${target.id}/decision/appr_00000000000000d1`;
+    const [owner, maintainer] = [
+      await home.call("GET", path),
+      await home.call("GET", path, { secret: mia.secret }),
+    ];
+    for (const res of [owner, maintainer]) {
+      expect(res.status).toBe(200);
+      const shown = JSON.stringify(res.body["input"]);
+      expect(shown.split("prod-db.example")).toHaveLength(3);
+    }
+    expect(maintainer.body["input"]).toEqual(owner.body["input"]);
   });
 });

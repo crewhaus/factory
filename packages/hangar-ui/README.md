@@ -418,6 +418,8 @@ and on a module nothing reaches.
 |---|---|
 | `assets/js/keys.js` | the app-level keyboard reducer: who owns ⌘K, Escape and `?` (HM-190) |
 | `assets/js/omnibox.js` | the ⌘K overlay — navigation rows are links, ACTION rows are proposals |
+| `assets/js/assistant/` | Home's assistant: `ask.js` says where "Ask about this" shows, `panel.js` is the conversation, `suggestion.js` one suggested action, `model.js` the words and what the tab keeps, for the person who wrote it |
+| `assets/js/ui/side.js` | one panel beside the page at a time: the inspector or the assistant |
 | `assets/js/notify.js` | the ONE notification poll: the evaluating GET, shared (HM-183) |
 | `assets/js/views/health.js` | the explained score, per harness and as the fleet board |
 | `assets/js/views/onboarding.js` | first boot: scan-root picker, demo mode, direct registration |
@@ -453,7 +455,9 @@ asset-hygiene suite pins the single caller.
 **The omnibox proposes; it never acts.** Enter on a navigation row goes
 somewhere. Enter on an ACTION row opens a confirm, showing the exact CLI
 command it will run, and only the four process verbs are executable at all —
-anything else the server proposes renders with a reason instead.
+anything else the server proposes renders with a reason instead. One row needs no
+confirm, because it does nothing: "Ask the assistant" opens the assistant with the words in
+its field, unsent, and offers them beside a question that is already being typed.
 
 **The score is never rendered alone.** Every deduction row is a link to the
 tab that fixes it; signals the server could not read are shown as unknowns

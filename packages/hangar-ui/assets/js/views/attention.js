@@ -56,6 +56,7 @@ import {
   sideLines,
   verdictOf,
 } from "./attention-acts.js";
+import { privateNotesWords } from "./decision-card.js";
 
 export { classWord, itemIdOf };
 
@@ -89,15 +90,29 @@ const GATE_WORDS = Object.freeze({
 });
 
 /** Why a merge gate did not pass, in words. */
-const GATE_REASON_WORDS = Object.freeze({
+export const GATE_REASON_WORDS = Object.freeze({
   checks_failed: "checks failed",
   checks_missing: "no checks ran",
-  protected_path: "it changes a protected path",
+  not_listed: "it changes a file that isn't on the rule's list",
+  protected_path: "it changes a file that always waits for a person",
+  test_or_setup: "it changes a test, a setup file or a file its checks use",
+  unusual_file:
+    "it changes a symbolic link, a submodule, or a file that isn't plain text or has an unusual name",
   review_required: "a review is required",
   over_limit: "it is too large",
   stale: "the base or the branch moved",
   no_evidence: "nothing to check it against",
 });
+
+/** A gate that kept a rule from merging, in words, with why and on which base. */
+function gateWords(gate, reason, base) {
+  const why = [
+    Object.hasOwn(GATE_REASON_WORDS, reason) ? GATE_REASON_WORDS[reason] : null,
+    base === "earlier" ? "on an earlier base" : null,
+  ].filter((part) => part !== null);
+  const said = GATE_WORDS[gate] ?? "a check did not pass";
+  return why.length === 0 ? said : `${said} (${why.join(", ")})`;
+}
 
 /** Why a rule paused, in words. */
 const SUSPEND_WORDS = Object.freeze({
@@ -189,8 +204,8 @@ export const ATTENTION_TEXT = Object.freeze({
       ? `A pull request in ${word(p.binding, "its repository")} is ready to merge`
       : `Pull request ${prWord(p.pr)} in ${word(p.binding, "its repository")} is ready to merge`,
   "why.merge-not-applied": (p) =>
-    `Not merged automatically: ${GATE_WORDS[p.gate] ?? "a check did not pass"}${
-      Object.hasOwn(GATE_REASON_WORDS, p.reason) ? ` (${GATE_REASON_WORDS[p.reason]})` : ""
+    `Not merged automatically: ${gateWords(p.gate, p.reason, p.base)}${
+      p.alsoGate !== undefined ? `, and ${gateWords(p.alsoGate, p.alsoReason, p.alsoBase)}` : ""
     }.`,
   "delegation-alert.rolled-back": (p) =>
     `The base's checks failed after the merge of pull request ${prWord(p.pr)}, so it was reverted. The merge rule is paused until its owner resumes it.`,
@@ -449,7 +464,11 @@ export function cardModel(item, ctx = {}) {
     choices: choiceModels(item, ctx.you),
     side: sideActs(item, ctx.you),
     hasBody: item !== null && typeof item === "object" && "body" in item,
-    bodyWithheld: item?.bodyWithheld === true,
+    withheld:
+      item?.bodyWithheld === true
+        ? (privateNotesWords(item.hidden, settled === null && item.kind === "permission") ??
+          "What it sent is hidden: you can't read this harness's content.")
+        : null,
   };
 }
 
@@ -708,12 +727,7 @@ function drawCard(item, ctx) {
             el("summary", { text: "What the harness sent (its own words)" }),
             el("pre", { class: "mono", text: JSON.stringify(item.body, null, 2) }),
           ])
-        : m.bodyWithheld
-          ? line(
-              "muted attention-withheld",
-              "What it sent is hidden: you can't read this harness's content.",
-            )
-          : null,
+        : line("muted attention-withheld", m.withheld),
       m.choices.length === 0
         ? null
         : el(
@@ -730,6 +744,7 @@ function drawCard(item, ctx) {
           ref: m.ref,
           label: m.title,
           operation: { id: "attention.get", params: { ref: m.ref } },
+          harness: onlyHarnessOf(item),
         }),
       ]),
       discussion(item, {
@@ -748,6 +763,13 @@ function drawCard(item, ctx) {
       ]),
     ],
   );
+}
+
+/** The one harness an item is about, or null for none or several. */
+function onlyHarnessOf(item) {
+  const several = Array.isArray(item.harnesses) ? item.harnesses : [];
+  const named = new Set([...several, ...(typeof item.harness === "string" ? [item.harness] : [])]);
+  return named.size === 1 ? [...named][0] : null;
 }
 
 /** The bands and their cards; `j`/`k` move between cards while focus is inside. */
