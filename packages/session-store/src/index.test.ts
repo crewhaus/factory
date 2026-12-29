@@ -5,13 +5,23 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { summaryRunsOf } from "@crewhaus/control-records";
 import { TenancyError, buildTenant, withTenant } from "@crewhaus/tenancy";
-import { createSessionStore, evictExpiredSessions, summarizeSession } from "./index";
+import {
+  SUMMARY_RUNS_MAX,
+  createSessionStore,
+  evictExpiredSessions,
+  isSessionTarget,
+  summarizeSession,
+  summarizeSessionIntoIndex,
+  touchedAmong,
+} from "./index";
 
 // Snapshot the genuine node:fs/promises implementation ONCE, before any test
 // installs a mock. Bun's `mock.module` mutates the live module namespace in
@@ -570,6 +580,239 @@ describe("summarizeSession (#57)", () => {
     expect(s.turnCount).toBe(1);
     expect(s.hadError).toBe(true);
   });
+
+  describe("the runs of the conversation", () => {
+    const now = () => new Date("2026-07-02T00:00:00.000Z");
+    const run = (n: number) => `run_${n.toString(16).padStart(16, "0")}`;
+    const stamp = (payload: unknown) => ({ kind: "run_stamp", payload });
+    const runsOf = (...stamps: readonly unknown[]) =>
+      summarizeSession("sess_00000000000000a2", stamps.map(stamp), { now }).runs;
+
+    test("a log with no stamp gives a summary with no word of them", () => {
+      const events = [
+        { kind: "user_message", payload: { content: "hello" } },
+        { kind: "assistant_message", payload: { content: [{ type: "text", text: "Hi." }] } },
+      ];
+      expect(JSON.stringify(summarizeSession("sess_00000000000000a2", events, { now }))).toBe(
+        '{"schemaVersion":1,"sessionId":"sess_00000000000000a2","turnCount":1,"toolsUsed":[],"ratings":{"positive":0,"negative":0},"outcome":"Hi.","keyFacts":["Hi."],"hadError":false,"summarizedAt":"2026-07-02T00:00:00.000Z"}',
+      );
+    });
+
+    test("each run once with each start its stamps name, in the log's order", () => {
+      expect(
+        runsOf(
+          { run: run(1), parent: run(9) },
+          { run: run(2) },
+          { run: run(1), parent: run(9) },
+          { run: run(2) },
+          { run: run(1), parent: run(8) },
+        ),
+      ).toEqual([
+        { run: run(1), parent: run(9) },
+        { run: run(2) },
+        { run: run(1), parent: run(8) },
+      ]);
+    });
+
+    test("a stamp that names no run is left out, and a start that is no run's id is one that can't be told", () => {
+      expect(runsOf({ run: "nope" }, { run: 7 }, null, {})).toBeUndefined();
+      expect(
+        runsOf({ run: run(1), parent: "nope" }, { run: run(2), parent: null }, { run: run(3) }),
+      ).toEqual([{ run: run(1), parent: "" }, { run: run(2), parent: "" }, { run: run(3) }]);
+    });
+
+    test("the newest of those that name no start are kept, and every one that does", () => {
+      const many = Array.from({ length: 300 }, (_, n) => ({ run: run(n + 1) }));
+      const kept = runsOf({ run: run(900), parent: run(901) }, ...many) ?? [];
+      expect(kept).toHaveLength(SUMMARY_RUNS_MAX + 1);
+      expect(kept[0]).toEqual({ run: run(900), parent: run(901) });
+      expect(kept.slice(1)).toEqual(many.slice(-SUMMARY_RUNS_MAX));
+    });
+
+    test("a stamp of the log that can't be read is said, and nothing else that can't be", () => {
+      const rootDir = newTempRoot();
+      const line = (payload: unknown, kind = "run_stamp") => JSON.stringify({ kind, payload });
+      const said = `${line({ content: "hello" }, "user_message")}\n`;
+      const torn = line({ run: run(1), parent: run(9) }).slice(0, -4);
+      const id = "sess_00000000000000a2";
+      const summarized = (text: string) => {
+        writeFileSync(join(rootDir, `${id}.jsonl`), text);
+        const index = join(rootDir, "sessions-index");
+        const log = join(rootDir, `${id}.jsonl`);
+        const summary = summarizeSessionIntoIndex(id, log, index, now);
+        expect(JSON.parse(readFileSync(join(index, `${id}.json`), "utf8"))).toEqual(
+          JSON.parse(JSON.stringify(summary)),
+        );
+        return summary;
+      };
+      const plain = JSON.stringify(summarized(said));
+      expect(plain).not.toContain('"runs"');
+      const lost = summarized(`${torn}\n${said}`);
+      expect(lost?.runs).toEqual([{ run: "" }]);
+      expect(summaryRunsOf(lost).whole).toBe(false);
+      const both = summarized(`${line({ run: run(2) })}\n${torn}\n${said}`);
+      expect(both?.runs).toEqual([{ run: run(2) }, { run: "" }]);
+      // Another line that can't be read, and a last one never ended, say nothing of a run.
+      for (const text of [`${said}{"kind":"assist\n`, `${said}${torn}`]) {
+        rmSync(join(rootDir, "sessions-index"), { recursive: true });
+        expect(JSON.stringify(summarized(text))).toBe(plain);
+      }
+    });
+
+    describe("a session summarized again", () => {
+      const id = "sess_00000000000000a2";
+      const line = (kind: string, payload: unknown) => `${JSON.stringify({ kind, payload })}\n`;
+      const said = line("user_message", { content: "hello" });
+      const stamps = (...runs: readonly unknown[]) =>
+        runs.map((each) => line("run_stamp", each)).join("");
+      /** Its runs after its log said each of `texts` in turn, `between` run before the last. */
+      const runsAfter = (texts: readonly string[], between?: (index: string) => void) => {
+        const rootDir = newTempRoot();
+        const [log, index] = [join(rootDir, `${id}.jsonl`), join(rootDir, "sessions-index")];
+        let runs: unknown;
+        for (const [i, text] of texts.entries()) {
+          if (i === texts.length - 1) between?.(join(index, `${id}.json`));
+          writeFileSync(log, text);
+          runs = summarizeSessionIntoIndex(id, log, index, now)?.runs;
+        }
+        return runs;
+      };
+      const child = { run: run(1), parent: run(9) };
+
+      test("keeps the runs its summary named, whatever a log begun again says", () => {
+        const rating = line("user_feedback", { rating: { thumbs: "up" } });
+        expect(runsAfter([stamps(child), rating])).toEqual([child]);
+        expect(runsAfter([stamps(child), stamps({ run: run(2) })])).toEqual([
+          child,
+          { run: run(2) },
+        ]);
+        // The same log with more in it gives what it gives by itself.
+        const more = stamps(child, { run: run(2) }, { run: run(1), parent: run(8) });
+        expect(runsAfter([stamps(child), more])).toEqual(runsAfter([more]));
+        const many = Array.from({ length: 300 }, (_, n) => ({ run: run(n + 1) }));
+        expect(runsAfter([stamps(...many.slice(0, 290)), stamps(...many)])).toEqual(
+          many.slice(-SUMMARY_RUNS_MAX),
+        );
+      });
+
+      test("says so when what its summary named can't be read whole", () => {
+        const planted = (value: string) => (path: string) => writeFileSync(path, value);
+        const lost = { run: "" };
+        expect(runsAfter([said, said], planted("{"))).toEqual([lost]);
+        expect(runsAfter([said, said], planted('{"runs":"x"}'))).toEqual([lost]);
+        const partly = planted(JSON.stringify({ runs: [child, lost] }));
+        expect(runsAfter([said, said], partly)).toEqual([child, lost]);
+        expect(runsAfter([said, stamps({ run: run(2) })], partly)).toEqual([
+          child,
+          { run: run(2) },
+          lost,
+        ]);
+        const long = (path: string) => truncateSync(path, 1024 * 1024 + 1);
+        expect(runsAfter([said, said], long)).toEqual([lost]);
+        expect(runsAfter([said, said], rmSync)).toBeUndefined();
+        expect(runsAfter([said, said], planted('{"outcome":"x"}'))).toBeUndefined();
+      });
+    });
+  });
+
+  describe("which conversations count as one that used notes", () => {
+    const run = (n: number) => `run_${n.toString(16).padStart(16, "0")}`;
+    const [USED, NOTED] = ["sess_00000000000000a1", run(1)];
+    const touched = { has: (id: string) => id === USED, ran: (id: string) => id === NOTED };
+    type Said = readonly [string, ...unknown[]];
+    /** The names of those that count, of summaries each named and with these runs. */
+    const counted = (...all: readonly Said[]): string[] => {
+      const saved = all.map(([name, ...runs]) => ({
+        sessions: name.split("+"),
+        summary: runs[0] === null ? undefined : { runs },
+      }));
+      const among = touchedAmong(touched, saved);
+      return saved.flatMap((each) => (among.has(each) ? [each.sessions.join("+")] : []));
+    };
+    const by = (n: number, parent?: number | string) => ({
+      run: run(n),
+      ...(parent !== undefined
+        ? { parent: typeof parent === "number" ? run(parent) : parent }
+        : {}),
+    });
+
+    test("it, one its run is in, and what each started, over any number of steps", () => {
+      expect(
+        counted(
+          // The last link first, and two runs that name each other.
+          ["fifth", by(5, 4)],
+          ["fourth", by(4, 3), by(3, 4)],
+          ["second", by(2, 1)],
+          ["third", by(3, 2)],
+          [USED, by(6)],
+          ["of the first", by(7, 6)],
+          ["carried on", by(1)],
+          // What started one that counts is none, nor is another it started.
+          ["the starter", by(10)],
+          ["used by name", by(1, 10)],
+          ["beside it", by(11, 10)],
+          ["alone", by(12)],
+        ),
+      ).toEqual([
+        "fifth",
+        "fourth",
+        "second",
+        "third",
+        USED,
+        "of the first",
+        "carried on",
+        "used by name",
+      ]);
+    });
+
+    test("one run of it is enough: what its other runs started counts too", () => {
+      const others: readonly Said[] = [
+        ["plain", by(20)],
+        ["of the other", by(4, 3)],
+        ["of that one", by(5, 4)],
+        ["of plain", by(21, 20)],
+      ];
+      const all = ["of the other", "of that one"];
+      // Started by a run that used notes, holding one, and with a start that can't be told.
+      expect(counted(["two", by(2, 1), by(3, 20)], ...others)).toEqual(["two", ...all]);
+      expect(counted(["two", by(1), by(3)], ...others)).toEqual(["two", ...all]);
+      expect(counted(["two", by(2, ""), by(3)], ...others)).toEqual(["two", ...all]);
+      expect(counted(["two", by(2, "fedrun_abc1"), by(3)], ...others)).toEqual(["two", ...all]);
+      // Two summaries of one conversation, and two that hold one run.
+      expect(counted(["two", by(2, 1)], ["two", by(3)], ...others)).toEqual(["two", "two", ...all]);
+      expect(counted(["two", by(2, 1), by(6)], ["again", by(6), by(3)], ...others)).toEqual([
+        "two",
+        "again",
+        ...all,
+      ]);
+      expect(counted([`file+${USED}`], ["file", by(3)], ...others)).toEqual([
+        `file+${USED}`,
+        "file",
+        ...all,
+      ]);
+      expect(counted(["two", by(2, 20), by(3)], ...others)).toEqual([]);
+    });
+
+    test("beside one that can't be read, so does one started by a run that none has", () => {
+      const others: readonly Said[] = [
+        ["unplaced", by(4, 3)],
+        ["plain", by(20)],
+        ["of plain", by(21, 20)],
+      ];
+      expect(counted(["whole", by(2)], ...others)).toEqual([]);
+      expect(counted(["torn", by(20), { run: "" }], ["of its run", by(5, 20)])).toEqual([
+        "torn",
+        "of its run",
+      ]);
+      expect(counted(["torn", { run: "" }], ...others)).toEqual(["torn", "unplaced"]);
+      expect(counted(["not there", null], ...others)).toEqual(["not there", "unplaced"]);
+    });
+  });
+});
+
+test("the kinds of session are a closed list", () => {
+  expect(["cli", "channel", "subagent", "init"].every(isSessionTarget)).toBe(true);
+  expect(["", "Channel", "a talk", undefined, 1].some(isSessionTarget)).toBe(false);
 });
 
 describe("evictExpiredSessions onBeforeEvict hook (#57)", () => {

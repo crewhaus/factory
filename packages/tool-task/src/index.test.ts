@@ -267,6 +267,26 @@ describe("createTaskTool — execute round-trip", () => {
     }
   });
 
+  test("a sub-agent that was stopped gives an error, not a result", async () => {
+    const root = newTempDir();
+    try {
+      const said = "[sub-agent error] stopped before it was done";
+      const spawn: SpawnSubAgentFn = async () => ({
+        finalMessage: said,
+        transcript: [],
+        toolCalls: [],
+        usage: { input_tokens: 0, output_tokens: 0 },
+        stopped: true,
+      });
+      const { bridge, close } = await makeBridge(root, spawn, [makeReadTool()]);
+      const call = createTaskTool({}).execute({ description: "x", prompt: "y" }, { bridge });
+      await expect(call).rejects.toThrow(said);
+      await close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a def.tools entry in the pre-0.7.1 <server>__<tool> spelling still names the MCP tool", async () => {
     const root = newTempDir();
     try {

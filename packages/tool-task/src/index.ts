@@ -919,6 +919,9 @@ export function createTaskTool(opts: CreateTaskToolOptions = {}): RegisteredTool
         // continues; the parent model decides what to do next.
         throw new SubAgentFailedError(result.failure);
       }
+      // Thrown, so the result is an is_error one: what a stopped child had said
+      // by then is not its answer.
+      if (result.stopped === true) throw new CrewhausError("tool", result.finalMessage);
 
       return result.finalMessage;
     },

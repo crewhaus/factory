@@ -1359,6 +1359,68 @@ these on: they reach every harness that uses what each one names.
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
 
+- **A sub-agent's conversation whose transcript is gone is shown only to whom
+  the run that started it is released.** A saved session summary names the runs
+  of its conversation, each with the run that started it (`runs`), and Home's
+  sessions list, session page, inspections, proofs and `inspect/raw` go by
+  them once the transcript is gone, for a customer's conversation as for the
+  harness's own. A summary saved by an earlier release names none, since no run
+  could read a person's notes then, and is decided by the runs Home knows.
+  Session recall and the knowledge index leave out the summary of a
+  conversation that used private profile notes, and of each one its runs
+  started, over any number of steps. There, as in Home, it is the conversation
+  that is kept: when a run of one was started by such a run, so is what its
+  other runs started. Where a conversation did use such notes, they also leave
+  out one that names a starter which can't be told, or whose record of its runs
+  can't be read; when which did can't be told, session recall brings back none.
+
+- **The ratings browser and the list of mined cases show text only to a caller
+  who may read the conversation it is from.** `GET /api/h/:id/feedback` serves
+  a comment or a correction, with who wrote it, and
+  `GET /api/h/:id/data/quarantine` what a case quotes, to a caller with
+  `h.read.content` whom that conversation is not kept from. Every row, score
+  and count stays, and `hidden` says why a text is left out. `inspect/raw`
+  opens a `.jsonl` file of `.crewhaus/feedback/` or
+  `.crewhaus/datasets/_quarantine/` for a caller who gets the text of every
+  record in it. Where something is kept from the caller, so are words quoted
+  from a conversation when nothing left says which runs were in it or what
+  started it, in these lists, in `GET /api/review` and in the attention list; a
+  summary saved by an earlier release doesn't say. With or without people
+  records, for as long as Home has not caught up with a harness's run records,
+  what is quoted from a conversation they name is left out too. When it could
+  not be told whether a conversation used such notes, both lists say so in
+  their note and with `unsure`. An
+  article's older version that was written with private profile notes is not
+  listed, nor, where a conversation used such notes, one that can't be read for
+  who wrote it.
+
+- **The sessions list carries summary text and channel peer names only for
+  callers who may read conversation content.** `GET /api/h/:id/sessions` stays
+  open to `h.read`; without `h.read.content` a saved summary is its counts, a
+  channel conversation has no name or model, and the row says
+  `hidden: ["content"]`. A conversation kept from the caller keeps its id,
+  times and counts and says `hidden: ["people"]`. Search follows the list. An
+  execution's row in the run list, the run detail, its feed, the process view
+  and the dev and MCP server panels leaves out which conversation it ran when
+  that conversation, or what the execution printed, is kept from the caller.
+  With or without people records, for as long as Home has not caught up with a
+  harness's run records, a conversation they name has no name or model in the
+  sessions list, whose note says why, and no execution's row names its
+  conversation. The note also says so when a row is kept back because what
+  started its conversation could not be told.
+
+- **A delegated merge never changes what judges it.** With
+  `permissions.delegation.merge` set, a pull request waits for a person when it
+  changes a file or directory a check's words select (in any spelling its
+  runner accepts, including a filter such as `bun test tests/holdout`), the
+  files that define how a check runs (such as `package.json`, a lockfile,
+  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
+  scripts and files they name, a top-level module Python would import ahead
+  of its own, a symbolic link, or a protected path in any spelling a
+  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
+  merge result of their own. A held-out check run by a program Home does not
+  know needs the files that define it listed in `protected_paths`.
+
 - **A request from a conversation that used private notes is shown without its
   input, and can still be decided.** It is marked when it is parked, and so is
   one of a run that holds what was read from a person's records, or where that
@@ -1499,6 +1561,23 @@ these on: they reach every harness that uses what each one names.
 - **A tool of your own that calls `openForReadFd` of `@crewhaus/tool-safety/fs`
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
   a larger file is refused. Give `"in-parts"` when it reads a part at a time.
+
+- **A question in the terminal shows the whole call.** When an interactive run
+  asks whether a tool may run, the question shows all of the call, with control
+  and invisible characters as escapes. A call longer than a hundred rows says how
+  much is not shown and runs only after the whole word `yes`; the fields a tool
+  declares for permission rules (a command, a path) are shown whole, however long
+  they are. What the agent writes meanwhile appears after the answer. Compile an
+  interactive harness again to pick this up.
+
+- **A stop reaches what is running.** When a turn is stopped, by Ctrl-C in the
+  terminal, by its time limit (`limits.turn_timeout_ms`), by the run's
+  (`limits.deadline_ms`) or, with streaming on, by a model call's
+  (`limits.model_call_timeout_ms`), a tool that is working is told to stop, and
+  so is a sub-agent, and no further call of that turn runs. A sub-agent that was
+  stopped is reported to the agent as an error. An open question in the terminal
+  counts as answered no, and a second Ctrl-C ends the run. Compile a harness
+  again to pick this up.
 
 - **`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus reserves for
   itself, in any letter case.** These are the names it sets for the commands it

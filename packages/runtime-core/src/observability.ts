@@ -60,6 +60,7 @@ import {
   type SloTargets,
   attachSloMonitor,
 } from "./slo-monitor";
+import { writeToTerminal } from "./spinner";
 
 export type AttachedSubscribers = {
   printer: AttachedPrinter | undefined;
@@ -300,7 +301,7 @@ export async function attachDefaultSubscribers(
   if (costInlineEnabled) {
     const handler = (event: TraceEvent): void => {
       if (event.kind !== "cost_accrual") return;
-      process.stdout.write(`${formatCostInlineLine(event as CostAccrualEvent)}\n`);
+      writeToTerminal(`${formatCostInlineLine(event as CostAccrualEvent)}\n`);
     };
     costInlineUnsubscribe = bus.subscribe(handler);
   }

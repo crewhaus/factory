@@ -9,6 +9,7 @@ import { compile, lowerWithWarnings } from "@crewhaus/compiler";
 import { bundleDigest, specRevision } from "@crewhaus/ir/policy";
 import { parseSpec } from "@crewhaus/spec";
 import { ABSENT_CORPUS } from "../../compiler/src/absent-corpus";
+import { REPOSITORIES_CORPUS } from "../../compiler/src/repositories-corpus";
 import { buildBundlePackageJson, collectCrewhausDeps } from "./bundle-stamp";
 import { emitCfWorkerBundle } from "./cf-worker-emit";
 import { compileDraft } from "./compile-draft";
@@ -70,6 +71,17 @@ describe("compileDraft", () => {
     expect(bare.files.some((f) => f.path === "README.md")).toBe(false);
     const other = await compileDraft(`${text}# a comment\n`, { compiledWith: VERSION });
     expect(other.stamp.specHash).not.toBe(bare.stamp.specHash);
+  });
+
+  test("the revision a bundle's repositories are bound with is its stamp's, line endings aside", async () => {
+    const text = REPOSITORIES_CORPUS["cli-repositories"] as string;
+    for (const yaml of [text, text.replaceAll("\n", "\r\n"), `${text}# edited\n`]) {
+      const draft = await compileDraft(yaml, { compiledWith: VERSION });
+      const code = draft.files.map((f) => f.content).join("\n");
+      const [, bound] = /bindWorkspaceRepositories\(.*"specHash":"([^"]+)"\}\);/.exec(code) ?? [];
+      expect(bound).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(bound).toBe(draft.stamp.specHash);
+    }
   });
 
   test("a spec the compiler refuses throws the compiler's error", async () => {

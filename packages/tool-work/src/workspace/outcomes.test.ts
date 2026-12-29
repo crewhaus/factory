@@ -33,7 +33,7 @@ async function delivered() {
   b.write(opened.worktree, "src/dates.ts", "export const parse = 2;\n");
   const done = await b.publish(engine, wi);
   if (!done.ok || done.pr === undefined) throw new Error(JSON.stringify(done));
-  const deps: SyncDeps = { now, env: b.env };
+  const deps: SyncDeps = { now, env: b.env, bindings: b.bindings };
   return {
     b,
     now,
@@ -62,7 +62,8 @@ async function delivered() {
     },
     lines: () => readLedgerLines(outcomesLedger(b.dir)).lines,
     store: openWorkStore(b.dir, { now }),
-    apply: (id: string, payload: unknown) => applyPullEvent(b.dir, id, payload, { now }),
+    apply: (id: string, payload: unknown) =>
+      applyPullEvent(b.dir, id, payload, { now, bindings: b.bindings }),
   };
 }
 
@@ -95,7 +96,8 @@ describe("the pull request tracker", () => {
     async () => {
       const t = await delivered();
       const { hangarRoot, remove } = await connectApp(t.b, "variable");
-      const sync = () => syncOutcomes(t.b.dir, { now: t.now, env: t.b.env, hangarRoot });
+      const sync = () =>
+        syncOutcomes(t.b.dir, { now: t.now, env: t.b.env, bindings: t.b.bindings, hangarRoot });
       expect(await sync()).toMatchObject({ checked: 1, wrote: 1 });
       await remove();
       t.later();

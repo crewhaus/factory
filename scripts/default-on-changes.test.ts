@@ -220,7 +220,13 @@ import {
 } from "../packages/preflight/src/index";
 import { openScoreboard } from "../packages/routing-store/src/index";
 import { createRunContext, tagContent } from "../packages/run-context/src/index";
+import {
+  QUESTION_ROWS,
+  approvalQuestion,
+  approves,
+} from "../packages/runtime-core/src/approval-question";
 import { requiredClassFor } from "../packages/runtime-core/src/decision-binding";
+import { createCliOutput } from "../packages/runtime-core/src/spinner";
 import {
   MEMORY_FLOOR_TARGETS,
   credentialFileRoots,
@@ -3432,7 +3438,7 @@ describe("the release notes name what guarded spec writes change for every harne
     const run = functionBody(read("apps/cli/src/index.ts"), "async function runRun(");
     const disclose = run.indexOf("discloseSurfaceChange(absSpec, yamlText);");
     expect(disclose).toBeGreaterThan(-1);
-    expect(run.indexOf("runRunCli(args, ir, specPath)")).toBeGreaterThan(disclose);
+    expect(run.indexOf("runRunCli(args, ir, specPath, specHash)")).toBeGreaterThan(disclose);
     expect(run.indexOf("runRunBrowser(args, ir, ")).toBeGreaterThan(disclose);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-disclose-")));
     try {
@@ -4478,7 +4484,9 @@ describe("the release notes name what the decision service changes for every har
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
     expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
+    expect(cli).toMatch(
+      /await buildServeRuntime\(\s*args,\s*cliIr,\s*runSpecDirOf\(absSpec\),\s*absSpec,\s*specRevision\(yamlText\),?\s*\);/,
+    );
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");
@@ -9300,6 +9308,69 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a saved summary says who started its conversation, and a bullet names who is shown it", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { summarizeSession, touchedSummaries } = await import(
+      "../packages/session-store/src/index"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-summary-")));
+    try {
+      const child = "sess_00000000000000b2";
+      const [run, parent] = [mintRunId(), mintRunId()];
+      const summary = summarizeSession(child, [{ kind: "run_stamp", payload: { run, parent } }]);
+      expect(summary.runs).toEqual([{ run, parent }]);
+      const summaries = join(dir, "sessions-index");
+      mkdirSync(summaries);
+      writeFileSync(join(summaries, `${child}.json`), JSON.stringify(summary));
+      const found = runStartersIn(join(dir, "sessions"), { summaries });
+      expect(found.starts.get(run)).toEqual([{ run: parent, session: child }]);
+      const sessions = join(dir, "sessions");
+      const [started, unsaid] = [mintRunId(), mintRunId()];
+      const saved = [
+        { sessions: [child], summary },
+        // Its sub-agent, and one whose starter can't be told.
+        { sessions: ["sess_00000000000000b3"], summary: { runs: [{ run: started, parent: run }] } },
+        { sessions: ["sess_00000000000000b4"], summary: { runs: [{ run: unsaid, parent: "" }] } },
+        { sessions: ["sess_00000000000000b5"], summary: { runs: [{ run: mintRunId() }] } },
+      ];
+      const leftOut = () => {
+        const read = touchedSummaries(summaries, sessions, saved);
+        return saved.map((each) => read.leftOut(each));
+      };
+      expect(leftOut()).toEqual([false, false, false, false]);
+      const people = join(dir, "run", "control", "people");
+      mkdirSync(people, { recursive: true });
+      const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000b1" };
+      writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify({ ...row, run: parent })}\n`);
+      expect(leftOut()).toEqual([true, true, true, false]);
+      // One run of a conversation is enough: what its other runs started is left out too.
+      const [other, next] = [mintRunId(), mintRunId()];
+      saved.push(
+        { sessions: [child], summary: { runs: [{ run: other }] } },
+        { sessions: ["sess_00000000000000b6"], summary: { runs: [{ run: next, parent: other }] } },
+        { sessions: ["sess_00000000000000b7"], summary: { runs: "x" } },
+      );
+      expect(leftOut()).toEqual([true, true, true, false, true, true, true]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("whose transcript is gone is shown only to whom").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "(`runs`)",
+      "A summary saved by an earlier release names none",
+      "is decided by the runs Home knows",
+      "Session recall and the knowledge index leave out",
+      "over any number of steps",
+      "names a starter which can't be told",
+      "it is the conversation that is kept",
+      "whose record of its runs can't be read",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
     const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
     const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
@@ -9366,6 +9437,170 @@ describe("the release notes name where a run's people mark decides what Home ser
       "once it is compiled again",
     ]) {
       expect(bullet).toContain(word);
+    }
+  });
+
+  test("the lists leave out the words of a conversation kept from the caller, and two bullets name them", async () => {
+    const { append, runsLedger } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { feedback } = await import("../packages/hangar-server/src/feedback-ops");
+    const { sessionsListed } = await import("../packages/hangar-server/src/people-marks");
+    const { listSessions } = await import("../packages/hangar-server/src/sessions");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-lists-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const now = () => Date.parse(at);
+      const hrn = "hrn_0000000000000001";
+      const [marked, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"] as const;
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      const ratingOf = (session: string, i: number) => ({
+        schemaVersion: 1,
+        id: `fb_${i}`,
+        sessionId: session,
+        turnNumber: 1,
+        modality: "binary",
+        rating: { thumbs: "up" },
+        comment: "what they said",
+        source: "cli",
+        ts: at,
+      });
+      type Rated = {
+        readonly items: { sessionId: string; comment: string; hidden?: unknown }[];
+        readonly note: string | null;
+        readonly unsure: boolean;
+      };
+      /** The ratings browser of a harness that holds these, for one who may read content or not. */
+      const rated = (harnessDir: string, records: readonly unknown[], allow: boolean): Rated => {
+        const ratings = join(harnessDir, ".crewhaus", "feedback");
+        mkdirSync(ratings, { recursive: true });
+        writeFileSync(
+          join(ratings, "web.jsonl"),
+          records.map((each) => `${JSON.stringify(each)}\n`).join(""),
+        );
+        return feedback({
+          entry: { id: hrn, specName: "x" },
+          harnessDir,
+          hangarRoot: join(dir, "home"),
+          now,
+          contain: (segments: readonly string[]) => join(harnessDir, ...segments),
+          authorize: () => ({ allow }),
+        } as never) as unknown as Rated;
+      };
+      const lines = [marked, plain].map((session, i) => {
+        const run = mintRunId();
+        const start = { id: run, state: "running", at, trigger: { kind: "api" }, session };
+        const people = i === 0 ? { peopleProjection: [person] } : {};
+        expect(append(runsLedger(dir), { ...start, ...people }).ok).toBe(true);
+        const stamp = { kind: "run_stamp", payload: { run } };
+        writeFileSync(join(sessions, `${session}.jsonl`), `${JSON.stringify(stamp)}\n`);
+        const record = { name: "a peer", target: i === 0 ? "cli" : "channel", updatedAt: at };
+        writeFileSync(join(sessions, `${session}.json`), JSON.stringify(record));
+        return ratingOf(session, i);
+      });
+      const asked = (allow: boolean) =>
+        rated(dir, lines, allow)
+          .items.map((item) => [item.sessionId, item.comment, item.hidden])
+          .sort();
+      expect(asked(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "what they said", undefined],
+      ]);
+      expect(asked(false)).toEqual([
+        [marked, "", ["content"]],
+        [plain, "", ["content"]],
+      ]);
+      const deps = { hangarRoot: join(dir, "home"), now };
+      const rows = (content: boolean) =>
+        sessionsListed(deps, undefined, hrn, dir, listSessions(dir, now()), { content })
+          .sessions.map((each) => [each.id, "name" in each ? each.name : null, each.hidden])
+          .sort();
+      expect(rows(false)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "", ["content"]],
+      ]);
+      expect(rows(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "a peer", undefined],
+      ]);
+      // More run rows than one read takes, on a harness with no people records: Home is behind.
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { peopleMarksOf, runRowsShown } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const bare = mkdtempSync(join(dir, "bare-"));
+      const [run, execution] = [mintRunId(), "run_00000000000000d1"];
+      const start = { id: run, state: "running", at, trigger: { kind: "api" }, session: plain };
+      expect(append(runsLedger(bare), { ...start, execution }).ok).toBe(true);
+      const folder = join(bare, ".crewhaus", "sessions");
+      mkdirSync(folder, { recursive: true });
+      const record = { name: "a talk", target: "cli", updatedAt: at };
+      writeFileSync(join(folder, `${plain}.json`), JSON.stringify(record));
+      const stamp = { kind: "run_stamp", payload: { run } };
+      writeFileSync(join(folder, `${plain}.jsonl`), `${JSON.stringify(stamp)}\n`);
+      const served = () => {
+        const list = sessionsListed(deps, undefined, hrn, bare, listSessions(bare, now()), {
+          content: true,
+        });
+        const kind = "interactive" as const;
+        const more = { argv: ["crewhaus", "run"], startedAt: at, logFile: "logs/x.log" };
+        const rowOf = { runId: execution, kind, sessionId: plain, ...more };
+        const [shown] = runRowsShown([rowOf], peopleMarksOf(deps, undefined, hrn, bare));
+        const [first] = list.sessions;
+        return [first && "name" in first ? first.name : null, list.note === null, shown?.sessionId];
+      };
+      expect(served()).toEqual(["a talk", true, plain]);
+      const open = rated(bare, [ratingOf(plain, 0)], true);
+      expect(open.items.map((item) => [item.comment, item.hidden])).toEqual([
+        ["what they said", undefined],
+      ]);
+      expect([open.unsure, open.note]).toEqual([false, null]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(bare, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual(["", false, undefined]);
+      const kept = rated(bare, [ratingOf(plain, 0)], true);
+      expect(kept.items.map((item) => [item.comment, item.hidden])).toEqual([["", ["people"]]]);
+      expect([kept.unsure, kept.note === null]).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    for (const [headline, words] of [
+      [
+        "The ratings browser and the list of mined cases show text only",
+        [
+          "`h.read.content`",
+          "`GET /api/h/:id/feedback`",
+          "`GET /api/h/:id/data/quarantine`",
+          "`.crewhaus/feedback/`",
+          "`.crewhaus/datasets/_quarantine/`",
+          "Every row, score and count stays",
+          "with who wrote it",
+          "when nothing left says which runs were in it or what started it",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+          "in their note and with `unsure`",
+          "older version that was written with private profile notes is not listed",
+        ],
+      ],
+      [
+        "The sessions list carries summary text and channel peer names only",
+        [
+          "`h.read.content`",
+          '`hidden: ["content"]`',
+          '`hidden: ["people"]`',
+          "Search follows the list",
+          "leaves out which conversation it ran",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+        ],
+      ],
+    ] as const) {
+      const bullet = bulletFor(headline).replace(/\s+/g, " ");
+      expect([headline, bullet !== ""]).toEqual([headline, true]);
+      for (const word of words) expect(bullet).toContain(word);
     }
   });
 
@@ -10176,6 +10411,85 @@ describe("the release notes say incident and budget notices go when the number r
     for (const named of [
       "open incidents and the tenth of a budget that is spent are told when they rise",
       "a fall sends nothing",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("the release notes say a question in the terminal shows the whole call", () => {
+  test("a call of up to a hundred rows is approved with y, a longer one only with yes, and a bullet says so", () => {
+    const ask = (msg: string) => approvalQuestion({ toolName: "Send", input: { msg } });
+    const whole = ask(`${"x".repeat(300)}\u202e the end`);
+    expect(whole.shown).toContain("\\u202e the end");
+    expect([approves(whole, "y"), approves(whole, "yes")]).toEqual([true, true]);
+    const part = ask("x".repeat((QUESTION_ROWS + 1) * 80));
+    expect(part.shown).toMatch(/This is not all of it: \d+ characters are not shown\./);
+    expect([approves(part, "y"), approves(part, "yes")]).toEqual([false, true]);
+    expect(QUESTION_ROWS).toBe(100);
+    const msg = `${"x".repeat((QUESTION_ROWS + 1) * 80)} the end`;
+    const declared = approvalQuestion({
+      toolName: "Send",
+      input: { msg },
+      operativeArgs: [{ field: "msg", kind: "text" }],
+    });
+    expect(declared.shown).toContain(msg);
+    expect(ask(msg).shown).not.toContain("the end");
+    const printed: string[] = [];
+    const out = createCliOutput({ enabled: false, write: (s) => void printed.push(s) });
+    out.spinner.hold(); // as while a question is open
+    out.write("what the agent writes");
+    expect(printed).toEqual([]);
+    out.spinner.release();
+    expect(printed).toEqual(["what the agent writes"]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A question in the terminal shows the whole call"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "with control and invisible characters as escapes",
+      "A call longer than a hundred rows says how much is not shown",
+      "runs only after the whole word `yes`",
+      "the fields a tool declares for permission rules (a command, a path) are shown whole, however long they are",
+      "What the agent writes meanwhile appears after the answer",
+      "Compile an interactive harness again",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+
+  test("a stop reaches a tool that is working, and a sub-agent", async () => {
+    const { createAbortTree } = await import("../packages/abort-controller/src/index");
+    const { projectParentHandle } = await import("../packages/agent-context-isolation/src/index");
+    const turn = createAbortTree();
+    // A call hands its tool the signal alone, and a sub-agent it starts the same one.
+    const atWork = (() => turn.child().signal)();
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+    }
+    const handle = projectParentHandle({ abortSignal: atWork } as Parameters<
+      typeof projectParentHandle
+    >[0]);
+    turn.abort();
+    expect([atWork.aborted, handle.abortSignal?.aborted]).toEqual([true, true]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A stop reaches what is running"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "by Ctrl-C in the terminal, by its time limit (`limits.turn_timeout_ms`), by the run's (`limits.deadline_ms`)",
+      "with streaming on, by a model call's (`limits.model_call_timeout_ms`)",
+      "a tool that is working is told to stop, and so is a sub-agent, and no further call of that turn runs",
+      "A sub-agent that was stopped is reported to the agent as an error",
+      "An open question in the terminal counts as answered no, and a second Ctrl-C ends the run",
+      "Compile a harness again",
     ]) {
       expect(bullet).toContain(named);
     }

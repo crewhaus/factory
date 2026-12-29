@@ -2,30 +2,16 @@
  * What a person does about a failed check: only where another check alone would not fix it,
  * with the variable, the command or every command in order that does.
  */
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { writeBindings } from "@crewhaus/tool-work/workspace";
+import { describe, expect, test } from "bun:test";
 import { bindingNextStep, usageNextStep } from "./next-step";
 import { WHY } from "./rules";
-
-const dirs: string[] = [];
-afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-});
-function harness(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "tool-project-next-")));
-  dirs.push(dir);
-  return dir;
-}
 
 const ON = " --harness hrn_00000000000000e3";
 const REFUSED = "sync app: the code host refused the credential, or it cannot see this repository.";
 
 describe("a connection", () => {
-  const step = (over: object, dir = harness()) =>
-    bindingNextStep(dir, "app", { sync: "failed", ...over }, ON);
+  const step = (over: object, build?: { readonly tokenEnv: string }) =>
+    bindingNextStep(build, "app", { sync: "failed", ...over }, ON);
 
   test("refused access names the variable to set, or how to see what the GitHub App reaches", () => {
     const env = { kind: "env", name: "WIDGETS_HOST_VARIABLE" };
@@ -39,13 +25,8 @@ describe("a connection", () => {
       commands: ["crewhaus github status"],
     });
     // With no credential of its own it is reached with the build's.
-    const dir = harness();
-    writeBindings(dir, {
-      v: 1,
-      tokenEnv: "BUILD_HOST_VARIABLE",
-      repositories: [],
-    } as unknown as Parameters<typeof writeBindings>[1]);
-    expect(step({ why: REFUSED }, dir)?.text).toStartWith("Set BUILD_HOST_VARIABLE,");
+    const build = { tokenEnv: "BUILD_HOST_VARIABLE" };
+    expect(step({ why: REFUSED }, build)?.text).toStartWith("Set BUILD_HOST_VARIABLE,");
     expect(step({ why: REFUSED })?.text).toStartWith("Give the harness a token");
   });
 

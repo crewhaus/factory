@@ -10,6 +10,7 @@ import { actionDecisionState, readActionDecisions } from "@crewhaus/control-reco
  */
 import { mergeItemOf } from "@crewhaus/control-service";
 import { namedFromInside } from "@crewhaus/harness-supervisor";
+import { noActiveBindings } from "@crewhaus/tool-work/workspace";
 import type { V1Handler } from "./context";
 import { actorOf } from "./decisions";
 import { V1Error } from "./errors";
@@ -23,6 +24,19 @@ function mergedOf(effects: readonly { kind: string; status: string; observed?: s
   return done?.observed !== undefined ? { mergeSha: done.observed } : {};
 }
 
+/** Why an item has no pull request to act on: Home's bindings are another build's, or it has none. */
+function noPullRequest(dir: string, message: string): V1Error {
+  const why = noActiveBindings(dir);
+  return why?.state === "not-active"
+    ? new V1Error({
+        status: 503,
+        code: "unavailable",
+        reason: "no_bindings",
+        message: why.message,
+      })
+    : new V1Error({ status: 409, code: "conflict", reason: "no_pull_request", message });
+}
+
 const merge: V1Handler = async (ctx) => {
   const found = locate(ctx);
   liveDirOr409(found.entry);
@@ -30,12 +44,10 @@ const merge: V1Handler = async (ctx) => {
   const ref = `${found.entry.id}/work/${found.wi}`;
   const item = mergeItemOf(found.dir, ref);
   if (item === undefined) {
-    throw new V1Error({
-      status: 409,
-      code: "conflict",
-      reason: "no_pull_request",
-      message: "This item has no pull request a harness opened. Publish it first.",
-    });
+    throw noPullRequest(
+      found.dir,
+      "This item has no pull request a harness opened. Publish it first.",
+    );
   }
   const read = readActionDecisions(found.dir);
   const now = ctx.deps.now();
@@ -112,12 +124,7 @@ const revert: V1Handler = async (ctx) => {
   humanOnly(ctx, "Reverting a pull request");
   const ref = `${found.entry.id}/work/${found.wi}`;
   if (mergeItemOf(found.dir, ref) === undefined) {
-    throw new V1Error({
-      status: 409,
-      code: "conflict",
-      reason: "no_pull_request",
-      message: "This item has no pull request a harness opened.",
-    });
+    throw noPullRequest(found.dir, "This item has no pull request a harness opened.");
   }
   const command = { target: ref, ledger: { harness: found.dir } } as const;
   const replay = await replayedCommand(ctx, command);

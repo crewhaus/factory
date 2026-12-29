@@ -1552,6 +1552,34 @@ describe("crewhaus doctor", () => {
     expect(rawMarks(`${result.stdout}${result.stderr}`)).toEqual([...noneRaw]);
   }, 20_000);
 
+  test("memory forget refuses such a file before it lists or asks anything, the same way", async () => {
+    const memories = join(tmp, ".crewhaus", "memories");
+    mkdirSync(memories, { recursive: true });
+    writeFileSync(join(memories, `notes${PLANTED_TEXT}.jsonl`), "");
+    const result = await runCli(["memory", "forget", "mem_0123456789abcdef", "--yes"], {
+      cwd: tmp,
+      env: {},
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("notesstart\\u001b]52;c;Y2xpcA==\\u0007mid");
+    expect(rawMarks(result.stderr)).toEqual([...noneRaw]);
+  }, 20_000);
+
+  test("the plan of services setup prints what it was given with controls as escapes", async () => {
+    writeFileSync(join(tmp, "crewhaus.yaml"), "name: t\ntarget: channel\ngateway:\n  port: 8080\n");
+    const result = await runCli(
+      [
+        ...["services", "setup", "crewhaus.yaml", "--dry-run", "--services", "cloudflare"],
+        ...["--zone", "example.com", "--tunnel", PLANTED_TEXT],
+      ],
+      { cwd: tmp, env: {} },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('find-or-create tunnel "start\\u001b]52;c;');
+    expect(rawMarks(`${result.stdout}${result.stderr}`)).toEqual([...noneRaw]);
+  }, 20_000);
+
   test("--fix parses and prints the mechanical fix-plan report (item 40)", async () => {
     writeFileSync(join(tmp, "crewhaus.yaml"), "name: t\ntarget: cli\n");
     const result = await runCli(["doctor", "--fix"], {

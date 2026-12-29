@@ -291,14 +291,15 @@ import {
   type PeopleWhy,
   conversationRefusal,
   detailShown,
-  executionShown,
   forensicsShown,
   liveExecutionShown,
+  namesConversation,
   peopleMarksOf,
   proofRefusal,
   requestShownOf,
+  runRowsShown,
+  sessionsListed,
   sessionsShownOf,
-  sessionsWithheldOf,
 } from "./people-marks";
 import { pluginEventsProjection } from "./plugin-events";
 import { readPluginGrants, servedPlugins, standingFrom, waitingOn } from "./plugin-grants";
@@ -364,7 +365,6 @@ import {
   readTranscript,
   readTranscriptRaw,
   touchedOf,
-  withPeopleWithheld,
 } from "./sessions";
 import {
   type SettingsStore,
@@ -871,6 +871,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const controlService = wireControl(
     {
       hangarRoot,
+      ...(ownerSettings.baseUrl !== undefined ? { homeUrl: ownerSettings.baseUrl } : {}),
       approvers,
       harnessDirOf: liveDirOfHarness,
       observeExternal: homeObserver({
@@ -1877,6 +1878,11 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             },
           };
     const specYaml = readSpecYaml(dir);
+    const access = currentRequestAccess();
+    const marks = peopleMarksOf({ hangarRoot, now }, access, entry.id, dir);
+    const named =
+      snapshot.sessionId !== undefined &&
+      namesConversation(marks, snapshot.runId, snapshot.sessionId);
     return {
       id: entry.id,
       target: handle.target,
@@ -1885,7 +1891,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       runId: seen?.runId ?? snapshot.runId ?? null,
       pid: seen?.pid ?? snapshot.pid ?? null,
       startedAt: seen?.startedAt ?? snapshot.startedAt ?? null,
-      sessionId: snapshot.sessionId ?? null,
+      sessionId: (named ? snapshot.sessionId : undefined) ?? null,
       adopted: snapshot.adopted === true,
       attached,
       note: seen !== undefined ? "running (not attached): Home attaches on its next check" : null,
@@ -1894,15 +1900,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       nextRestartAtMs: snapshot.nextRestartAtMs ?? null,
       lastExit: snapshot.lastExit ?? null,
       forensics:
-        snapshot.forensics === undefined
-          ? null
-          : forensicsShown(
-              { hangarRoot, now },
-              currentRequestAccess(),
-              entry.id,
-              dir,
-              snapshot.forensics,
-            ),
+        snapshot.forensics === undefined ? null : forensicsShown(snapshot.forensics, marks),
       runfile,
       control: {
         port: controlPort,
@@ -1924,7 +1922,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         }),
       },
       launch,
-      recentRuns: runsView(dir, 10).runs,
+      recentRuns: runRowsShown(runsView(dir, 10).runs, marks),
     };
   };
 
@@ -2795,7 +2793,10 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return jsonMasked(procView(entry, handle, observed));
     }
     if (head === "runs" && tail.length === 0) {
-      return jsonMasked(runsView(liveDirOr404(entry)));
+      const dir = liveDirOr404(entry);
+      const view = runsView(dir);
+      const marks = peopleMarksOf({ hangarRoot, now }, currentRequestAccess(), entry.id, dir);
+      return jsonMasked({ ...view, runs: runRowsShown(view.runs, marks) });
     }
     if (head === "runs" && tail.length >= 1 && tail.length <= 2) {
       const runId = tail[0] as string;
@@ -2811,10 +2812,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (found === undefined) throw new HttpError(404, "no such run");
       // What a run that read a person's records wrote reaches only whom it is released to.
       const access = currentRequestAccess();
-      const detail = detailShown(
-        found,
-        executionShown({ hangarRoot, now }, access, entry.id, dir, runId),
-      );
+      const detail = detailShown(found, peopleMarksOf({ hangarRoot, now }, access, entry.id, dir));
       // maskDeep: `proseTail` is built from the RAW capture file, so the env
       // scrubber is only half the story — a credential with no env entry at
       // all is caught by shape or not at all.
@@ -2838,9 +2836,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           ? {
               subscribe: handle.supervisor.subscribe,
               shown: liveExecutionShown({ hangarRoot, now }, access, entry.id, dir, runId),
-              // Read again for each: the feed is open longer than its request.
-              forensics: (kept) =>
-                forensicsShown({ hangarRoot, now }, access, entry.id, dir, kept, {}),
             }
           : {}),
         ...(opts.sseHeartbeatMs !== undefined ? { heartbeatMs: opts.sseHeartbeatMs } : {}),
@@ -2888,20 +2883,17 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     if (head === "sessions" && tail.length === 0) {
       const dir = liveDirOr404(entry);
       // `pins` rides along so the list can badge protected transcripts and
-      // the pin action face has a visible effect on re-read. A conversation
-      // that used private profile notes is listed by id, times and counts only.
-      const listing = listSessions(dir, now());
-      const access = currentRequestAccess();
-      const shaped = withPeopleWithheld(listing, touchedOf(access ?? req, dir));
-      // A summary of a session a run that read a person's records wrote is left out for a
-      // caller it is not released to.
-      const withheld = sessionsWithheldOf({ hangarRoot, now }, access, entry.id, dir);
-      const sessions = shaped.sessions.map((row) => {
-        if (!row.evicted || !withheld(row.id, true)) return row;
-        const { summary: _summary, ...rest } = row;
-        return { ...rest, hidden: ["people"] };
-      });
-      return jsonMasked({ ...shaped, sessions, pins: readPins(dir) });
+      // the pin action face has a visible effect on re-read. Each row is what this
+      // caller may read of its conversation.
+      const listing = sessionsListed(
+        { hangarRoot, now },
+        currentRequestAccess(),
+        entry.id,
+        dir,
+        listSessions(dir, now()),
+        { content: requestAllows("h.read.content", entry.id) },
+      );
+      return jsonMasked({ ...listing, pins: readPins(dir) });
     }
     if (head === "sessions" && tail.length === 1) {
       const sess = tail[0] as string;

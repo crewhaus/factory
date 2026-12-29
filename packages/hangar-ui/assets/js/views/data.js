@@ -29,7 +29,7 @@ import {
   skeleton,
   toast,
 } from "../dom.js";
-import { fmtCount, fmtRelativeTime } from "../util.js";
+import { fmtCount, fmtRelativeTime, hiddenWords } from "../util.js";
 import { twinGroup, writeTwin } from "./control.js";
 
 export async function renderData(root, ctx) {
@@ -284,6 +284,14 @@ function statusCard(res) {
   });
 }
 
+/** Why a case was mined. Without its text: the signal, and why the rest is not there. */
+function whyPulled(entry, unsure) {
+  const hidden = hiddenWords(entry, unsure);
+  if (hidden === null) return String(entry.reason ?? entry.input ?? "");
+  const signal = entry.metadata?.signal;
+  return typeof signal === "string" ? `${signal} · ${hidden}` : hidden;
+}
+
 function quarantineCard(res) {
   return panel("Quarantine", res, (card, data) => {
     card.appendChild(
@@ -295,7 +303,7 @@ function quarantineCard(res) {
             el("td", null, [
               el("span", { class: "chip", text: String(entry.source ?? "(unlabelled)") }),
             ]),
-            el("td", { class: "muted", text: String(entry.reason ?? entry.input ?? "") }),
+            el("td", { class: "muted", text: whyPulled(entry, data.unsure === true) }),
             el("td", { class: "mono muted", text: String(entry.file) }),
           ]),
         ),

@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -25,7 +26,12 @@ import {
   projectOnce,
   recordRunSensitivity,
 } from "@crewhaus/control-service";
-import type { SupervisorEvent } from "@crewhaus/harness-supervisor";
+import {
+  type SupervisorEvent,
+  appendRunLedger,
+  patchRunLedger,
+} from "@crewhaus/harness-supervisor";
+import { summarizeSessionIntoIndex } from "@crewhaus/session-store";
 import { bearer, signInFromBootLink } from "./__test__/browser";
 import { logLine, makeFixtureHarness } from "./fixture";
 import {
@@ -245,6 +251,7 @@ describe("every file and run a marked run's records reach", () => {
       ? { allow: true, grant: "test-people-rule" }
       : { allow: false, needs: request.permission, role: null };
   const CHILD_SESSION = "sess_00000000000000c5";
+  const GRAND_SESSION = "sess_00000000000000c6";
 
   test("a sub-agent's conversation, a session's other files and a run's saved results are refused as its session is", async () => {
     const t = bootTestServer({ domains: { people } });
@@ -326,6 +333,135 @@ describe("every file and run a marked run's records reach", () => {
       await t.stop();
     }
   }, 20_000);
+
+  test("a sub-agent's conversation whose transcript is gone is decided by the run that started it", async () => {
+    const t = bootTestServer({ domains: { people } });
+    try {
+      const [parent, child, grand] = [mintRunId(), mintRunId(), mintRunId()];
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "people-legacy-evicted-child"), {
+        specName: "people-legacy-evicted-child",
+        sessions: [
+          {
+            id: SESSION,
+            log: [
+              logLine("run_stamp", { run: parent }, AT),
+              logLine("user_message", { content: "plan dinner" }, AT),
+              logLine(
+                "sub_agent_start",
+                {
+                  name: "helper",
+                  childSessionId: CHILD_SESSION,
+                  childRunId: child,
+                  prompt: CANARY,
+                },
+                AT,
+              ),
+            ],
+          },
+          {
+            // A sub-agent's own conversation: its run has no rows, its stamp names its parent.
+            id: CHILD_SESSION,
+            target: "subagent",
+            log: [
+              logLine("run_stamp", { run: child, parent }, AT),
+              logLine("user_message", { content: CANARY }, AT),
+              logLine("assistant_message", { content: [{ type: "text", text: CANARY }] }, AT),
+            ],
+          },
+          {
+            id: GRAND_SESSION,
+            target: "subagent",
+            log: [
+              logLine("run_stamp", { run: grand, parent: child }, AT),
+              logLine("user_message", { content: CANARY }, AT),
+              logLine("assistant_message", { content: [{ type: "text", text: CANARY }] }, AT),
+            ],
+          },
+        ],
+      });
+      const id = await register(t, dir);
+      row(dir, parent, "running", { session: SESSION });
+      expect(await recordRunSensitivity(dir, parent, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      const results = join(dir, ".crewhaus", "tool-results", child);
+      mkdirSync(results, { recursive: true });
+      writeFileSync(join(results, "toolu_01.txt"), `${CANARY}\n`);
+      // Summarized before eviction, as the dream pass and `sessions index --evicted` do, then
+      // both transcripts are evicted: no record left names the child's run.
+      const sessions = join(dir, ".crewhaus", "sessions");
+      const index = join(dir, ".crewhaus", "sessions-index");
+      for (const s of [SESSION, CHILD_SESSION, GRAND_SESSION]) {
+        summarizeSessionIntoIndex(s, join(sessions, `${s}.jsonl`), index);
+        for (const ext of [".json", ".jsonl"]) rmSync(join(sessions, `${s}${ext}`));
+      }
+      const owner = await signInFromBootLink(t.fetchRaw, t.server.bootPath as string);
+      const get = async (path: string) => {
+        const res = await t.fetchRaw(path, { headers: bearer(owner.session) });
+        return { status: res.status, text: await res.text() };
+      };
+      const list = `/api/h/${id}/sessions`;
+      const raw = (rel: string) => `/api/h/${id}/inspect/raw?path=${encodeURIComponent(rel)}`;
+      const doors = (session: string) => [
+        `/api/h/${id}/sessions/${session}`,
+        raw(`.crewhaus/sessions-index/${session}.json`),
+      ];
+      const routes = [
+        ...doors(CHILD_SESSION),
+        ...doors(GRAND_SESSION),
+        raw(`.crewhaus/tool-results/${child}/toolu_01.txt`),
+      ];
+      const rowOf = async (session: string) => {
+        const { sessions: rows } = JSON.parse((await get(list)).text) as {
+          sessions: Array<Record<string, unknown>>;
+        };
+        return rows.find((each) => each["id"] === session);
+      };
+
+      allow = false;
+      const listed = await get(list);
+      expect(listed.text).not.toContain(CANARY);
+      for (const session of [CHILD_SESSION, GRAND_SESSION]) {
+        expect(await rowOf(session)).toMatchObject({
+          evicted: true,
+          summary: {},
+          hidden: ["people"],
+        });
+      }
+      for (const path of routes) {
+        const res = await get(path);
+        expect([path, res.status]).toEqual([path, 403]);
+        expect(res.text).not.toContain(CANARY);
+      }
+
+      allow = true;
+      expect((await get(list)).text).toContain(CANARY);
+      for (const path of routes) {
+        const res = await get(path);
+        expect([path, res.status]).toEqual([path, 200]);
+        expect(res.text).toContain(CANARY);
+      }
+
+      // A summary that names no runs goes by the runs Home knows, and one whose record of them
+      // can't be read by whatever started it, which can't be told.
+      allow = false;
+      const summary = join(index, `${CHILD_SESSION}.json`);
+      const { runs, ...rest } = JSON.parse(readFileSync(summary, "utf8")) as {
+        readonly runs?: unknown;
+      };
+      expect(runs).toEqual([{ run: child, parent }]);
+      const doorsAnswer = async (text: object) => {
+        writeFileSync(summary, JSON.stringify(text));
+        const statuses: number[] = [];
+        for (const path of doors(CHILD_SESSION)) statuses.push((await get(path)).status);
+        return [...statuses, (await rowOf(CHILD_SESSION))?.["hidden"]];
+      };
+      expect(await doorsAnswer({ ...rest, runs: "x" })).toEqual([403, 403, ["people"]]);
+      expect(await doorsAnswer(rest)).toEqual([200, 200, undefined]);
+    } finally {
+      await t.stop();
+    }
+  }, 30_000);
 
   test("a trace line naming a run that holds no rows of its execution carries the execution's mark", async () => {
     const t = bootTestServer();
@@ -410,6 +546,10 @@ describe("every file and run a marked run's records reach", () => {
       [shared, plainOnly, pushedPlain].map((s) =>
         sessionWithheld(deps, undefined, hrn, harness, s),
       ),
+    ).toEqual([true, false, false]);
+    const marks = peopleMarksOf(deps, undefined, hrn, harness);
+    expect(
+      [shared, plainOnly, pushedPlain].map((s) => marks.listRow(s, true) !== undefined),
     ).toEqual([true, false, false]);
   }, 30_000); // twenty thousand ledger lines folded
 });
@@ -573,20 +713,27 @@ describe("what a run with no rows of its own saved", () => {
     }
   }, 30_000);
 
-  test("a chain of starts longer than is followed is withheld", () => {
-    const dir = mkdtempSync(join(tmpdir(), "people-chain-"));
-    dirs.push(dir);
-    const chain = Array.from({ length: 34 }, () => mintRunId());
-    const log = chain.map((run, i) =>
-      logLine("run_stamp", { run, ...(i > 0 ? { parent: chain[i - 1] } : {}) }, AT),
-    );
-    makeFixtureHarness(dir, { sessions: [{ id: SESSION, log }] });
-    // Something is kept from this caller, so the chain is looked up at all.
-    row(dir, mintRunId(), "running", { peopleProjection: [person()] });
-    const deps = { hangarRoot: dir, now: () => Date.parse(AT) };
-    const marks = peopleMarksOf(deps, undefined, "hrn_0000000000000001", dir);
-    const why = (i: number) => marks.ranFor(chain[i] as string, new Map());
-    expect([why(0), why(32), why(33)]).toEqual([undefined, undefined, "undetermined"]);
+  test("a chain of starts is followed to its end, whichever of it is asked about first", () => {
+    const deps = { hangarRoot: mkdtempSync(join(tmpdir(), "people-chain-root-")), now: Date.now };
+    dirs.push(deps.hangarRoot);
+    for (const kept of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), "people-chain-"));
+      dirs.push(dir);
+      const chain = Array.from({ length: 40 }, () => mintRunId());
+      const sessions = chain.map((run, i) => ({
+        id: `sess_${i.toString(16).padStart(16, "0")}`,
+        log: [logLine("run_stamp", { run, ...(i > 0 ? { parent: chain[i - 1] } : {}) }, AT)],
+      }));
+      makeFixtureHarness(dir, { sessions });
+      // Something is kept from this caller, so the chain is looked up at all.
+      const marked = kept ? (chain[0] as string) : mintRunId();
+      row(dir, marked, "running", { peopleProjection: [person()] });
+      for (const order of [[...chain], [...chain].reverse()]) {
+        const marks = peopleMarksOf(deps, undefined, "hrn_0000000000000001", dir);
+        const whys = order.map((run) => marks.ranFor(run, new Map()));
+        expect([...new Set(whys)]).toEqual([kept ? "mark" : undefined]);
+      }
+    }
   });
 });
 
@@ -673,6 +820,120 @@ describe("what a run that came from a marked run wrote", () => {
       false,
     ]);
   }, 30_000); // twenty thousand ledger lines folded
+});
+
+describe("the row of an execution kept from the caller", () => {
+  const PLAIN = "run_00000000000000c4";
+  const PLAIN_SESSION = "sess_00000000000000c7";
+
+  test("names no conversation, in the run detail, its feed, the run list and the process view", async () => {
+    let allow = false;
+    const people: DomainChecker = (request) =>
+      allow && request.ref !== undefined
+        ? { allow: true, grant: "test-people-rule" }
+        : { allow: false, needs: request.permission, role: null };
+    const t = bootTestServer({ domains: { people } });
+    try {
+      const dir = plantedHarness(t, "people-legacy-rows");
+      const id = await register(t, dir);
+      const supervised = [
+        [PLAIN, PLAIN_SESSION],
+        [EXECUTION, SESSION],
+      ] as const;
+      for (const [runId, session] of supervised) {
+        const argv = ["crewhaus", "run", "crewhaus.yaml", "--verbose", "--resume", session];
+        const logFile = `logs/${runId}.log`;
+        appendRunLedger(dir, { runId, kind: "interactive", argv, startedAt: AT, logFile });
+        patchRunLedger(dir, { runId, sessionId: session, endedAt: AT, exitCode: 0 });
+        row(dir, mintRunId(), "succeeded", { session, execution: runId });
+      }
+      const marked = mintRunId();
+      row(dir, marked, "running", { session: SESSION, execution: EXECUTION });
+      expect(await recordRunSensitivity(dir, marked, { peopleProjection: [person()] })).toEqual({
+        ok: true,
+      });
+      const owner = await signInFromBootLink(t.fetchRaw, t.server.bootPath as string);
+      const get = async (path: string) =>
+        (await t.fetchRaw(`/api/h/${id}${path}`, { headers: bearer(owner.session) })).text();
+      type Row = Record<string, unknown>;
+      const rowsOf = async (path: string, key: string) =>
+        (JSON.parse(await get(path)) as Record<string, Row[]>)[key] as Row[];
+      const lists = async () => [
+        await rowsOf("/runs", "runs"),
+        await rowsOf("/proc", "recentRuns"),
+      ];
+
+      allow = true;
+      const whole = await lists();
+      for (const rows of whole) {
+        const kept = rows.find((each) => each["runId"] === EXECUTION);
+        expect([kept?.["sessionId"], kept?.["hidden"]]).toEqual([SESSION, undefined]);
+        expect(JSON.stringify(kept?.["argv"])).toContain(SESSION);
+      }
+      for (const tail of ["", "/events"]) {
+        expect(await get(`/runs/${EXECUTION}${tail}`)).toContain(SESSION);
+      }
+
+      allow = false;
+      const left = await lists();
+      for (const [i, rows] of left.entries()) {
+        expect(JSON.stringify(rows)).not.toContain(SESSION);
+        expect(rows.find((each) => each["runId"] === EXECUTION)).toMatchObject({
+          argv: ["crewhaus", "run", "crewhaus.yaml", "--verbose"],
+          exitCode: 0,
+          endedAt: AT,
+          hidden: ["people"],
+        });
+        const plainOf = (each: readonly Row[] | undefined) =>
+          JSON.stringify(each?.find((one) => one["runId"] === PLAIN));
+        expect(plainOf(rows)).toBe(plainOf(whole[i]));
+        expect(plainOf(rows)).toContain(PLAIN_SESSION);
+      }
+      for (const tail of ["", "/events"]) {
+        expect(await get(`/runs/${EXECUTION}${tail}`)).not.toContain(SESSION);
+        expect(await get(`/runs/${PLAIN}${tail}`)).toContain(PLAIN_SESSION);
+      }
+    } finally {
+      await t.stop();
+    }
+  }, 30_000);
+
+  test("nor does a state frame of its live feed", async () => {
+    const frames = async (named: boolean): Promise<string> => {
+      let listener: ((event: SupervisorEvent) => void) | undefined;
+      const response = runEventStream({
+        harnessDir: "/nowhere",
+        runId: EXECUTION,
+        replay: {
+          runId: EXECUTION,
+          entry: null,
+          live: true,
+          events: [],
+          eventsTruncated: false,
+          proseTail: [],
+        },
+        live: true,
+        subscribe: (fn) => {
+          listener = fn;
+          return () => {};
+        },
+        shown: {
+          event: () => true,
+          prose: () => true,
+          snapshot: ({ sessionId, ...rest }) =>
+            named && sessionId !== undefined ? { ...rest, sessionId } : rest,
+        },
+      });
+      listener?.({
+        type: "state",
+        snapshot: { state: "stopped", runId: EXECUTION, sessionId: SESSION },
+      } as unknown as SupervisorEvent);
+      return response.text();
+    };
+    expect([await frames(true), await frames(false)].map((text) => text.includes(SESSION))).toEqual(
+      [true, false],
+    );
+  });
 });
 
 describe("a live run feed", () => {

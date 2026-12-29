@@ -37,8 +37,10 @@
  */
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { classifyRunId } from "@crewhaus/control-contract";
 import {
   type FeedbackRecord,
+  type FeedbackSource,
   countUnprocessed,
   extractFeedbackRecords,
   mergeFeedback,
@@ -54,7 +56,7 @@ import {
   isCredentialKey,
 } from "@crewhaus/spec-patch";
 import { parseYamlOnly, specRev } from "@crewhaus/spec-patch/commit";
-import { MAX_JSONL_LINES, SESSION_JSONL_RE } from "./constants";
+import { MAX_JSONL_LINES, SAFE_SEGMENT_RE, SESSION_JSONL_RE } from "./constants";
 import {
   absent,
   asObject,
@@ -74,6 +76,8 @@ import { readJsonlCapped } from "./jsonl";
 import type { M3Context, M3Handler, M3Harness } from "./m3";
 import { jobArg } from "./m3";
 import { maskDeep, maskSpecYaml, maskText } from "./mask";
+import { timeIn } from "./people-marks";
+import { quotedTextIn } from "./quoted-text";
 import { resolveContained } from "./safety";
 import { readSpecYaml } from "./schedulers";
 import { reachableSessionRoot } from "./sessions";
@@ -211,30 +215,72 @@ export const DISTILL_GRADERS_OUT = ".crewhaus/distilled/graders.yaml";
 // The ratings browser
 // ---------------------------------------------------------------------------
 
-/** `GET /api/h/:id/feedback` — the ratings browser. */
+/** Where a rating can be from, each word of `FeedbackSource` once. */
+const RATING_SOURCES: Readonly<Record<FeedbackSource, true>> = {
+  user: true,
+  ui: true,
+  channel: true,
+  cli: true,
+  watchme: true,
+};
+const KNOWN_SOURCES: ReadonlySet<string> = new Set(Object.keys(RATING_SOURCES));
+
+/**
+ * `GET /api/h/:id/feedback` — the ratings browser.
+ *
+ * What a person wrote beside a rating, and who they are, goes with the conversation they
+ * rated: it is served to a caller who may read content here and that conversation. Any other
+ * gets the rating without a comment, a correction or a rater, its other fields in values of a
+ * known kind only, and `hidden` says why, where that leaves anything out. `unsure` says that it
+ * may be left out of a conversation that used no private profile notes; so does the note. The
+ * rows, scores and counts are the same for each caller.
+ */
 export const feedback: M3Handler = (ctx) => {
   const corpus = readCorpus(ctx);
   const watermark = watermarkFor(ctx, corpus.records);
-  const items = corpus.records
-    .slice()
-    .sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0))
-    .map((r) => ({
+  const quoted = quotedTextIn(ctx);
+  /**
+   * The fields of a rating that a record can hold any words in. Its conversation is asked about
+   * only when one of them does: the rest is the same for every caller.
+   */
+  const written = (r: FeedbackRecord) => {
+    const whole = {
       id: r.id,
-      // Turn ordinals are kept so a rating deep-links to the exact turn in
-      // the session viewer — a rating you cannot navigate back to is a number.
-      sessionId: r.sessionId,
-      turnNumber: r.turnNumber,
       runId: r.runId ?? null,
-      modality: r.modality,
-      score: normalizeRating(r) ?? null,
-      thumbs: r.rating.thumbs ?? null,
-      stars: r.rating.stars ?? null,
       comment: maskText(r.comment ?? ""),
       correction: maskText(r.correction ?? ""),
       source: r.source,
       rater: r.rater ?? null,
-      adjudication: r.adjudication === true,
       ts: r.ts,
+    };
+    const bare = {
+      id: SAFE_SEGMENT_RE.test(r.id) ? r.id : null,
+      runId: classifyRunId(r.runId).family === "unknown" ? null : (r.runId ?? null),
+      comment: "",
+      correction: "",
+      source: KNOWN_SOURCES.has(r.source) ? r.source : null,
+      rater: null,
+      ts: timeIn(r.ts) ?? null,
+    };
+    const fields = Object.keys(bare) as (keyof typeof bare)[];
+    if (fields.every((field) => bare[field] === whole[field])) return whole;
+    const hidden = quoted.hidden(r.sessionId);
+    return hidden === undefined ? whole : { ...bare, hidden };
+  };
+  const items = corpus.records
+    .slice()
+    .sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0))
+    .map((r) => ({
+      // Turn ordinals are kept so a rating deep-links to the exact turn in
+      // the session viewer — a rating you cannot navigate back to is a number.
+      sessionId: r.sessionId,
+      turnNumber: r.turnNumber,
+      modality: r.modality,
+      score: normalizeRating(r) ?? null,
+      thumbs: r.rating.thumbs ?? null,
+      stars: r.rating.stars ?? null,
+      ...written(r),
+      adjudication: r.adjudication === true,
       unprocessed: watermark.lastProcessedTs === null ? true : r.ts > watermark.lastProcessedTs,
     }));
   const up = items.filter((i) => i.thumbs === "up" || (i.score ?? 0) > 0.5).length;
@@ -244,6 +290,7 @@ export const feedback: M3Handler = (ctx) => {
         corpus.sessionsNote ?? "no ratings recorded on this harness yet",
         "crewhaus rate --session <session> --turn <turn> --thumbs up|down",
       ),
+      unsure: false,
       items,
       watermark,
       balance: { up: 0, down: 0, total: 0 },
@@ -253,14 +300,15 @@ export const feedback: M3Handler = (ctx) => {
       sessionsUnreachable: corpus.sessionsNote !== null,
     };
   }
+  const { note, unsure } = quoted.said(
+    corpus.sessionsNote ??
+      (corpus.truncated
+        ? "the rating corpus was read up to the transcript/line caps — counts are a floor"
+        : null),
+  );
   return {
-    ...found(
-      corpus.sessionsNote ??
-        (corpus.truncated
-          ? "the rating corpus was read up to the transcript/line caps — counts are a floor"
-          : null),
-      "crewhaus distill --all-sessions --register <dataset>",
-    ),
+    ...found(note, "crewhaus distill --all-sessions --register <dataset>"),
+    unsure,
     items,
     watermark,
     balance: { up, down: items.length - up, total: items.length },
