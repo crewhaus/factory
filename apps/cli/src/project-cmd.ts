@@ -54,7 +54,6 @@ import {
   usageNote,
 } from "@crewhaus/tool-project/repo-discovery";
 import { readOutcomes } from "@crewhaus/tool-work/work-items";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { readSpecPeriod } from "./budget-cmd";
 import {
   type DaemonCommandOptions,
@@ -115,8 +114,8 @@ const WRITES: ReadonlySet<Sub> = new Set(["discover", "exclude"]);
 /** What `usage` takes: alone it reads, and each of these changes something. */
 const USAGE_ACTS = ["connect", "disconnect"] as const;
 
-/** Whether this command line changes something, so only a person may start it. */
-const changes = (verb: Sub, rest: readonly string[]): boolean =>
+/** Whether this command line changes something, so only a person may start it (`./verb-starters`). */
+export const changes = (verb: Sub, rest: readonly string[]): boolean =>
   WRITES.has(verb) || (verb === "usage" && USAGE_ACTS.some((act) => rest.includes(act)));
 
 class ProjectCmdError extends Error {
@@ -154,14 +153,6 @@ async function projectCommandLines(
     );
   }
   const verb = sub as Sub;
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (changes(verb, argv.slice(1)) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`project ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
   try {
     return await runVerb(verb, argv.slice(1), deps);
   } catch (err) {

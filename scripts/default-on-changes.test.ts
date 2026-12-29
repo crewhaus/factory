@@ -4042,7 +4042,7 @@ describe("the release notes name what the decision service changes for every har
   const bulletFor = (needle: string): string =>
     defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "";
 
-  test("a tool's child carries CREWHAUS_AGENT_TOOL, and crewhaus approvals decides nothing under it", async () => {
+  test("a tool's child carries CREWHAUS_AGENT_TOOL, and a command that acts as a person refuses under it", async () => {
     const shell = await bash.execute({ command: 'echo "tool=$CREWHAUS_AGENT_TOOL"' });
     expect(shell).toContain("tool=Bash");
     const program = await runCommand.execute({
@@ -4073,28 +4073,34 @@ describe("the release notes name what the decision service changes for every har
       process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });
     }
-    let said = "";
-    const code = await runApprovalsCommand(
-      { positional: ["appr_0123456789abcdef"], flags: {} },
-      "grant",
-      {
-        env: { CREWHAUS_AGENT_TOOL: "Bash" },
-        cwd: tmpdir(),
-        identity: { username: "x", hostname: "y" },
-        stdout: () => undefined,
-        stderr: (text) => {
-          said += text;
-        },
-        scopedSessionRoot: () => undefined,
-        isTTY: () => false,
-        ask: async () => "",
-        control: undefined as never,
-        registryDirs: () => [],
-        harnessIdOf: () => undefined,
-      },
+    const { startRefusal } = await import("../apps/cli/src/verb-starters");
+    const grant = ["approvals", "grant", "appr_0123456789abcdef"];
+    const refused = await startRefusal(grant, { CREWHAUS_AGENT_TOOL: "Bash" });
+    expect(refused?.exitCode).toBe(51);
+    expect(refused?.line).toContain("started by an agent's tool; a person makes this change");
+    expect(await startRefusal(grant, {})).toBeUndefined();
+    // It carries out the rules that stand, so a job of Home's may and an agent's tool may not.
+    const { homeSpawnEnv } = await import("../packages/harness-supervisor/src/job-kinds");
+    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
+    expect(await startRefusal(["delegations", "apply"], homeSpawnEnv({}, undefined, {}))).toBe(
+      undefined,
     );
-    expect(code).toBe(51);
-    expect(said).toContain("a person decides approvals");
+    const applied = await runDelegationsCommand(["apply"], {
+      env: { CREWHAUS_AGENT_TOOL: "Bash" },
+    });
+    expect(applied.exitCode).toBe(51);
+    // A hook is told what its run was; a local MCP server is an agent's tool.
+    const { buildHookEnv } = await import("../packages/hooks-engine/src/index");
+    const { buildStdioChildEnv } = await import("../packages/mcp-host/src/client");
+    const marked = { CREWHAUS_AGENT_TOOL: "Bash" };
+    expect(buildHookEnv(marked)["CREWHAUS_AGENT_TOOL"]).toBe("Bash");
+    expect(buildHookEnv({})["CREWHAUS_AGENT_TOOL"]).toBe("");
+    expect(buildStdioChildEnv({ CREWHAUS_AGENT_TOOL: "" }, "notes", {})).toMatchObject({
+      CREWHAUS_AGENT_TOOL: "mcp__notes",
+      CREWHAUS_SERVER: "",
+    });
+    expect((await startRefusal(grant, buildHookEnv(marked)))?.exitCode).toBe(51);
+    expect((await startRefusal(grant, buildStdioChildEnv({}, "notes", {})))?.exitCode).toBe(51);
     const bullet = bulletFor("children carry `CREWHAUS_AGENT_TOOL`").replace(/\s+/g, " ");
     for (const name of [
       "Bash",
@@ -4122,7 +4128,12 @@ describe("the release notes name what the decision service changes for every har
     }
     expect(bullet).toContain("the Git tools, hooks included");
     expect(bullet).toContain("an empty `CREWHAUS_SERVER`");
-    expect(bullet).toContain("exit 51");
+    expect(bullet).toContain(
+      'The commands listed under "These refuse inside a run" refuse under it, and so does `delegations apply` (exit 51)',
+    );
+    expect(bullet).toContain(
+      "A local MCP server has it set to `mcp__<server>`, whatever its `env` says, and a hook has it as the run that starts it does",
+    );
     expect(bullet).toContain("it is not a boundary");
   }, 20_000);
 
@@ -10205,14 +10216,8 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
     const { notAPerson } = await import("../apps/cli/src/owner-check");
     const { writeMarkerRefusal } = await import("../apps/cli/src/remote-homes");
     const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
-    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
-    const { runBudgetCommand } = await import("../apps/cli/src/budget-cmd");
-    const { runApprovalsCommand } = await import("../apps/cli/src/approvals-cmd");
-    const { runWorkCommand } = await import("../apps/cli/src/work-cmd");
     const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
-    const { runInboxCommand } = await import("../apps/cli/src/inbox-cmd");
-    const { runCreateCommand } = await import("../apps/cli/src/create-cmd");
-    const { currentLocalIdentity } = await import("../packages/control-service/src/index");
+    const { startRefusal } = await import("../apps/cli/src/verb-starters");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
     const dir = join(root, "h");
     try {
@@ -10241,30 +10246,12 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       expect(writeMarkerRefusal(terminal)).toBeUndefined();
       const chg = mintId("chg");
       const rev = `sha256:${"a".repeat(64)}`;
-      const approvals = async (env: Record<string, string>, action: string, ref: string) => {
-        const { directControl } = await import("../apps/cli/src/daemon-cmd");
-        const identity = currentLocalIdentity();
-        const always = action === "grant" ? { always: true } : {};
-        const exitCode = await runApprovalsCommand(
-          { positional: [ref], flags: { dir, ...always } },
-          action,
-          {
-            env,
-            cwd: dir,
-            identity,
-            stdout: () => undefined,
-            stderr: () => undefined,
-            scopedSessionRoot: () => undefined,
-            isTTY: () => false,
-            ask: async () => "",
-            control: directControl({ env, identity }),
-            registryDirs: () => [],
-            harnessIdOf: () => undefined,
-          },
-        );
-        return { exitCode };
-      };
-      const rule = mintId("rule");
+      // A verb that acts as a person is asked about at the dispatch, before it runs.
+      const dispatch =
+        (...argv: string[]) =>
+        async (env: Record<string, string>) => ({
+          exitCode: (await startRefusal(argv, env))?.exitCode ?? 0,
+        });
       const moves: Record<
         string,
         (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
@@ -10275,53 +10262,98 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
           runChangesCommand(["rollback", chg, "--expect", rev], { cwd: dir, env }),
         "changes check --live": (env) =>
           runChangesCommand(["check", chg, "--live"], { cwd: dir, env }),
-        "delegations enable": (env) =>
-          runDelegationsCommand(["enable", "merge", "--harness", dir], { cwd: dir, env }),
-        "budget extend": (env) =>
-          runBudgetCommand(["extend", "--usd", "0", "--reason", "incident", "--harness", dir], {
-            cwd: dir,
-            env,
-          }),
-        "approvals grant --always": (env) => approvals(env, "grant", "appr_0000000000000000"),
-        "approvals revoke": (env) => approvals(env, "revoke", rule),
-        "approvals defer": (env) => approvals(env, "defer", mintId("dec")),
-        "inbox decide": (env) =>
-          runInboxCommand(["decide", `att_${"0".repeat(26)}`, "grant", "--harness", dir], {
-            cwd: dir,
-            env,
-          }),
-        "work merge": (env) =>
-          runWorkCommand(["merge", mintId("wi"), "--harness", dir], { cwd: dir, env }),
-        "work revert": (env) =>
-          runWorkCommand(["revert", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "delegations enable": dispatch("delegations", "enable", "merge", "--harness", dir),
+        "budget extend": dispatch("budget", "extend", "--usd", "5", "--reason", "incident"),
+        "approvals grant --always": dispatch("approvals", "grant", "appr_x", "--always"),
+        "approvals revoke": dispatch("approvals", "revoke", mintId("rule")),
+        "approvals defer": dispatch("approvals", "defer", mintId("dec")),
+        "inbox decide": dispatch("inbox", "decide", `att_${"0".repeat(26)}`, "grant"),
+        "deploy approve": dispatch("deploy", "approve", "demo", "--env", "prod"),
+        "work merge": dispatch("work", "merge", mintId("wi"), "--harness", dir),
+        "work revert": dispatch("work", "revert", mintId("wi"), "--harness", dir),
+        "create model set": dispatch("create", "model", "set", "anthropic/claude-opus-4-7"),
+        "access invite": dispatch("access", "invite", "--role", "owner", "--home"),
+        "plugins grant": dispatch("plugins", "grant", "x"),
+        "harness adopt": dispatch("harness", "adopt", dir),
+        retire: dispatch("retire", "crewhaus.yaml"),
+        hangar: dispatch("hangar"),
+        "hangar serve": dispatch("hangar", "serve", "--no-open"),
+        "review next": dispatch("review", "next"),
+        "rate --adjudicate": dispatch("rate", "--session", "s", "--thumbs", "up", "--adjudicate"),
+        "feedback --adjudicate": dispatch("feedback", "--session", "s", "--adjudicate"),
         "runs resume --decision": (env) =>
           runRunsCommand(
             ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
             { cwd: dir, env },
           ),
-        "create model set": (env) =>
-          runCreateCommand(["model", "set", "anthropic/claude-opus-4-7"], { cwd: dir, env }),
       };
       for (const [move, run] of Object.entries(moves)) {
         expect([move, (await run(inRun)).exitCode]).toEqual([move, EXIT_FOR_ERROR.forbidden]);
         const own = await run(terminal).catch(() => ({ exitCode: -1 }));
         expect([move, own.exitCode === EXIT_FOR_ERROR.forbidden]).toEqual([move, false]);
       }
+      // What the bullet says still answers there.
+      for (const argv of [
+        ["access", "--help"],
+        ["access", "members"],
+        ["retire", "crewhaus.yaml", "--dry-run"],
+        ["people", "export", "psn_x", "--dry-run"],
+        ["people", "erase", "psn_x", "--dry-run"],
+        ["hangar", "serve", "--smoke"],
+        ["review", "list"],
+        ["rate", "--session", "s", "--thumbs", "up"],
+        ["feedback", "--session", "s", "--text", "x"],
+        ["delegations", "apply"],
+      ]) {
+        expect([argv, await startRefusal(argv, inRun)]).toEqual([argv, undefined]);
+      }
+      // `--ignore-pause` runs once past a pause for a person, and for nobody else.
+      const { gateEntryPoint } = await import("../apps/cli/src/operator-gate");
+      const control = join(dir, ".crewhaus", "run", "control");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(
+        join(control, "operator.json"),
+        JSON.stringify({
+          v: 1,
+          rev: 1,
+          intake: { paused: true, since: "2026-11-13T00:00:00.000Z" },
+          deployment: null,
+          desired: "running",
+        }),
+      );
+      const pausedRun = (env: Record<string, string>): number | undefined => {
+        let code: number | undefined;
+        gateEntryPoint("run", ["crewhaus.yaml", "--prompt", "x", "--ignore-pause"], {
+          cwd: dir,
+          env,
+          write: () => undefined,
+          exit: (exit) => {
+            code = exit;
+          },
+        });
+        return code;
+      };
+      expect(pausedRun(inRun)).toBe(39);
+      expect(pausedRun({ CREWHAUS_AGENT_TOOL: "Bash" })).toBe(39);
+      expect(pausedRun({})).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
     const bullet = (
       defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
-        b.includes("These refuse inside a run"),
+        b.includes("These refuse inside a run that the API"),
       ) ?? ""
     ).replace(/\s+/g, " ");
     for (const named of [
       "that the API or `crewhaus runs` starts",
+      "and when an agent's tool starts them",
       "counts as a Home job",
       "Re-anchoring a baseline",
       "`crewhaus approvals grant`, `deny`, `supersede`, `defer` and `revoke`",
       "`inbox decide`, `defer` and `undefer`",
-      "every change with `delegations` but `apply`",
+      "every change with `delegations` (`apply` refuses only when an agent's tool starts it)",
+      "A run's own hooks count as the run does, and its local MCP servers as an agent's tool",
+      "there `--ignore-pause` counts for nothing, so a run, an eval or `daemon submit` on a paused harness exits 39",
       "`budget extend`, `deploy approve`, `work merge` and `revert`",
       "`runs resume --decision`",
       "adopting, rolling back or live-checking a change",
@@ -10330,6 +10362,18 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "erasing what a harness knows",
       "in any other job Home runs too, its hooks included",
       "`crewhaus api` or `--server`",
+      "Acting as you: every change with `crewhaus access`, `create`, `github`, `inbox`, `people`, `repo` and `work`",
+      "`plugins grant` and `revoke`",
+      "`harness adopt`, `fork`, `remove` and `relocate`",
+      "`retire`",
+      "`daemon pause`, `resume`, `disable` and `enable`",
+      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `install` and `uninstall`",
+      "`login` and `logout`",
+      "`runs create`, `cancel` and `retry`",
+      "`changes decline` and `withdraw`",
+      "`project discover` and `exclude`, and connecting or disconnecting a usage file",
+      "`review next` and `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`",
+      "Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`, `people export` and `people erase` still answer",
       "in Home, or run the command itself in your own terminal",
     ]) {
       expect(bullet).toContain(named);
