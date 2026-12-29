@@ -214,10 +214,12 @@ these on: they reach every harness that uses what each one names.
   root such as `/.vol/…`, or it is far longer than the system takes and reads as
   inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
-  covers the call, so write the file's ordinary path. Read from a tool that
-  declares no paths, a relative path that leads out of the working directory is
-  compared where it lands from there, without following links. `Bash` and
-  `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
+  covers the call, so write the file's ordinary path. From a tool that declares no
+  paths, each string that reads as a path, an object's keys and the path a `file:`
+  URL names included, is compared where it lands: from the working directory, or
+  from the home directory when it starts with `~/`, with every link along it
+  followed. Input too large or too deeply nested to check whole is refused. `Bash`
+  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
   this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's

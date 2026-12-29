@@ -8502,6 +8502,45 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A tool that declares no paths: each string it carries is compared where it lands, from
+      // the working directory and from the home directory, with every link along it followed.
+      const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
+      const { MAX_INPUT_DEPTH } = await import("../packages/permission-engine/src/index");
+      const undeclared = (input: unknown) => {
+        const { decision, reason } = evaluateWithReason(
+          { toolName: "Remote", input, readOnly: false, destructive: false },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Remote", source: "yaml" }],
+          },
+          {
+            protectedRoots: roots,
+            workspaceRoots: [ws],
+            homeRoots: [home],
+            textLanding: textLandingReader(ws),
+          },
+        );
+        return { decision, reason };
+      };
+      for (const input of [
+        { path: "../state/hangar/x" },
+        { path: "above/hangar/x" },
+        { path: "~/.crewhaus/settings.json" },
+        { files: { [hangar]: "v" } },
+        { uri: `file://${hangar}/x` },
+      ]) {
+        const { decision, reason } = undeclared(input);
+        expect({ input, decision }).toEqual({ input, decision: "deny" });
+        expect(reason).toContain("names a path where");
+        expect(reason).toContain("no rule can allow that");
+      }
+      let deep: unknown = "x";
+      for (let i = 0; i <= MAX_INPUT_DEPTH; i++) deep = [deep];
+      const unread = undeclared(deep);
+      expect(unread.decision).toBe("deny");
+      expect(unread.reason).toContain("holds more, or is nested deeper, than can be checked");
+      expect(undeclared({ path: "src/x.ts" }).decision).toBe("allow");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -8515,6 +8554,10 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(floor).toContain(
       "Rules and approvals read that place too: an allow covers the call only when it covers that place.",
     );
+    expect(floor).toContain(
+      "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
+    );
+    expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
