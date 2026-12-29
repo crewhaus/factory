@@ -38,6 +38,7 @@
  */
 
 import { api, getSession, setSession } from "./api.js";
+import { clearTranscript } from "./assistant/model.js";
 import { canSeal, makeSeal } from "./sealed.js";
 
 const DB_NAME = "crewhaus-home";
@@ -516,10 +517,14 @@ export function recover() {
   return recovering;
 }
 
-/** Sign out: end the session at Home, clear it here, and, when asked, forget this browser. */
+/**
+ * Sign out: end the session at Home, clear it here with what this tab kept of a
+ * conversation with the assistant, and, when asked, forget this browser.
+ */
 export async function signOut({ forget = false } = {}) {
   const answer = await api.authSignOut();
   setSession(null);
+  clearTranscript();
   markSignedOut(true);
   if (forget) await forgetDevice();
   return answer.ok || answer.status === 401;

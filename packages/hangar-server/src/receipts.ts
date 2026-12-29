@@ -18,8 +18,8 @@
  * | any other throw, or another 5xx | `unknown` (`failed` for a write that is safe to repeat) |
  *
  * The outcome's words are fixed per code, never the handler's text. The answer keeps its
- * status and every field, and gains `receipt`, masked like the rest; a body that is not a
- * JSON object gains the `x-crewhaus-command` header instead.
+ * status and every field, and gains `receipt`, as the caller may read it and masked like the
+ * rest; a body that is not a JSON object gains the `x-crewhaus-command` header instead.
  */
 import { existsSync } from "node:fs";
 import {
@@ -39,11 +39,13 @@ import {
   outcomeOf,
 } from "@crewhaus/control-service";
 import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-registry";
+import { currentRequestAccess } from "./access";
 import { type CommandContext, commandContext } from "./command-context";
 import { HttpError, errResponse, json } from "./http";
 import { type TextScrubber, maskDeep } from "./mask";
 import { matchRequest } from "./route-match";
 import type { RouteRow } from "./route-table";
+import { receiptFor } from "./v1/host-name";
 
 export { commandFields, currentCommand, noteNeed } from "./command-context";
 
@@ -200,7 +202,7 @@ function withReceiptOn(handled: Handled, receipt: CommandReceipt, scrub: TextScr
     // A body that was never read streams through as it is.
     return new Response(handled.text ?? response.body, { status: response.status, headers });
   }
-  const merged = { ...body, receipt: maskDeep(receipt, scrub) };
+  const merged = { ...body, receipt: maskDeep(receiptFor(receipt, currentRequestAccess()), scrub) };
   return new Response(`${JSON.stringify(merged)}\n`, { status: response.status, headers });
 }
 
@@ -361,7 +363,10 @@ export function createReceipts(deps: ReceiptsDeps): WithReceipt {
       const terminal = ["succeeded", "failed", "rejected", "cancelled"].includes(
         answer.receipt.state,
       );
-      return json({ receipt: maskDeep(answer.receipt, scrub) }, terminal ? 200 : 202, {
+      const shown = {
+        receipt: maskDeep(receiptFor(answer.receipt, currentRequestAccess()), scrub),
+      };
+      return json(shown, terminal ? 200 : 202, {
         [IDEMPOTENT_REPLAYED_HEADER]: "true",
       });
     }
