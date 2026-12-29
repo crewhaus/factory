@@ -84,10 +84,12 @@ export function jobArgv(kind: JobKind, options: JobOptions = {}): string[] {
  * not the local user such a command runs as, so there these are made only when
  * {@link HOME_JOB_OWNER_ENV} is exactly `"1"`:
  *
- *  - deciding a request: `crewhaus approvals grant|deny|supersede|defer|revoke`,
- *    `inbox decide|defer|undefer`, every change with `delegations` but `apply`,
- *    `budget extend`, `deploy approve`, `work merge|revert` and `runs resume --decision`,
- *    which the job Home queued for that decision ({@link RUNS_RESUME_JOB_KIND}) also makes;
+ *  - what acts as this computer's user: every verb with the word `person` in the command
+ *    line's table of who may start what (`VERB_STARTERS`, `apps/cli/src/verb-starters.ts`),
+ *    which its dispatch asks before the verb runs;
+ *  - running once past the operator's pause with `--ignore-pause`;
+ *  - `runs resume --decision`, which the job Home queued for that decision
+ *    ({@link RUNS_RESUME_JOB_KIND}) also makes;
  *  - re-anchoring a lineage, pinning over or loosening a protected criterion, a change to what
  *    the spec lets a harness do, setting Home's model, removing a harness a setup made, erasing
  *    what a harness knows (a person's data copied into another harness included), and a write

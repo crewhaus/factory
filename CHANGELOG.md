@@ -449,11 +449,15 @@ these on: they reach every harness that uses what each one names.
   `FormatCheck` and `Diagnostics`; the Git tools, hooks included, and `DiffLint`;
   `WorkspaceCheck` and `WorkspacePublish`, for checks that run on this computer;
   `ArchiveCreate`, `ArchiveExtract` and `MediaProbe`; `CompileBundle` and
-  `CliVersionPin`. `crewhaus approvals` refuses to decide, supersede, defer or
-  revoke under it (exit 51). The same programs get an empty `CREWHAUS_SERVER`, so
-  a `crewhaus` command in them acts on this computer unless it names a Home with
-  `--server`. It marks a tool's child; it is not a boundary. A test suite that
-  runs `crewhaus approvals` itself passes that command an environment of its own.
+  `CliVersionPin`. A local MCP server has it set to `mcp__<server>`, whatever its
+  `env` says, and a hook has it as the run that starts it does. The commands
+  listed under "These refuse inside a run" refuse under it, and so does
+  `delegations apply` (exit 51). The programs of those tools and a local MCP server
+  also get an empty `CREWHAUS_SERVER`, so a `crewhaus` command in them acts on this
+  computer unless it names a Home with `--server`. It marks a tool's child; it is
+  not a boundary.
+  A test suite that runs a command that acts as you passes that command an
+  environment of its own.
   `Bash` hands its command the environment as it is when the command starts, so a
   variable the run set after it started reaches it too.
 
@@ -1193,8 +1197,8 @@ these on: they reach every harness that uses what each one names.
   of these files is a link, or sits under one, the file it leads to inside the
   harness's directory asks too, and so does what a link kept in `skills/` or in
   an MCP server's directory leads to. Such a request, and a command line that
-  names the harness's own setup, waits for the owner. Recompile a daemon to pick
-  this up.
+  names the harness's own setup, by a file's name alone or by `skills` as well,
+  waits for the owner. Recompile a daemon to pick this up.
 
 - **The message about a refused spec stays short.** It names the first 50
   problems, each with a short path, and says how many more there are. The
@@ -1210,6 +1214,38 @@ these on: they reach every harness that uses what each one names.
   `npm publish` or another of the commands that always ask. List the command
   itself, such as `npx tsc`. Suggestions made from what people approve leave
   these out too.
+
+- **Under an agreement, every built-in tool that runs a command line on this
+  computer runs on its own only what the agreement lists.** `RunTests`,
+  `RunBuild`, `RunPipeline`, `ProcessStart` and `Retry` run the listed commands
+  on their own, as `Bash` and `RunCommand` do, once the owner allowed them on
+  this computer and while drafts run on their own. That holds whether the
+  agreement places such a tool in `research`, `draft`, `publish` or no class.
+  Place it in `ship` to have it ask each time. Anything not listed asks.
+  `Format`, which also writes the files it is given, asks each time. Recompile a
+  daemon to pick this up.
+
+- **Under an agreement, a command line that names a ship command waits for the
+  person the agreement names for shipping,** whichever built-in tool runs it on
+  this computer and wherever in the line the command stands. The ship commands
+  are `git push`, `git send-pack`, `git http-push`, `gh pr merge`, `gh release`,
+  `gh api`, `npm publish`, `bun publish`, `pnpm publish`, `yarn publish`,
+  `yarn npm publish`, `crewhaus deploy`, `crewhaus work merge` and
+  `crewhaus work revert`. A line that sets a git alias counts as one. A line that
+  also names the harness's own setup waits for the owner. A line that only looks
+  like a ship command, such as `bun test publish.test.ts` or `npm run pull`, asks
+  too, and an agreement that lists one is refused when it compiles.
+
+- **Under an agreement, a listed command asks first when its line holds a
+  variable or a substitution,** inside quotes too and whichever tool runs it. A
+  `Bash` line that holds a file pattern, a `~` path or a brace list asks as well,
+  and so does any line that names a shell as a word of its own, with options, such
+  as `find . -exec sh -c 'wc -l' {} +`, or as its last word, such as
+  `ssh host bash`. The line's first word does not count.
+  A listed command that ends in an option, such as `tsc --noEmit`, runs on its
+  own only as written. A line that holds a variable or a substitution, a `Bash`
+  line that holds a `~` path, and one with a file pattern that can be one of the
+  setup's names wait for the owner, listed or not.
 
 - **A managed daemon's `schedule:` object honours its time zone and waits any
   length.** It arms with the same schedule runtime as channel and batch: a cron
@@ -1322,6 +1358,68 @@ these on: they reach every harness that uses what each one names.
   open `.crewhaus/review/`. A run's search row leaves out such a conversation's
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
+
+- **A sub-agent's conversation whose transcript is gone is shown only to whom
+  the run that started it is released.** A saved session summary names the runs
+  of its conversation, each with the run that started it (`runs`), and Home's
+  sessions list, session page, inspections, proofs and `inspect/raw` go by
+  them once the transcript is gone, for a customer's conversation as for the
+  harness's own. A summary saved by an earlier release names none, since no run
+  could read a person's notes then, and is decided by the runs Home knows.
+  Session recall and the knowledge index leave out the summary of a
+  conversation that used private profile notes, and of each one its runs
+  started, over any number of steps. There, as in Home, it is the conversation
+  that is kept: when a run of one was started by such a run, so is what its
+  other runs started. Where a conversation did use such notes, they also leave
+  out one that names a starter which can't be told, or whose record of its runs
+  can't be read; when which did can't be told, session recall brings back none.
+
+- **The ratings browser and the list of mined cases show text only to a caller
+  who may read the conversation it is from.** `GET /api/h/:id/feedback` serves
+  a comment or a correction, with who wrote it, and
+  `GET /api/h/:id/data/quarantine` what a case quotes, to a caller with
+  `h.read.content` whom that conversation is not kept from. Every row, score
+  and count stays, and `hidden` says why a text is left out. `inspect/raw`
+  opens a `.jsonl` file of `.crewhaus/feedback/` or
+  `.crewhaus/datasets/_quarantine/` for a caller who gets the text of every
+  record in it. Where something is kept from the caller, so are words quoted
+  from a conversation when nothing left says which runs were in it or what
+  started it, in these lists, in `GET /api/review` and in the attention list; a
+  summary saved by an earlier release doesn't say. With or without people
+  records, for as long as Home has not caught up with a harness's run records,
+  what is quoted from a conversation they name is left out too. When it could
+  not be told whether a conversation used such notes, both lists say so in
+  their note and with `unsure`. An
+  article's older version that was written with private profile notes is not
+  listed, nor, where a conversation used such notes, one that can't be read for
+  who wrote it.
+
+- **The sessions list carries summary text and channel peer names only for
+  callers who may read conversation content.** `GET /api/h/:id/sessions` stays
+  open to `h.read`; without `h.read.content` a saved summary is its counts, a
+  channel conversation has no name or model, and the row says
+  `hidden: ["content"]`. A conversation kept from the caller keeps its id,
+  times and counts and says `hidden: ["people"]`. Search follows the list. An
+  execution's row in the run list, the run detail, its feed, the process view
+  and the dev and MCP server panels leaves out which conversation it ran when
+  that conversation, or what the execution printed, is kept from the caller.
+  With or without people records, for as long as Home has not caught up with a
+  harness's run records, a conversation they name has no name or model in the
+  sessions list, whose note says why, and no execution's row names its
+  conversation. The note also says so when a row is kept back because what
+  started its conversation could not be told.
+
+- **A delegated merge never changes what judges it.** With
+  `permissions.delegation.merge` set, a pull request waits for a person when it
+  changes a file or directory a check's words select (in any spelling its
+  runner accepts, including a filter such as `bun test tests/holdout`), the
+  files that define how a check runs (such as `package.json`, a lockfile,
+  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
+  scripts and files they name, a top-level module Python would import ahead
+  of its own, a symbolic link, or a protected path in any spelling a
+  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
+  merge result of their own. A held-out check run by a program Home does not
+  know needs the files that define it listed in `protected_paths`.
 
 - **A request from a conversation that used private notes is shown without its
   input, and can still be decided.** It is marked when it is parked, and so is
@@ -1472,20 +1570,35 @@ these on: they reach every harness that uses what each one names.
   or `.env.<name>` file as a `file:` reference.
 
 - **These refuse inside a run that the API or `crewhaus runs` starts as its own
-  process.** Such a run, with the hooks that prepare it, counts as a Home job that
-  acts for nobody Home decided. They refuse in any other job Home runs too, its
-  hooks included, unless Home decided that whoever asked for the job may make
-  them. Make the change in Home, or run the command itself in your own terminal.
+  process, and when an agent's tool starts them.** Such a run, with the hooks that
+  prepare it, counts as a Home job that acts for nobody Home decided. They refuse
+  in any other job Home runs too, its hooks included, unless Home decided that
+  whoever asked for the job may make them. A run's own hooks count as the run
+  does, and its local MCP servers as an agent's tool. Make the change in Home, or
+  run the command itself in your own terminal.
   - Deciding a request: `crewhaus approvals grant`, `deny`, `supersede`, `defer`
     and `revoke`, `inbox decide`, `defer` and `undefer`, every change with
-    `delegations` but `apply`, `budget extend`, `deploy approve`, `work merge`
-    and `revert`, and `runs resume --decision`.
+    `delegations` (`apply` refuses only when an agent's tool starts it),
+    `budget extend`, `deploy approve`, `work merge` and `revert`, and
+    `runs resume --decision`.
   - Re-anchoring a baseline, pinning over or loosening a protected criterion,
     changing what the spec lets the harness do, adopting, rolling back or
     live-checking a change, setting Home's model, removing a harness a setup
     made, erasing what a harness knows (a person's data copied into another
     harness included), and changing something in a Home with `crewhaus api` or
     `--server`.
+  - Acting as you: every change with `crewhaus access`, `create`, `github`,
+    `inbox`, `people`, `repo` and `work`; `plugins grant` and `revoke`;
+    `harness adopt`, `fork`, `remove` and `relocate`; `retire`; `daemon pause`,
+    `resume`, `disable` and `enable`; `hangar`, `hangar serve`, `open`, `qr`,
+    `rotate-token`, `install` and `uninstall`; `login` and `logout`; `runs create`,
+    `cancel` and `retry`; `changes decline` and `withdraw`; `project discover` and
+    `exclude`, and connecting or disconnecting a usage file; `review next` and
+    `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`.
+    Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`,
+    `people export` and `people erase` still answer.
+  - Running past a pause: there `--ignore-pause` counts for nothing, so a run, an
+    eval or `daemon submit` on a paused harness exits 39.
 
 ## [0.8.3] - 2026-11-15
 

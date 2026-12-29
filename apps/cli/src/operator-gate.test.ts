@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { readOperatorRecord } from "@crewhaus/control-records";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { entryPointMode, entryRefusalLine, gateEntryPoint } from "./operator-gate";
 import { resolveScheduleJob } from "./schedule-generate";
 
@@ -57,12 +58,17 @@ function harness(state: State): string {
 }
 
 /** Run the gate the way `index.ts` does, capturing what it prints and how it exits. */
-function gate(dir: string, argv: readonly string[]): { exit?: number; out: string } {
+function gate(
+  dir: string,
+  argv: readonly string[],
+  env: Readonly<Record<string, string>> = {},
+): { exit?: number; out: string } {
   let out = "";
   let exit: number | undefined;
   const [subcommand = "", ...rest] = argv;
   gateEntryPoint(subcommand, rest, {
     cwd: dir,
+    env,
     write: (line) => {
       out += line;
     },
@@ -229,6 +235,36 @@ describe("gateEntryPoint", () => {
     expect(unreadable).toStartWith("The operator record can't be read (");
     expect(unreadable).toContain("operator.json");
     expect(unreadable).toEndWith("), so nothing runs here.\n");
+  });
+
+  test("--ignore-pause counts only when a person, or a job with the owner's part, started the command", () => {
+    const flagged = ROWS.filter((row) => row.mode === "run").map((row) => [
+      ...row.argv,
+      "--ignore-pause",
+    ]);
+    expect(flagged.length).toBe(8);
+    for (const argv of flagged) {
+      const dir = harness("paused");
+      for (const env of [
+        { CREWHAUS_AGENT_TOOL: "Bash" },
+        homeSpawnEnv({}, undefined, {}),
+        homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {
+          CREWHAUS_AGENT_TOOL: "Bash",
+        }),
+      ]) {
+        expect([argv.join(" "), gate(dir, argv, env)]).toEqual([
+          argv.join(" "),
+          {
+            exit: 39,
+            out: "New work is paused on gate-fixture. A person reopens it with `crewhaus daemon resume`.\n",
+          },
+        ]);
+      }
+      const owners = homeSpawnEnv({ needs: ["h.spec.edit.security"] }, undefined, {});
+      for (const env of [{}, owners]) {
+        expect([argv.join(" "), gate(dir, argv, env).exit]).toEqual([argv.join(" "), undefined]);
+      }
+    }
   });
 
   test("a scheduled unit's command is refused on a disabled harness", () => {
@@ -449,7 +485,7 @@ describe("a used-up budget period", () => {
   test("the refusal names the day the period renews in its own zone", () => {
     const dir = harness("absent");
     const line = (zone?: string) =>
-      entryRefusalLine("spend", "budget", dir, "2026-11-30T23:00:00.000Z", zone);
+      entryRefusalLine("spend", "budget", dir, true, "2026-11-30T23:00:00.000Z", zone);
     // A Berlin month renews at local midnight on 1 Dec, 23:00 UTC the day before.
     expect(line("Europe/Berlin")).toContain("until it renews on 1 Dec 2026");
     expect(line()).toContain("until it renews on 30 Nov 2026");
@@ -462,11 +498,15 @@ describe("a used-up budget period", () => {
 });
 
 describe("the crewhaus binary", () => {
-  const cli = async (dir: string, args: readonly string[]) => {
+  const cli = async (
+    dir: string,
+    args: readonly string[],
+    extra: Readonly<Record<string, string>> = {},
+  ) => {
     const proc = Bun.spawn([process.execPath, CLI_PATH, ...args], {
       cwd: dir,
       // No credentials: a run the gate lets through fails before any model call.
-      env: { PATH: process.env["PATH"] ?? "", HOME: dir, CREWHAUS_NO_REGISTRY: "1" },
+      env: { PATH: process.env["PATH"] ?? "", HOME: dir, CREWHAUS_NO_REGISTRY: "1", ...extra },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -490,6 +530,13 @@ describe("the crewhaus binary", () => {
     const ignored = await cli(paused, ["run", "crewhaus.yaml", "--prompt", "x", "--ignore-pause"]);
     expect(ignored.stderr).toContain("Running although new work is paused (--ignore-pause).");
     expect(ignored.exitCode).not.toBe(39);
+    const byAnAgent = await cli(
+      paused,
+      ["run", "crewhaus.yaml", "--prompt", "x", "--ignore-pause"],
+      { CREWHAUS_AGENT_TOOL: "Bash" },
+    );
+    expect(byAnAgent.stderr).toContain("A person reopens it");
+    expect(byAnAgent.exitCode).toBe(39);
 
     // A spec reached through a link into a disabled harness exits at the gate.
     const enabled = harness("absent");

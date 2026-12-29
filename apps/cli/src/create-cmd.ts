@@ -111,7 +111,7 @@ import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { terminalSafe } from "@crewhaus/run-inspect";
 import { sandboxAvailableFromEnv } from "@crewhaus/sandbox";
 import { approvalsCommand } from "./approvals-cmd";
-import { agentToolRefusal, creationDeps, jobLine } from "./create-job";
+import { creationDeps, jobLine } from "./create-job";
 import type { RunSelf } from "./create-made";
 import { directControl } from "./daemon-cmd";
 import { type FamilyArgs, parseFamilyArgs as parseArgs } from "./family-args";
@@ -200,8 +200,6 @@ const USAGE = [
   "  here or in Home. Nothing runs until you start the harness. --json prints the record.",
 ];
 
-const READS: ReadonlySet<Sub> = new Set(["catalog", "list", "show", "gates"]);
-
 export class CreateCmdError extends Error {
   constructor(
     message: string,
@@ -248,10 +246,6 @@ async function commandLines(argv: readonly string[], deps: CreateDeps): Promise<
   const rest = argv.slice(1);
   const args = parseArgs(label, rest, CLI_FAMILY.sub[verb].flags);
   const env = deps.env ?? process.env;
-  const writes =
-    verb === "model" ? args.positional.length > 0 || args.booleans.has("clear") : !READS.has(verb);
-  const byTool = writes ? agentToolRefusal(verb, env) : undefined;
-  if (byTool !== undefined) return byTool;
   try {
     return await runVerb(verb, args, env, deps);
   } catch (err) {

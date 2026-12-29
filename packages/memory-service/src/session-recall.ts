@@ -20,7 +20,8 @@
  */
 
 import { readdir } from "node:fs/promises";
-import { SESSION_ID_RE, type SessionSummary } from "@crewhaus/session-store";
+import { join } from "node:path";
+import { SESSION_ID_RE, type SessionSummary, touchedSummaries } from "@crewhaus/session-store";
 import { openForRead } from "@crewhaus/tool-safety/fs";
 
 /** The recall seam the composition root folds into the auto-recall bundle. */
@@ -48,6 +49,8 @@ export type SessionSummaryRecall = {
 export type CreateSessionSummaryRecallOptions = {
   /** The sessions-index directory (`<crewhausDir>/sessions-index`). */
   readonly indexDir: string;
+  /** Where the session logs are. Default: `sessions` beside `indexDir`. */
+  readonly sessionRoot?: string;
   /** Where a skipped record is reported, once per reason. */
   readonly log?: (line: string) => void;
 };
@@ -143,6 +146,7 @@ export function createSessionSummaryRecall(
   opts: CreateSessionSummaryRecallOptions,
 ): SessionSummaryRecall {
   const { indexDir } = opts;
+  const sessionRoot = opts.sessionRoot ?? join(indexDir, "..", "sessions");
   const reported = new Set<string>();
   const skip = (why: string): void => {
     if (reported.has(why)) return;
@@ -158,6 +162,10 @@ export function createSessionSummaryRecall(
    * auto-recall, and so every turn, for ever) and never past
    * {@link SESSION_SUMMARY_MAX_BYTES}. Anything else is skipped, and each
    * reason is logged once.
+   *
+   * A summary of a conversation that used private profile notes, or that counts as one by what
+   * the summaries say of who started whom (session-store `touchedAmong`), is left out, before
+   * any is ranked. When which did can't be told, all are.
    */
   async function loadSummaries(): Promise<SessionSummary[]> {
     let files: string[];
@@ -168,30 +176,50 @@ export function createSessionSummaryRecall(
     } catch {
       return []; // index dir absent — nothing indexed yet.
     }
-    const out: SessionSummary[] = [];
+    /** Each summary, and each file named for a conversation that is not one or can't be read. */
+    const found: { readonly sessions: readonly string[]; readonly summary: unknown }[] = [];
     for (const file of files) {
+      const name = file.slice(0, -".json".length);
+      const other = (summary?: unknown): void => {
+        if (SESSION_ID_RE.test(name)) found.push({ sessions: [name], summary });
+      };
       const read = await openForRead(indexDir, file, {
         maxBytes: SESSION_SUMMARY_MAX_BYTES,
         followLeafSymlink: false,
       });
       if (!read.ok) {
         // A record removed since the listing is no news.
-        if (read.code !== "not-found") skip(read.reason);
+        if (read.code !== "not-found") {
+          skip(read.reason);
+          other();
+        }
         continue; // a single unreadable record must not abort recall.
       }
       if (read.truncated) {
         skip(`${file} is larger than ${SESSION_SUMMARY_MAX_BYTES} bytes, so it was not read`);
+        other();
         continue;
       }
       let parsed: unknown;
       try {
         parsed = JSON.parse(read.text);
       } catch {
+        other();
         continue;
       }
-      if (isSessionSummary(parsed)) out.push(parsed);
+      if (isSessionSummary(parsed)) {
+        found.push({ sessions: [name, parsed.sessionId], summary: parsed });
+      } else other(parsed);
     }
-    return out;
+    if (!found.some(({ summary }) => isSessionSummary(summary))) return [];
+    const touched = touchedSummaries(indexDir, sessionRoot, found);
+    if (touched.undetermined) {
+      skip("which conversations used private profile notes could not be read, so none is recalled");
+      return [];
+    }
+    return found.flatMap((saved) =>
+      isSessionSummary(saved.summary) && !touched.leftOut(saved) ? [saved.summary] : [],
+    );
   }
 
   async function ranked(query: string, k: number): Promise<SessionSummary[]> {

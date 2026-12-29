@@ -48,7 +48,7 @@ export function jobLine(answer: JobAnswer): string {
 
 export type CreateJobOutput = { readonly lines: readonly string[]; readonly exitCode: number };
 
-/** What a command that changes a session answers when an agent's tool started it. */
+/** What a command that asks for itself answers when an agent's tool started it. */
 export function agentToolRefusal(
   verb: string,
   env: Env,

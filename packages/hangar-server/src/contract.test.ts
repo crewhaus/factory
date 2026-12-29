@@ -43,7 +43,13 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { loadAccessSnapshot, openAccess } from "@crewhaus/access-control";
 import { createContinuityStore } from "@crewhaus/continuity-store";
-import { type Ledger, casAppend, deploymentsLedger, foldStates } from "@crewhaus/control-records";
+import {
+  type Ledger,
+  casAppend,
+  controlPaths,
+  deploymentsLedger,
+  foldStates,
+} from "@crewhaus/control-records";
 import { commandsLedgerOf, workspaceCommandsLedger } from "@crewhaus/control-service";
 import { resolveBundle } from "@crewhaus/harness-supervisor";
 import { specRevision } from "@crewhaus/ir/policy";
@@ -212,6 +218,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["sessions[].updatedAt", "string"],
     ["sessions[].lastTurnIndex", "number"],
     ["sessions[].evicted", "boolean"],
+    ["sessions[].hidden", "array|undefined"],
   ],
   // views/sessions.js transcript (via util.interleaveTranscript)
   session: [
@@ -964,7 +971,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   datasets: m3Read(["datasets", "array"], ["root", "string"]),
   dataset: m3Read(["name", "string"], ["versions", "array"], ["autoMaintained", "string|null"]),
   datasetStatus: m3Read(["datasets", "array"]),
-  datasetQuarantine: m3Read(["entries", "array"], ["files", "array"]),
+  datasetQuarantine: m3Read(["entries", "array"], ["files", "array"], ["unsure", "boolean"]),
   feedback: m3Read(
     ["items", "array"],
     // The watermark and the unprocessed count travel together — "N new
@@ -972,6 +979,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["watermark.present", "boolean"],
     ["watermark.unprocessed", "number"],
     ["balance.total", "number"],
+    ["unsure", "boolean"],
   ),
   fewshot: m3Read(["entries", "array"], ["poolForSpec", "string"]),
   faq: m3Read(["files", "array"], ["path", "string"]),
@@ -1986,6 +1994,30 @@ async function seedContinuity(dir: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 describe("UI route contract", () => {
+  test("a conversation kept from the reader is a row with the marker the sessions view reads", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const [kept, plain] = ["sess_00000000000000c1", "sess_00000000000000c2"];
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "kept"), {
+        sessions: [kept, plain].map((id) => ({ id, name: "a talk" })),
+        sessionIndex: { sess_00000000000000c3: { summarizedAt: iso(NOW - DAY) } },
+      });
+      const touched = join(dir, controlPaths(dir).peopleTouchedFile);
+      mkdirSync(join(touched, ".."), { recursive: true });
+      const row = { v: 1, at: iso(NOW - DAY), session: kept };
+      writeFileSync(touched, `${JSON.stringify(row)}\n`);
+      const reg = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
+      const { body } = await t.api(`/api/h/${(reg.body["entry"] as { id: string }).id}/sessions`);
+      const rows = body["sessions"] as Array<Record<string, unknown>>;
+      // The view reads the same fields of it as of any other live row.
+      assertViewReads("sessions", { ...body, sessions: rows.filter((each) => !each["evicted"]) });
+      expect(rows.find((each) => each["id"] === kept)?.["hidden"]).toEqual(["people"]);
+      expect(rows.find((each) => each["id"] === plain)?.["hidden"]).toBeUndefined();
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // boots a Home
+
   test("every route in the console's map answers with what its view reads (and writes take effect)", async () => {
     const ROUTES = await loadRoutes();
     // The plugin fixture lives beside the workspace the server creates, so

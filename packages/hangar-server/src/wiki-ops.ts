@@ -63,6 +63,7 @@
  */
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { HarnessRead, UNREGISTERED_HRN, writtenWithProfile } from "@crewhaus/knowledge-index";
 import {
   type WikiArticle,
   type WikiArticleStatus,
@@ -73,7 +74,7 @@ import {
   parseArticle,
 } from "@crewhaus/wiki-store";
 import { currentCommand } from "./command-context";
-import { MAX_TEXT_BYTES } from "./constants";
+import { MAX_TEXT_BYTES, SESSION_ID_RE } from "./constants";
 import { HttpError } from "./http";
 import { readTextCapped } from "./jsonl";
 import { headingText } from "./line-parts";
@@ -212,6 +213,9 @@ export type ArticleRead = {
   /** True when the file carries no parseable frontmatter — rendered as a
    *  document, and flagged, rather than hidden. */
   readonly malformed: boolean;
+  /** True when the file says that a conversation wrote this version, and not which one, or
+   *  can't be read for it. */
+  readonly writerLost: boolean;
   readonly truncated: boolean;
 };
 
@@ -223,6 +227,10 @@ export function headingTitle(body: string, fallback: string): string {
   }
   return fallback;
 }
+
+/** The front matter of an article that parsed: what is above its body. */
+const frontmatterOf = (text: string): string => text.slice(0, text.indexOf("\n---", 4));
+const NAMES_WRITER_RE = /^["']?createdBy["']?\s*:/m;
 
 /**
  * Read one article file tolerantly. Nothing is written.
@@ -270,6 +278,10 @@ function readArticleFile(
             },
       authorKind: parsed.author?.kind ?? null,
       malformed: false,
+      writerLost:
+        parsed.createdBy === undefined
+          ? NAMES_WRITER_RE.test(frontmatterOf(text))
+          : !SESSION_ID_RE.test(parsed.createdBy.sessionId),
       truncated,
     };
   } catch {
@@ -290,6 +302,7 @@ function readArticleFile(
       createdBy: null,
       authorKind: null,
       malformed: true,
+      writerLost: true,
       truncated,
     };
   }
@@ -524,10 +537,29 @@ function authorOf(snapshot: ArticleRead): "operator" | "agent" {
 }
 
 /**
+ * Whether a frozen version was written in a conversation that used a person's profile: such a
+ * version is not there for any reader. Where a conversation of the harness did, one that can't
+ * be read for who wrote it counts as one. The harness's records are read once for the versions
+ * of one request.
+ */
+function keptVersions(ctx: M3Context): (snapshot: ArticleRead) => boolean {
+  const read = new HarnessRead({
+    harnessDir: harnessDirOf(ctx),
+    hrn: ctx.entry?.id ?? UNREGISTERED_HRN,
+  });
+  return ({ createdBy, writerLost }) =>
+    writerLost
+      ? read.touchedSessions().any
+      : createdBy !== null &&
+        writtenWithProfile(read, { createdBy: { sessionId: createdBy.sessionId } });
+}
+
+/**
  * `GET /api/h/:id/memory/wiki/:slug/versions` — the version list.
  *
  * From `wiki/versions/<slug>/<n>.md`. Each entry: version, timestamp, author
- * (agent session vs operator) and size. Containment-checked per file.
+ * (agent session vs operator) and size. Containment-checked per file. A version written with
+ * private profile notes is not in it.
  */
 export const wikiVersions: M3Handler = (ctx) => {
   const slug = validSlug(ctx);
@@ -539,6 +571,8 @@ export const wikiVersions: M3Handler = (ctx) => {
   );
   const versionsDir = join(target.dir, "versions", slug);
   const versions: Array<Record<string, unknown>> = [];
+  const isKept = keptVersions(ctx);
+  let kept = 0;
   for (const name of listDirSafe(existsSync(versionsDir) ? versionsDir : undefined)) {
     if (!name.endsWith(".md")) continue;
     const stem = name.slice(0, -".md".length);
@@ -547,6 +581,10 @@ export const wikiVersions: M3Handler = (ctx) => {
     const path = containedPath(ctx, [...target.prefix, "versions", slug, name]);
     const snapshot = readArticleFile(path, slug);
     if (snapshot === null || path === undefined) continue;
+    if (isKept(snapshot)) {
+      kept += 1;
+      continue;
+    }
     let bytes = 0;
     try {
       bytes = statSync(path).size;
@@ -574,7 +612,9 @@ export const wikiVersions: M3Handler = (ctx) => {
         : versions.length === 0
           ? current === null
             ? "no article with that slug yet"
-            : "this article has never been edited — version 1 is still the live file"
+            : kept > 0
+              ? "this article has no older version that can be shown"
+              : "this article has never been edited — version 1 is still the live file"
           : null,
       null,
       versions.length > 0 ? null : onThredz ? "unsupported" : "no-data",
@@ -589,7 +629,8 @@ export const wikiVersions: M3Handler = (ctx) => {
 
 /**
  * `GET /api/h/:id/memory/wiki/:slug/versions/:version` — one frozen version
- * with its diff against the live article. Masked as prose.
+ * with its diff against the live article. Masked as prose. One written with private profile
+ * notes is answered as one that is not there.
  */
 export const wikiVersion: M3Handler = (ctx) => {
   const slug = validSlug(ctx);
@@ -619,7 +660,7 @@ export const wikiVersion: M3Handler = (ctx) => {
     containedPath(ctx, [...target.prefix, "versions", slug, `${version}.md`]),
     slug,
   );
-  if (snapshot === null) {
+  if (snapshot === null || keptVersions(ctx)(snapshot)) {
     return {
       ...readBase(
         false,

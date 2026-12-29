@@ -1,16 +1,19 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
+import { IN_PROPORTION, growth } from "./__test__/work";
 import { append } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
 import {
@@ -22,6 +25,7 @@ import {
   runStartersIn,
   startedByNothing,
   subAgentsStartedBy,
+  summaryRunsOf,
   touchedUndetermined,
 } from "./people";
 import { removeTempDirs, snapshotTree, tempDir, tempFileCount } from "./test-helpers";
@@ -934,7 +938,33 @@ describe("runStartersIn: who started each run and each child conversation", () =
     expect(found.stamps.has(KID)).toBe(false);
     expect(found.starts.get(NEXT)).toEqual([{ session: S2 }]);
     expect(found.stamps.get(RUN)?.sessions).toEqual([S1, S2]);
+    // Such a line is the only word on where a run ran whose own log is gone.
+    expect([...found.ranIn]).toEqual([
+      [KID, [CHILD]],
+      [NEXT, [GRANDCHILD]],
+    ]);
   });
+
+  test("what the lines repeat is said once, and costs what the lines are", async () => {
+    const twice = runStartersIn(
+      logs({
+        [S1]: [stamp(RUN), child(KID, CHILD), stamp(RUN), child(KID, CHILD), child(KID, S2)],
+      }),
+    );
+    expect(twice.starts.get(KID)).toEqual([{ run: RUN, session: S1 }]);
+    expect(twice.stamps.get(RUN)?.sessions).toEqual([S1]);
+    expect(twice.ranIn.get(KID)).toEqual([CHILD, S2]);
+    // One conversation that a run of its own started each time.
+    const grows = await growth((size) => {
+      const each = Array.from(
+        { length: size },
+        (_, i) => `run_${i.toString(16).padStart(16, "0")}`,
+      );
+      const dir = logs({ [S1]: each.flatMap((run) => [stamp(run), child(KID, CHILD)]) });
+      return () => expect(runStartersIn(dir).starts.get(CHILD)).toHaveLength(size);
+    }, 100);
+    expect(grows).toBeLessThan(IN_PROPORTION);
+  }, 60_000);
 
   test("a child on a federated peer is left out, and so is an id of no shape", () => {
     const found = runStartersIn(
@@ -986,6 +1016,173 @@ describe("runStartersIn: who started each run and each child conversation", () =
       removeTempDirs();
     }
   }, 20_000); // writes and removes 4097 files
+});
+
+describe("runStartersIn: a conversation whose log is gone, by its saved summary", () => {
+  const RUN = "run_00000000000000a1";
+  const KID = "run_00000000000000c1";
+  /** A folder of saved summaries, each as given. */
+  function saved(of: Readonly<Record<string, unknown>>): string {
+    const dir = tempDir();
+    for (const [session, summary] of Object.entries(of)) {
+      const text = typeof summary === "string" ? summary : JSON.stringify(summary);
+      writeFileSync(join(dir, `${session}.json`), text);
+    }
+    return dir;
+  }
+  const asLog = (session: string, stamps: readonly unknown[]): string => {
+    const dir = tempDir();
+    const lines = stamps.map((payload) => `${JSON.stringify({ kind: "run_stamp", payload })}\n`);
+    writeFileSync(join(dir, `${session}.jsonl`), lines.join(""));
+    return dir;
+  };
+
+  test("answers as the stamps of that log would", () => {
+    const runs = [{ run: KID, parent: RUN }, { run: RUN }];
+    const found = runStartersIn(tempDir(), { summaries: saved({ [CHILD]: { runs } }) });
+    expect(found.starts.get(KID)).toEqual([{ run: RUN, session: CHILD }]);
+    expect(found.stamps.get(KID)).toEqual({ sessions: [CHILD], first: false });
+    expect(found.stamps.get(RUN)).toEqual({ sessions: [CHILD], first: true });
+    expect(found).toEqual(runStartersIn(asLog(CHILD, runs)));
+  });
+
+  test("a start that names no run of this harness is no start, and not that nothing started it", () => {
+    for (const parent of ["", "fedrun_abc1"]) {
+      const runs = [{ run: KID, parent }];
+      const found = runStartersIn(tempDir(), { summaries: saved({ [CHILD]: { runs } }) });
+      expect([parent, found.starts.size, found.unread]).toEqual([parent, 0, 0]);
+      expect(found.stamps.get(KID)).toEqual({ sessions: [CHILD], first: false });
+      expect(found).toEqual(runStartersIn(asLog(CHILD, runs)));
+    }
+    const peer = saved({ [CHILD]: { runs: [{ run: "fedrun_abc1", parent: RUN }] } });
+    expect(runStartersIn(tempDir(), { summaries: peer }).stamps.size).toBe(0);
+  });
+
+  test("a log that is there is asked itself, in whichever folder it is", () => {
+    const summaries = saved({ [CHILD]: { runs: [{ run: KID, parent: RUN }] } });
+    const here = asLog(CHILD, [{ run: KID }]);
+    for (const roots of [here, [tempDir(), here]]) {
+      const found = runStartersIn(roots, { summaries });
+      expect([found.starts.size, found.stamps.get(KID)?.first]).toEqual([0, true]);
+    }
+  });
+
+  test("a log that is there and says nothing of its runs leaves that to the summary", () => {
+    const summaries = saved({ [CHILD]: { runs: [{ run: KID, parent: RUN }] } });
+    const event = (kind: string, payload: unknown) => `${JSON.stringify({ kind, payload })}\n`;
+    for (const text of [
+      "",
+      event("user_feedback", { rating: { thumbs: "up" } }),
+      event("run_stamp", {}),
+      event("run_stamp", { run: "fedrun_abc1" }),
+    ]) {
+      const dir = tempDir();
+      writeFileSync(join(dir, `${CHILD}.jsonl`), text);
+      const found = runStartersIn(dir, { summaries });
+      expect([text, found.starts.get(KID)]).toEqual([text, [{ run: RUN, session: CHILD }]]);
+    }
+  });
+
+  test("every folder of summaries is read, and what they say of one conversation is joined", () => {
+    const [own, theirs] = [
+      saved({ [CHILD]: { runs: [{ run: KID, parent: RUN }] } }),
+      saved({
+        [CHILD]: { runs: [{ run: KID, parent: "run_00000000000000a2" }] },
+        [S1]: { runs: "x" },
+      }),
+    ];
+    const summaries = [own, join(tempDir(), "absent"), theirs];
+    const found = runStartersIn(tempDir(), { summaries });
+    expect(found.starts.get(KID)?.map((start) => start.run)).toEqual([RUN, "run_00000000000000a2"]);
+    expect([found.unread, found.truncated]).toEqual([1, false]);
+  });
+
+  test("past what they may hold together no more of them are read, and the answer says so", () => {
+    const summaries = tempDir();
+    try {
+      const add = (i: number) => {
+        const path = join(summaries, `sess_${i.toString(16).padStart(16, "0")}.json`);
+        writeFileSync(path, "");
+        truncateSync(path, 1024 * 1024);
+      };
+      const read = () => {
+        // Each one read is one that holds no summary.
+        const { unread, truncated } = runStartersIn(tempDir(), { summaries });
+        return [unread, truncated];
+      };
+      for (let i = 0; i < 64; i += 1) add(i);
+      expect(read()).toEqual([64, false]);
+      for (let i = 64; i < 70; i += 1) add(i);
+      expect(read()).toEqual([64, true]);
+    } finally {
+      removeTempDirs();
+    }
+  }, 60_000); // reads 128 MiB
+
+  test("one that can't be read whole counts, and one that names no runs doesn't", () => {
+    const outside = join(tempDir(), "summary.json");
+    writeFileSync(outside, JSON.stringify({ runs: [{ run: KID, parent: RUN }] }));
+    const summaries = saved({
+      [S1]: { outcome: "an earlier release's" },
+      [S2]: { runs: "x" },
+      [UNTOUCHED]: "{",
+      "not a session": { runs: "x" },
+    });
+    writeFileSync(join(summaries, `${CHILD}.json`), "");
+    truncateSync(join(summaries, `${CHILD}.json`), 1024 * 1024 + 1);
+    symlinkSync(outside, join(summaries, `${GRANDCHILD}.json`));
+    const found = runStartersIn(tempDir(), { summaries });
+    expect([found.unread, found.truncated, found.starts.size]).toEqual([4, false, 0]);
+    const none = runStartersIn(tempDir(), { summaries: join(tempDir(), "absent") });
+    expect([none.unread, none.truncated]).toEqual([0, false]);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a folder of them that can't be listed counts",
+    () => {
+      const summaries = saved({ [CHILD]: { runs: [{ run: KID, parent: RUN }] } });
+      chmodSync(summaries, 0o000);
+      try {
+        const found = runStartersIn(tempDir(), { summaries });
+        expect([found.unread, found.starts.size]).toEqual([1, 0]);
+      } finally {
+        chmodSync(summaries, 0o700);
+      }
+    },
+  );
+
+  test("past its own cap the answer says it is cut, and one whose log has a stamp takes no place", () => {
+    const summaries = tempDir();
+    const [logs, held] = [tempDir(), "sess_ffffffffffffffff"];
+    try {
+      const stamp = { kind: "run_stamp", payload: { run: RUN } };
+      writeFileSync(join(logs, `${held}.jsonl`), `${JSON.stringify(stamp)}\n`);
+      writeFileSync(join(summaries, `${held}.json`), "{}");
+      const name = (i: number) => `sess_${i.toString(16).padStart(16, "0")}.json`;
+      for (let i = 0; i < 16_384; i += 1) writeFileSync(join(summaries, name(i)), "{}");
+      expect(runStartersIn(logs, { summaries }).truncated).toBe(false);
+      writeFileSync(join(summaries, name(16_384)), "{}");
+      expect(runStartersIn(logs, { summaries }).truncated).toBe(true);
+    } finally {
+      removeTempDirs();
+    }
+  }, 120_000); // writes, reads twice and removes 16,386 files
+});
+
+test("summaryRunsOf: what a summary says of its runs, and whether that is all of it", () => {
+  const RUN = "run_00000000000000a1";
+  expect(summaryRunsOf({ outcome: "x" })).toEqual({ runs: [], whole: true });
+  expect(summaryRunsOf({ runs: [] })).toEqual({ runs: [], whole: true });
+  const good = [{ run: RUN, parent: "" }, { run: RUN }];
+  expect(summaryRunsOf({ runs: good })).toEqual({ runs: good, whole: true });
+  for (const bad of [null, "x", 1, {}, { run: "nope" }, { run: RUN, parent: 7 }]) {
+    expect(summaryRunsOf({ runs: [{ run: RUN }, bad] })).toEqual({
+      runs: [{ run: RUN }],
+      whole: false,
+    });
+  }
+  for (const bad of ["x", null, {}]) expect(summaryRunsOf({ runs: bad }).whole).toBe(false);
+  for (const bad of [undefined, null, [], "x"]) expect(summaryRunsOf(bad).whole).toBe(false);
 });
 
 /** One conversation's log under a harness's own session root. */

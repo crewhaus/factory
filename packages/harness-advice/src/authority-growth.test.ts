@@ -84,6 +84,9 @@ describe("mineAuthorityGrowth", () => {
       "pipenv run pytest",
       // The first two words of these could be listed; the whole line could not.
       "make ship git push origin",
+      "git-push origin",
+      "git config alias.p push",
+      "npm run pull",
       "make check -- x",
       // Two commands, one on each line.
       "make check\nls",

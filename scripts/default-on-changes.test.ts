@@ -4042,7 +4042,7 @@ describe("the release notes name what the decision service changes for every har
   const bulletFor = (needle: string): string =>
     defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "";
 
-  test("a tool's child carries CREWHAUS_AGENT_TOOL, and crewhaus approvals decides nothing under it", async () => {
+  test("a tool's child carries CREWHAUS_AGENT_TOOL, and a command that acts as a person refuses under it", async () => {
     const shell = await bash.execute({ command: 'echo "tool=$CREWHAUS_AGENT_TOOL"' });
     expect(shell).toContain("tool=Bash");
     const program = await runCommand.execute({
@@ -4073,28 +4073,34 @@ describe("the release notes name what the decision service changes for every har
       process.chdir(cwd);
       rmSync(dir, { recursive: true, force: true });
     }
-    let said = "";
-    const code = await runApprovalsCommand(
-      { positional: ["appr_0123456789abcdef"], flags: {} },
-      "grant",
-      {
-        env: { CREWHAUS_AGENT_TOOL: "Bash" },
-        cwd: tmpdir(),
-        identity: { username: "x", hostname: "y" },
-        stdout: () => undefined,
-        stderr: (text) => {
-          said += text;
-        },
-        scopedSessionRoot: () => undefined,
-        isTTY: () => false,
-        ask: async () => "",
-        control: undefined as never,
-        registryDirs: () => [],
-        harnessIdOf: () => undefined,
-      },
+    const { startRefusal } = await import("../apps/cli/src/verb-starters");
+    const grant = ["approvals", "grant", "appr_0123456789abcdef"];
+    const refused = await startRefusal(grant, { CREWHAUS_AGENT_TOOL: "Bash" });
+    expect(refused?.exitCode).toBe(51);
+    expect(refused?.line).toContain("started by an agent's tool; a person makes this change");
+    expect(await startRefusal(grant, {})).toBeUndefined();
+    // It carries out the rules that stand, so a job of Home's may and an agent's tool may not.
+    const { homeSpawnEnv } = await import("../packages/harness-supervisor/src/job-kinds");
+    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
+    expect(await startRefusal(["delegations", "apply"], homeSpawnEnv({}, undefined, {}))).toBe(
+      undefined,
     );
-    expect(code).toBe(51);
-    expect(said).toContain("a person decides approvals");
+    const applied = await runDelegationsCommand(["apply"], {
+      env: { CREWHAUS_AGENT_TOOL: "Bash" },
+    });
+    expect(applied.exitCode).toBe(51);
+    // A hook is told what its run was; a local MCP server is an agent's tool.
+    const { buildHookEnv } = await import("../packages/hooks-engine/src/index");
+    const { buildStdioChildEnv } = await import("../packages/mcp-host/src/client");
+    const marked = { CREWHAUS_AGENT_TOOL: "Bash" };
+    expect(buildHookEnv(marked)["CREWHAUS_AGENT_TOOL"]).toBe("Bash");
+    expect(buildHookEnv({})["CREWHAUS_AGENT_TOOL"]).toBe("");
+    expect(buildStdioChildEnv({ CREWHAUS_AGENT_TOOL: "" }, "notes", {})).toMatchObject({
+      CREWHAUS_AGENT_TOOL: "mcp__notes",
+      CREWHAUS_SERVER: "",
+    });
+    expect((await startRefusal(grant, buildHookEnv(marked)))?.exitCode).toBe(51);
+    expect((await startRefusal(grant, buildStdioChildEnv({}, "notes", {})))?.exitCode).toBe(51);
     const bullet = bulletFor("children carry `CREWHAUS_AGENT_TOOL`").replace(/\s+/g, " ");
     for (const name of [
       "Bash",
@@ -4122,7 +4128,12 @@ describe("the release notes name what the decision service changes for every har
     }
     expect(bullet).toContain("the Git tools, hooks included");
     expect(bullet).toContain("an empty `CREWHAUS_SERVER`");
-    expect(bullet).toContain("exit 51");
+    expect(bullet).toContain(
+      'The commands listed under "These refuse inside a run" refuse under it, and so does `delegations apply` (exit 51)',
+    );
+    expect(bullet).toContain(
+      "A local MCP server has it set to `mcp__<server>`, whatever its `env` says, and a hook has it as the run that starts it does",
+    );
     expect(bullet).toContain("it is not a boundary");
   }, 20_000);
 
@@ -8397,6 +8408,19 @@ describe("the release notes name the agreement's default-on changes", () => {
         classAllows: Object.hasOwn(stamps, "classAllows"),
       }).toEqual({ path, actionClass: "govern", requiredClass: "owner", classAllows: false });
     }
+    // A command line that names one by its file's name alone, or `skills`, waits for the owner too.
+    expect(bullet).toContain("by a file's name alone or by `skills` as well");
+    const bash = { name: "Bash", readOnly: false, scope: "external", destructive: true };
+    for (const command of ["cd eval && cp x dataset.jsonl", "cd skills && cp x y.md"]) {
+      const call = { toolName: "Bash", input: { command }, readOnly: false, destructive: true };
+      expect({
+        command,
+        stamps: parkStamps(bash, call, literal(), "2026-12-01T00:00:00.000Z"),
+      }).toEqual({
+        command,
+        stamps: expect.objectContaining({ actionClass: "govern", requiredClass: "owner" }),
+      });
+    }
 
     // A linked file asks at the path it leads to, and the bullet says so.
     expect(bullet).toContain(
@@ -8791,6 +8815,204 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(approved("mise exec -- bun test")).toEqual([]);
     expect(bullet).toContain("Suggestions made from what people approve leave these out too");
   });
+
+  /** What the rules an agreement writes for `Bash` and `RunTests` answer for a command line, and who its park names. */
+  const commandLineReader = async (commands: readonly string[]) => {
+    const { expandAuthority, flagsOf } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { parkStamps } = await import("../packages/runtime-core/src/decision-policy");
+    const { operativeValuesOf } = await import("../packages/tool-executor/src/index");
+    const { rules, policy } = expandAuthority(
+      { preset: "prepare", classes: { draft: { commands, checks_on: "this-computer" } } },
+      { tools: ["bash", "runTests"] },
+    );
+    const literal = {
+      revision: "sha256:0",
+      classOf: policy.classOf,
+      raises: policy.raises,
+      allow: policy.allow,
+    };
+    const yaml = rules.map((r) => ({ type: r.type, pattern: r.pattern, source: "yaml" as const }));
+    return (line: string, name: "Bash" | "RunTests" = "Bash") => {
+      const flags = flagsOf(name);
+      if (flags === undefined) throw new Error(`no flags for ${name}`);
+      const input = { command: name === "Bash" ? line : line.split(" ") };
+      const call = {
+        toolName: name,
+        input,
+        operativeValues: operativeValuesOf(flags.operativeArgs as never, input, {}) ?? [],
+        readOnly: flags.readOnly,
+        destructive: flags.destructive,
+      };
+      const tool = { name, readOnly: false, scope: "external" as const, destructive: true };
+      const stamps = parkStamps(tool, call, literal, "2026-12-01T00:00:00.000Z");
+      return {
+        decision: evaluateWithReason(call, "default", { ...emptyRuleSet, yaml }).decision,
+        park: `${stamps.actionClass} ${stamps.requiredClass}`,
+      };
+    };
+  };
+
+  test("under an agreement, each built-in tool that runs a command line follows the listed commands, and a bullet names it", async () => {
+    const { commandToolOf, expandAuthority } = await import(
+      "../packages/permission-engine/src/authority/index"
+    );
+    const { NON_CLI_TOOL_FLAGS, TOOL_FLAGS } = await import(
+      "../packages/tool-registry-manifest/src/flags"
+    );
+    const bullet = bulletFor("every built-in tool that runs a command line on this computer");
+    expect(bullet).not.toBe("");
+    const known = ["Bash", "RunCommand", "HooksManage"];
+    const found = [...Object.values(TOOL_FLAGS), ...Object.values(NON_CLI_TOOL_FLAGS)].filter(
+      (row) => commandToolOf(row) !== undefined && !known.includes(row.name),
+    );
+    const named = [...bullet.matchAll(/`([A-Z][A-Za-z]+)`/g)].map((m) => m[1]);
+    expect(named.filter((name) => !known.includes(name ?? "")).sort()).toEqual(
+      found.map((row) => row.name).sort(),
+    );
+    expect(bullet).toContain("places such a tool in `research`, `draft`, `publish` or no class");
+    const placements = ["research", "draft", "publish", undefined] as const;
+    for (const { key, name, placed } of found.flatMap((row) =>
+      placements.map((cls) => ({ ...row, placed: cls })),
+    )) {
+      const { rules } = expandAuthority(
+        {
+          preset: "prepare",
+          ...(placed !== undefined ? { tools: { [name]: placed } } : {}),
+          classes: { draft: { commands: ["bun test"], checks_on: "this-computer" } },
+        },
+        { tools: [key] },
+      );
+      expect({
+        name,
+        placed,
+        allows: rules.filter((r) => r.type === "alwaysAllow").map((r) => r.pattern),
+        last: rules.at(-1),
+      }).toEqual({
+        name,
+        placed,
+        allows: name === "Format" ? [] : [`${name}(bun test)`, `${name}(bun test *)`],
+        last: expect.objectContaining({ type: "alwaysAsk", pattern: name }),
+      });
+    }
+    expect(bullet).toContain("`Format`, which also writes the files it is given, asks each time");
+    // Placed in `ship`, or while drafts ask, the tool runs nothing on its own.
+    expect(bullet).toContain("Place it in `ship` to have it ask each time");
+    expect(bullet).toContain("while drafts run on their own");
+    const draft = { commands: ["bun test"], checks_on: "this-computer" as const };
+    for (const { key, name } of found) {
+      for (const block of [
+        { preset: "prepare" as const, tools: { [name]: "ship" as const }, classes: { draft } },
+        { preset: "observe" as const, classes: { draft } },
+      ]) {
+        const { rules } = expandAuthority(block, { tools: [key] });
+        expect([name, rules.filter((r) => r.type === "alwaysAllow")]).toEqual([name, []]);
+      }
+    }
+  });
+
+  test("under an agreement, a command line that names a ship command waits for who decides shipping, and a bullet says so", async () => {
+    const { SHIP_COMMAND_FAMILIES } = await import("../packages/tool-categories/src/index");
+    const bullet = bulletFor("a command line that names a ship command waits");
+    expect(bullet).toContain("the person the agreement names for shipping");
+    expect(bullet).toContain("wherever in the line the command stands");
+    // The commands it names are the whole list, no more and no less.
+    const list = /The ship commands are ([^.]*)\./.exec(bullet)?.[1] ?? "";
+    expect([...list.matchAll(/`([^`]+)`/g)].map((m) => m[1]).sort()).toEqual(
+      SHIP_COMMAND_FAMILIES.map((family) => family.join(" ")).sort(),
+    );
+    expect(bullet).toContain("A line that sets a git alias counts as one");
+    expect(bullet).toContain("also names the harness's own setup waits for the owner");
+    expect(bullet).toContain("`bun test publish.test.ts` or `npm run pull`, asks too");
+    expect(bullet).toContain("an agreement that lists one is refused when it compiles");
+    for (const command of [
+      "bun test publish.test.ts",
+      "npm run pull",
+      "git-push",
+      "strace git-push",
+    ]) {
+      expect([command, await listedCommandRefusal(command)]).not.toEqual([command, ""]);
+    }
+    const read = await commandLineReader(["bun test", "strace"]);
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        ...SHIP_COMMAND_FAMILIES.map((family) => `strace ${family.join(" ")}`),
+        "strace git -c alias.p=push p",
+        "strace npm run pull",
+        "bun test publish.test.ts",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toEqual({
+          name,
+          line,
+          decision: "ask",
+          park: "ship maintainer",
+        });
+      }
+      expect({ name, ...read("strace ls", name) }).toMatchObject({ name, decision: "allow" });
+    }
+    expect(read("git push > crewhaus.yaml")).toEqual({ decision: "ask", park: "govern owner" });
+  });
+
+  test("under an agreement, a listed command asks over a variable, a substitution, a file pattern, a `~` path or a brace list, and a bullet says so", async () => {
+    const bullet = bulletFor("a listed command asks first when its line holds a variable");
+    expect(bullet).toContain("a variable or a substitution,** inside quotes too");
+    expect(bullet).toContain("whichever tool runs it");
+    expect(bullet).toContain("holds a file pattern, a `~` path or a brace list asks as well");
+    expect(bullet).toContain("any line that names a shell as a word of its own, with options");
+    expect(bullet).toContain("such as `find . -exec sh -c 'wc -l' {} +`");
+    expect(bullet).toContain("or as its last word, such as `ssh host bash`");
+    expect(bullet).toContain("The line's first word does not count");
+    expect(bullet).toContain("such as `tsc --noEmit`, runs on its own only as written");
+    expect(bullet).toContain("wait for the owner, listed or not");
+    const read = await commandLineReader([
+      "bun test",
+      "tsc --noEmit",
+      "find",
+      "ssh host",
+      "sh c.sh",
+    ]);
+    const owner = { decision: "ask", park: "govern owner" } as const;
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of ["bun test $F", "bun test -t 'a$b'", "bun test `x`", "echo $(date)"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["bun test > $F", "echo $HOME", "echo $(date)", "echo `date`"]) {
+        expect({ name, line, ...read(line, name) }).toEqual({ name, line, ...owner });
+      }
+    }
+    for (const name of ["Bash", "RunTests"] as const) {
+      for (const line of [
+        "find . -exec sh -c 'wc -l' {} +",
+        "find x -exec /bin/zsh -c ls ;",
+        "ssh host bash",
+        "ssh host /bin/sh",
+      ]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({ name, line, decision: "ask" });
+      }
+      for (const line of ["find x -name c.sh", "sh c.sh -v"]) {
+        expect({ name, line, ...read(line, name) }).toMatchObject({
+          name,
+          line,
+          decision: "allow",
+        });
+      }
+    }
+    for (const line of ["bun test ~/x", "ls ~/x", "ls *"]) {
+      expect({ line, ...read(line) }).toEqual({ line, ...owner });
+    }
+    for (const line of [
+      "bun test *.test.ts",
+      "bun test {a,b}.test.ts",
+      "bun test -t 'a?'",
+      "tsc --noEmit x",
+    ]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "ask" });
+    }
+    for (const line of ["bun test src", "bun test HEAD~1", "tsc --noEmit"]) {
+      expect({ line, ...read(line) }).toMatchObject({ line, decision: "allow" });
+    }
+  });
 });
 
 describe("the release notes name the recovery and host changes that reach every harness", () => {
@@ -9078,6 +9300,69 @@ describe("the release notes name where a run's people mark decides what Home ser
     }
   });
 
+  test("a saved summary says who started its conversation, and a bullet names who is shown it", async () => {
+    const { runStartersIn } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { summarizeSession, touchedSummaries } = await import(
+      "../packages/session-store/src/index"
+    );
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-summary-")));
+    try {
+      const child = "sess_00000000000000b2";
+      const [run, parent] = [mintRunId(), mintRunId()];
+      const summary = summarizeSession(child, [{ kind: "run_stamp", payload: { run, parent } }]);
+      expect(summary.runs).toEqual([{ run, parent }]);
+      const summaries = join(dir, "sessions-index");
+      mkdirSync(summaries);
+      writeFileSync(join(summaries, `${child}.json`), JSON.stringify(summary));
+      const found = runStartersIn(join(dir, "sessions"), { summaries });
+      expect(found.starts.get(run)).toEqual([{ run: parent, session: child }]);
+      const sessions = join(dir, "sessions");
+      const [started, unsaid] = [mintRunId(), mintRunId()];
+      const saved = [
+        { sessions: [child], summary },
+        // Its sub-agent, and one whose starter can't be told.
+        { sessions: ["sess_00000000000000b3"], summary: { runs: [{ run: started, parent: run }] } },
+        { sessions: ["sess_00000000000000b4"], summary: { runs: [{ run: unsaid, parent: "" }] } },
+        { sessions: ["sess_00000000000000b5"], summary: { runs: [{ run: mintRunId() }] } },
+      ];
+      const leftOut = () => {
+        const read = touchedSummaries(summaries, sessions, saved);
+        return saved.map((each) => read.leftOut(each));
+      };
+      expect(leftOut()).toEqual([false, false, false, false]);
+      const people = join(dir, "run", "control", "people");
+      mkdirSync(people, { recursive: true });
+      const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: "sess_00000000000000b1" };
+      writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify({ ...row, run: parent })}\n`);
+      expect(leftOut()).toEqual([true, true, true, false]);
+      // One run of a conversation is enough: what its other runs started is left out too.
+      const [other, next] = [mintRunId(), mintRunId()];
+      saved.push(
+        { sessions: [child], summary: { runs: [{ run: other }] } },
+        { sessions: ["sess_00000000000000b6"], summary: { runs: [{ run: next, parent: other }] } },
+        { sessions: ["sess_00000000000000b7"], summary: { runs: "x" } },
+      );
+      expect(leftOut()).toEqual([true, true, true, false, true, true, true]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("whose transcript is gone is shown only to whom").replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const word of [
+      "(`runs`)",
+      "A summary saved by an earlier release names none",
+      "is decided by the runs Home knows",
+      "Session recall and the knowledge index leave out",
+      "over any number of steps",
+      "names a starter which can't be told",
+      "it is the conversation that is kept",
+      "whose record of its runs can't be read",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
   test("a request from a conversation that used private notes keeps its row without its input, and a bullet says where", async () => {
     const { freshRequest } = await import("../packages/session-store/src/approvals/fresh");
     const { createPendingApprovalStore } = await import("../packages/session-store/src/index");
@@ -9144,6 +9429,170 @@ describe("the release notes name where a run's people mark decides what Home ser
       "once it is compiled again",
     ]) {
       expect(bullet).toContain(word);
+    }
+  });
+
+  test("the lists leave out the words of a conversation kept from the caller, and two bullets name them", async () => {
+    const { append, runsLedger } = await import("../packages/control-records/src/index");
+    const { mintRunId } = await import("../packages/control-contract/src/index");
+    const { feedback } = await import("../packages/hangar-server/src/feedback-ops");
+    const { sessionsListed } = await import("../packages/hangar-server/src/people-marks");
+    const { listSessions } = await import("../packages/hangar-server/src/sessions");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-lists-")));
+    try {
+      const at = "2026-11-20T00:00:00.000Z";
+      const now = () => Date.parse(at);
+      const hrn = "hrn_0000000000000001";
+      const [marked, plain] = ["sess_00000000000000b1", "sess_00000000000000b2"] as const;
+      const sessions = join(dir, ".crewhaus", "sessions");
+      mkdirSync(sessions, { recursive: true });
+      const ratingOf = (session: string, i: number) => ({
+        schemaVersion: 1,
+        id: `fb_${i}`,
+        sessionId: session,
+        turnNumber: 1,
+        modality: "binary",
+        rating: { thumbs: "up" },
+        comment: "what they said",
+        source: "cli",
+        ts: at,
+      });
+      type Rated = {
+        readonly items: { sessionId: string; comment: string; hidden?: unknown }[];
+        readonly note: string | null;
+        readonly unsure: boolean;
+      };
+      /** The ratings browser of a harness that holds these, for one who may read content or not. */
+      const rated = (harnessDir: string, records: readonly unknown[], allow: boolean): Rated => {
+        const ratings = join(harnessDir, ".crewhaus", "feedback");
+        mkdirSync(ratings, { recursive: true });
+        writeFileSync(
+          join(ratings, "web.jsonl"),
+          records.map((each) => `${JSON.stringify(each)}\n`).join(""),
+        );
+        return feedback({
+          entry: { id: hrn, specName: "x" },
+          harnessDir,
+          hangarRoot: join(dir, "home"),
+          now,
+          contain: (segments: readonly string[]) => join(harnessDir, ...segments),
+          authorize: () => ({ allow }),
+        } as never) as unknown as Rated;
+      };
+      const lines = [marked, plain].map((session, i) => {
+        const run = mintRunId();
+        const start = { id: run, state: "running", at, trigger: { kind: "api" }, session };
+        const people = i === 0 ? { peopleProjection: [person] } : {};
+        expect(append(runsLedger(dir), { ...start, ...people }).ok).toBe(true);
+        const stamp = { kind: "run_stamp", payload: { run } };
+        writeFileSync(join(sessions, `${session}.jsonl`), `${JSON.stringify(stamp)}\n`);
+        const record = { name: "a peer", target: i === 0 ? "cli" : "channel", updatedAt: at };
+        writeFileSync(join(sessions, `${session}.json`), JSON.stringify(record));
+        return ratingOf(session, i);
+      });
+      const asked = (allow: boolean) =>
+        rated(dir, lines, allow)
+          .items.map((item) => [item.sessionId, item.comment, item.hidden])
+          .sort();
+      expect(asked(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "what they said", undefined],
+      ]);
+      expect(asked(false)).toEqual([
+        [marked, "", ["content"]],
+        [plain, "", ["content"]],
+      ]);
+      const deps = { hangarRoot: join(dir, "home"), now };
+      const rows = (content: boolean) =>
+        sessionsListed(deps, undefined, hrn, dir, listSessions(dir, now()), { content })
+          .sessions.map((each) => [each.id, "name" in each ? each.name : null, each.hidden])
+          .sort();
+      expect(rows(false)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "", ["content"]],
+      ]);
+      expect(rows(true)).toEqual([
+        [marked, "", ["people"]],
+        [plain, "a peer", undefined],
+      ]);
+      // More run rows than one read takes, on a harness with no people records: Home is behind.
+      const { READ_CAPS } = await import("../packages/control-service/src/projector");
+      const { peopleMarksOf, runRowsShown } = await import(
+        "../packages/hangar-server/src/people-marks"
+      );
+      const bare = mkdtempSync(join(dir, "bare-"));
+      const [run, execution] = [mintRunId(), "run_00000000000000d1"];
+      const start = { id: run, state: "running", at, trigger: { kind: "api" }, session: plain };
+      expect(append(runsLedger(bare), { ...start, execution }).ok).toBe(true);
+      const folder = join(bare, ".crewhaus", "sessions");
+      mkdirSync(folder, { recursive: true });
+      const record = { name: "a talk", target: "cli", updatedAt: at };
+      writeFileSync(join(folder, `${plain}.json`), JSON.stringify(record));
+      const stamp = { kind: "run_stamp", payload: { run } };
+      writeFileSync(join(folder, `${plain}.jsonl`), `${JSON.stringify(stamp)}\n`);
+      const served = () => {
+        const list = sessionsListed(deps, undefined, hrn, bare, listSessions(bare, now()), {
+          content: true,
+        });
+        const kind = "interactive" as const;
+        const more = { argv: ["crewhaus", "run"], startedAt: at, logFile: "logs/x.log" };
+        const rowOf = { runId: execution, kind, sessionId: plain, ...more };
+        const [shown] = runRowsShown([rowOf], peopleMarksOf(deps, undefined, hrn, bare));
+        const [first] = list.sessions;
+        return [first && "name" in first ? first.name : null, list.note === null, shown?.sessionId];
+      };
+      expect(served()).toEqual(["a talk", true, plain]);
+      const open = rated(bare, [ratingOf(plain, 0)], true);
+      expect(open.items.map((item) => [item.comment, item.hidden])).toEqual([
+        ["what they said", undefined],
+      ]);
+      expect([open.unsure, open.note]).toEqual([false, null]);
+      const more = Array.from({ length: READ_CAPS.maxLines + 1 }, () =>
+        JSON.stringify({ id: mintRunId(), state: "succeeded", at }),
+      );
+      appendFileSync(
+        join(bare, ".crewhaus", "run", "control", "runs", "000001.jsonl"),
+        `${more.join("\n")}\n`,
+      );
+      expect(served()).toEqual(["", false, undefined]);
+      const kept = rated(bare, [ratingOf(plain, 0)], true);
+      expect(kept.items.map((item) => [item.comment, item.hidden])).toEqual([["", ["people"]]]);
+      expect([kept.unsure, kept.note === null]).toEqual([true, false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    for (const [headline, words] of [
+      [
+        "The ratings browser and the list of mined cases show text only",
+        [
+          "`h.read.content`",
+          "`GET /api/h/:id/feedback`",
+          "`GET /api/h/:id/data/quarantine`",
+          "`.crewhaus/feedback/`",
+          "`.crewhaus/datasets/_quarantine/`",
+          "Every row, score and count stays",
+          "with who wrote it",
+          "when nothing left says which runs were in it or what started it",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+          "in their note and with `unsure`",
+          "older version that was written with private profile notes is not listed",
+        ],
+      ],
+      [
+        "The sessions list carries summary text and channel peer names only",
+        [
+          "`h.read.content`",
+          '`hidden: ["content"]`',
+          '`hidden: ["people"]`',
+          "Search follows the list",
+          "leaves out which conversation it ran",
+          "With or without people records, for as long as Home has not caught up with a harness's run records",
+        ],
+      ],
+    ] as const) {
+      const bullet = bulletFor(headline).replace(/\s+/g, " ");
+      expect([headline, bullet !== ""]).toEqual([headline, true]);
+      for (const word of words) expect(bullet).toContain(word);
     }
   });
 
@@ -9994,14 +10443,8 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
     const { notAPerson } = await import("../apps/cli/src/owner-check");
     const { writeMarkerRefusal } = await import("../apps/cli/src/remote-homes");
     const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
-    const { runDelegationsCommand } = await import("../apps/cli/src/delegations-cmd");
-    const { runBudgetCommand } = await import("../apps/cli/src/budget-cmd");
-    const { runApprovalsCommand } = await import("../apps/cli/src/approvals-cmd");
-    const { runWorkCommand } = await import("../apps/cli/src/work-cmd");
     const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
-    const { runInboxCommand } = await import("../apps/cli/src/inbox-cmd");
-    const { runCreateCommand } = await import("../apps/cli/src/create-cmd");
-    const { currentLocalIdentity } = await import("../packages/control-service/src/index");
+    const { startRefusal } = await import("../apps/cli/src/verb-starters");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
     const dir = join(root, "h");
     try {
@@ -10030,30 +10473,12 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       expect(writeMarkerRefusal(terminal)).toBeUndefined();
       const chg = mintId("chg");
       const rev = `sha256:${"a".repeat(64)}`;
-      const approvals = async (env: Record<string, string>, action: string, ref: string) => {
-        const { directControl } = await import("../apps/cli/src/daemon-cmd");
-        const identity = currentLocalIdentity();
-        const always = action === "grant" ? { always: true } : {};
-        const exitCode = await runApprovalsCommand(
-          { positional: [ref], flags: { dir, ...always } },
-          action,
-          {
-            env,
-            cwd: dir,
-            identity,
-            stdout: () => undefined,
-            stderr: () => undefined,
-            scopedSessionRoot: () => undefined,
-            isTTY: () => false,
-            ask: async () => "",
-            control: directControl({ env, identity }),
-            registryDirs: () => [],
-            harnessIdOf: () => undefined,
-          },
-        );
-        return { exitCode };
-      };
-      const rule = mintId("rule");
+      // A verb that acts as a person is asked about at the dispatch, before it runs.
+      const dispatch =
+        (...argv: string[]) =>
+        async (env: Record<string, string>) => ({
+          exitCode: (await startRefusal(argv, env))?.exitCode ?? 0,
+        });
       const moves: Record<
         string,
         (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
@@ -10064,53 +10489,98 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
           runChangesCommand(["rollback", chg, "--expect", rev], { cwd: dir, env }),
         "changes check --live": (env) =>
           runChangesCommand(["check", chg, "--live"], { cwd: dir, env }),
-        "delegations enable": (env) =>
-          runDelegationsCommand(["enable", "merge", "--harness", dir], { cwd: dir, env }),
-        "budget extend": (env) =>
-          runBudgetCommand(["extend", "--usd", "0", "--reason", "incident", "--harness", dir], {
-            cwd: dir,
-            env,
-          }),
-        "approvals grant --always": (env) => approvals(env, "grant", "appr_0000000000000000"),
-        "approvals revoke": (env) => approvals(env, "revoke", rule),
-        "approvals defer": (env) => approvals(env, "defer", mintId("dec")),
-        "inbox decide": (env) =>
-          runInboxCommand(["decide", `att_${"0".repeat(26)}`, "grant", "--harness", dir], {
-            cwd: dir,
-            env,
-          }),
-        "work merge": (env) =>
-          runWorkCommand(["merge", mintId("wi"), "--harness", dir], { cwd: dir, env }),
-        "work revert": (env) =>
-          runWorkCommand(["revert", mintId("wi"), "--harness", dir], { cwd: dir, env }),
+        "delegations enable": dispatch("delegations", "enable", "merge", "--harness", dir),
+        "budget extend": dispatch("budget", "extend", "--usd", "5", "--reason", "incident"),
+        "approvals grant --always": dispatch("approvals", "grant", "appr_x", "--always"),
+        "approvals revoke": dispatch("approvals", "revoke", mintId("rule")),
+        "approvals defer": dispatch("approvals", "defer", mintId("dec")),
+        "inbox decide": dispatch("inbox", "decide", `att_${"0".repeat(26)}`, "grant"),
+        "deploy approve": dispatch("deploy", "approve", "demo", "--env", "prod"),
+        "work merge": dispatch("work", "merge", mintId("wi"), "--harness", dir),
+        "work revert": dispatch("work", "revert", mintId("wi"), "--harness", dir),
+        "create model set": dispatch("create", "model", "set", "anthropic/claude-opus-4-7"),
+        "access invite": dispatch("access", "invite", "--role", "owner", "--home"),
+        "plugins grant": dispatch("plugins", "grant", "x"),
+        "harness adopt": dispatch("harness", "adopt", dir),
+        retire: dispatch("retire", "crewhaus.yaml"),
+        hangar: dispatch("hangar"),
+        "hangar serve": dispatch("hangar", "serve", "--no-open"),
+        "review next": dispatch("review", "next"),
+        "rate --adjudicate": dispatch("rate", "--session", "s", "--thumbs", "up", "--adjudicate"),
+        "feedback --adjudicate": dispatch("feedback", "--session", "s", "--adjudicate"),
         "runs resume --decision": (env) =>
           runRunsCommand(
             ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
             { cwd: dir, env },
           ),
-        "create model set": (env) =>
-          runCreateCommand(["model", "set", "anthropic/claude-opus-4-7"], { cwd: dir, env }),
       };
       for (const [move, run] of Object.entries(moves)) {
         expect([move, (await run(inRun)).exitCode]).toEqual([move, EXIT_FOR_ERROR.forbidden]);
         const own = await run(terminal).catch(() => ({ exitCode: -1 }));
         expect([move, own.exitCode === EXIT_FOR_ERROR.forbidden]).toEqual([move, false]);
       }
+      // What the bullet says still answers there.
+      for (const argv of [
+        ["access", "--help"],
+        ["access", "members"],
+        ["retire", "crewhaus.yaml", "--dry-run"],
+        ["people", "export", "psn_x", "--dry-run"],
+        ["people", "erase", "psn_x", "--dry-run"],
+        ["hangar", "serve", "--smoke"],
+        ["review", "list"],
+        ["rate", "--session", "s", "--thumbs", "up"],
+        ["feedback", "--session", "s", "--text", "x"],
+        ["delegations", "apply"],
+      ]) {
+        expect([argv, await startRefusal(argv, inRun)]).toEqual([argv, undefined]);
+      }
+      // `--ignore-pause` runs once past a pause for a person, and for nobody else.
+      const { gateEntryPoint } = await import("../apps/cli/src/operator-gate");
+      const control = join(dir, ".crewhaus", "run", "control");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(
+        join(control, "operator.json"),
+        JSON.stringify({
+          v: 1,
+          rev: 1,
+          intake: { paused: true, since: "2026-11-13T00:00:00.000Z" },
+          deployment: null,
+          desired: "running",
+        }),
+      );
+      const pausedRun = (env: Record<string, string>): number | undefined => {
+        let code: number | undefined;
+        gateEntryPoint("run", ["crewhaus.yaml", "--prompt", "x", "--ignore-pause"], {
+          cwd: dir,
+          env,
+          write: () => undefined,
+          exit: (exit) => {
+            code = exit;
+          },
+        });
+        return code;
+      };
+      expect(pausedRun(inRun)).toBe(39);
+      expect(pausedRun({ CREWHAUS_AGENT_TOOL: "Bash" })).toBe(39);
+      expect(pausedRun({})).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
     const bullet = (
       defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
-        b.includes("These refuse inside a run"),
+        b.includes("These refuse inside a run that the API"),
       ) ?? ""
     ).replace(/\s+/g, " ");
     for (const named of [
       "that the API or `crewhaus runs` starts",
+      "and when an agent's tool starts them",
       "counts as a Home job",
       "Re-anchoring a baseline",
       "`crewhaus approvals grant`, `deny`, `supersede`, `defer` and `revoke`",
       "`inbox decide`, `defer` and `undefer`",
-      "every change with `delegations` but `apply`",
+      "every change with `delegations` (`apply` refuses only when an agent's tool starts it)",
+      "A run's own hooks count as the run does, and its local MCP servers as an agent's tool",
+      "there `--ignore-pause` counts for nothing, so a run, an eval or `daemon submit` on a paused harness exits 39",
       "`budget extend`, `deploy approve`, `work merge` and `revert`",
       "`runs resume --decision`",
       "adopting, rolling back or live-checking a change",
@@ -10119,6 +10589,18 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "erasing what a harness knows",
       "in any other job Home runs too, its hooks included",
       "`crewhaus api` or `--server`",
+      "Acting as you: every change with `crewhaus access`, `create`, `github`, `inbox`, `people`, `repo` and `work`",
+      "`plugins grant` and `revoke`",
+      "`harness adopt`, `fork`, `remove` and `relocate`",
+      "`retire`",
+      "`daemon pause`, `resume`, `disable` and `enable`",
+      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `install` and `uninstall`",
+      "`login` and `logout`",
+      "`runs create`, `cancel` and `retry`",
+      "`changes decline` and `withdraw`",
+      "`project discover` and `exclude`, and connecting or disconnecting a usage file",
+      "`review next` and `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`",
+      "Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`, `people export` and `people erase` still answer",
       "in Home, or run the command itself in your own terminal",
     ]) {
       expect(bullet).toContain(named);

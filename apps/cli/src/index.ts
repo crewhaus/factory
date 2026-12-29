@@ -1739,6 +1739,7 @@ import {
 // beside this entry file rather than in it. `usage()`/`help()` below still own
 // the stream + exit code.
 import { EVAL_LEADERBOARD_USAGE, EVAL_USAGE, usageText } from "./usage-text";
+import { startRefusal } from "./verb-starters";
 // CLI version resolution (embedded --define constant → package.json), shared
 // with bundle-manifest.ts's dependency pinning.
 import { cliVersion } from "./version";
@@ -24585,12 +24586,20 @@ const rest = argv.slice(1);
 if (argv.some((a) => a.startsWith("--server")) || (process.env["CREWHAUS_SERVER"] ?? "") !== "")
   await (await import("./remote-twin")).remoteGuard(argv);
 
+// A verb that acts as this computer's user starts only for a person (./verb-starters).
+const refused = await startRefusal(argv, process.env);
+if (refused !== undefined) {
+  process.stderr.write(`${refused.line}\n`);
+  process.exit(refused.exitCode);
+}
+
 // The run stamp's pause override comes from this gate alone: an inherited value is
 // cleared first, so a shell export never records one.
 Reflect.deleteProperty(process.env, INTAKE_PAUSE_IGNORED_ENV);
 if (
   gateEntryPoint(subcommand, rest, {
     cwd: process.cwd(),
+    env: process.env,
     write: (line) => process.stderr.write(line),
     exit: (code) => process.exit(code),
   }).pauseIgnored

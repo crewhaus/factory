@@ -98,7 +98,8 @@ The full list of commands, with their sub-commands and flags, is
 (`src/verbs.ts`) by `bun scripts/generate-verbs-json.ts`. A new command is a
 `src/<command>-cmd.ts` module that exports `CLI_FAMILY`, plus one dispatch line;
 a new sub-command or flag on an older command edits its row in `src/verbs.ts` or
-its schema in `src/arg-schemas.ts`.
+its schema in `src/arg-schemas.ts`. Each new command and sub-command also gets its
+row in `src/verb-starters.ts`, which says who may start it.
 
 ## Docs
 

@@ -34,6 +34,7 @@ import {
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { atDispatch } from "./__test__/at-dispatch";
 import { mergeOutcomeLine, runWorkCommand, undecidedExit } from "./work-cmd";
 
 const HRN = "hrn_00000000000000e1";
@@ -71,17 +72,19 @@ function world(spec = "tools: [read, workList, workGet, workPropose, workUpdate]
   };
   const starts: ApiRunInput[] = [];
   const run = (argv: readonly string[], extra: Record<string, string> = {}) =>
-    runWorkCommand([...argv, "--harness", harness], {
-      env: { ...env, ...extra },
-      cwd: harness,
-      control: () => service,
-      home: () => ({
-        startRunJob: async (_dir, apiRun) => {
-          starts.push(apiRun);
-          return { ok: true, runId: "run_0000000000000001", pid: 77 };
-        },
+    atDispatch(["work", ...argv, "--harness", harness], { ...env, ...extra }, () =>
+      runWorkCommand([...argv, "--harness", harness], {
+        env: { ...env, ...extra },
+        cwd: harness,
+        control: () => service,
+        home: () => ({
+          startRunJob: async (_dir, apiRun) => {
+            starts.push(apiRun);
+            return { ok: true, runId: "run_0000000000000001", pid: 77 };
+          },
+        }),
       }),
-    });
+    );
   return { harness, run, starts };
 }
 
@@ -289,7 +292,7 @@ describe("crewhaus work", () => {
     ]) {
       const out = await w.run(argv, { CREWHAUS_AGENT_TOOL: "Bash" });
       expect(`${argv[0]} ${out.exitCode}`).toBe(`${argv[0]} ${EXIT_FOR_ERROR.forbidden}`);
-      expect(out.lines[0]).toContain("a person does this");
+      expect(out.lines[0]).toContain("started by an agent's tool");
     }
     expect(openWorkStore(w.harness).list().items).toEqual([]);
     // A read still answers.
@@ -310,7 +313,8 @@ describe("crewhaus work", () => {
       const out = await w.run([verb, wi], homeSpawnEnv({}, undefined, {}));
       expect([verb, out.exitCode]).toEqual([verb, EXIT_FOR_ERROR.forbidden]);
       expect(out.lines).toEqual([
-        `work ${verb}: this command was run by Home for someone it did not decide is the owner; the owner makes this change`,
+        `crewhaus work ${verb}: this command was run by Home for someone it did not decide is the owner; the owner makes this change`,
+        "  Make this change in Home, or run the command in your own terminal.",
       ]);
       // From a terminal it is looked at.
       const own = await w.run([verb, wi]);
