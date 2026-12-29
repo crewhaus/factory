@@ -10,6 +10,8 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
+import { writeHarnessIdentity } from "@crewhaus/control-records";
+import { readAttempts } from "@crewhaus/tool-work/work-items";
 // The package's own test set-up: a fake code host with a real git server half.
 import { writeBindings } from "../../../packages/tool-work/src/workspace/bindings";
 import { appendOutcome } from "../../../packages/tool-work/src/workspace/records";
@@ -17,8 +19,13 @@ import {
   type Bench,
   HARNESS,
   bench,
+  deployCeiling,
   hostRunner,
   judgeThat,
+  noteOf,
+  openMergeDecision,
+  refuseMerge,
+  writeMergeRule,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { attemptWords, pullWords, runWorkspaceCommand } from "./workspace-cmd";
 
@@ -120,6 +127,9 @@ describe("crewhaus workspace", () => {
       expect(
         await t.b.publish(t.engine, t.wi, { judge: judgeThat("meets", false, reason).judge }),
       ).toMatchObject({ state: "done", pr: 1 });
+      await openMergeDecision(t.harness, t.wi);
+      await deployCeiling(t.harness);
+      await writeMergeRule(t.harness, "enabled");
       const had = tree(t.harness);
       const asked = t.b.fake.requests().length;
       const list = await t.run(["list"]);
@@ -133,6 +143,20 @@ describe("crewhaus workspace", () => {
       // Nothing a check or a judge printed reaches the terminal as a control character.
       expect(shown).toContain("[31mred");
       expect(shown).not.toContain(ESC);
+      expect(shown).toContain("  Log of printf ");
+      // What waits for a person is under its own title, for the head that was published.
+      const pushed = readAttempts(t.harness).get(t.wi)?.at(-1)?.pushedSha as string;
+      t.engine.noteMergeFiles(
+        t.wi,
+        pushed,
+        noteOf(t.b, [{ path: "scripts/a.sh", reason: "not_listed" }]),
+      );
+      const noted = (await t.run(["show", t.wi])).lines.join("\n");
+      expect(noted).toContain(
+        "  Files that wait for a person:\n    These files wait for a person:\n    scripts/a.sh: not on the list",
+      );
+      expect(noted).not.toContain("judged by");
+      t.engine.noteMergeFiles(t.wi, pushed, undefined);
       const json = JSON.parse((await t.run(["show", t.wi, "--json"])).lines.join("\n")) as {
         workspace: { work: string; attempts: unknown[] };
       };
@@ -156,6 +180,63 @@ describe("crewhaus workspace", () => {
       expect((await t.run(["show", t.wi])).lines.join("\n")).toContain(
         "pull request #1 merged with changes by a maintainer",
       );
+    },
+    SLOW,
+  );
+
+  test(
+    "show says a held-out check that failed, then the gate that stops the rule, as the inbox does",
+    async () => {
+      const t = await delivering();
+      writeHarnessIdentity(t.harness, { id: "hrn_0123456789abcdef", slug: "steward" });
+      expect(
+        await t.b.publish(t.engine, t.wi, { judge: judgeThat("meets", false, "It fits").judge }),
+      ).toMatchObject({ state: "done", pr: 1 });
+      const decision = await openMergeDecision(t.harness, t.wi);
+      const rule = await writeMergeRule(t.harness, "enabled");
+      const show = async () => {
+        const { lines } = await t.run(["show", t.wi]);
+        const json = JSON.parse((await t.run(["show", t.wi, "--json"])).lines.join("\n"));
+        return {
+          said: lines.filter((l) => l.startsWith("  Not merged")),
+          under: lines[lines.findIndex((l) => l.startsWith("  Not merged")) - 1],
+          merge: json.workspace.merge,
+        };
+      };
+      const ready = { state: "ready", decision, base: "main" };
+      expect(await show()).toMatchObject({ said: [], merge: ready });
+      const at = new Date().toISOString();
+      const gate = (name: string, reason: string) => ({
+        gate: name,
+        outcome: "fail" as const,
+        reason,
+        boundTo: `sha256:${"c".repeat(64)}`,
+        evidence: [],
+        at,
+        freshUntil: at,
+      });
+      await refuseMerge(t.harness, decision, rule, {
+        gates: [gate("scope", "over_limit"), gate("held_out", "checks_failed")],
+      });
+      const told = {
+        said: [
+          "  Not merged automatically: the held-out checks did not pass (checks failed), and the change is outside the rule's limits (it is too large).",
+        ],
+        under: "  pull request #1 in review",
+        merge: {
+          ...ready,
+          notMerged: {
+            gate: "held_out",
+            reason: "checks_failed",
+            ran: true,
+            also: { gate: "scope", reason: "over_limit" },
+          },
+        },
+      };
+      expect(await show()).toEqual(told);
+      // A pass that asks no gate takes nothing back.
+      await refuseMerge(t.harness, decision, rule, { event: "not-applied", gates: undefined });
+      expect(await show()).toEqual(told);
     },
     SLOW,
   );

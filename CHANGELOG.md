@@ -1301,18 +1301,6 @@ these on: they reach every harness that uses what each one names.
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
 
-- **A delegated merge never changes what judges it.** With
-  `permissions.delegation.merge` set, a pull request waits for a person when it
-  changes a file or directory a check's words select (in any spelling its
-  runner accepts, including a filter such as `bun test tests/holdout`), the
-  files that define how a check runs (such as `package.json`, a lockfile,
-  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
-  scripts and files they name, a top-level module Python would import ahead
-  of its own, a symbolic link, or a protected path in any spelling a
-  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
-  merge result of their own. A held-out check run by a program Home does not
-  know needs the files that define it listed in `protected_paths`.
-
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.
 
