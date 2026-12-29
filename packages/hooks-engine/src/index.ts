@@ -532,10 +532,25 @@ const ENV_ALLOWLIST: ReadonlyArray<string> = ["HOME", "USER", "LANG", "TERM", "T
 const LC_PREFIX = "LC_";
 
 /**
+ * Who started the run, as `crewhaus` reads it: a job of Home's or an API run, whether Home
+ * decided its owner's part, and the agent's tool. Literal copies of names that
+ * `@crewhaus/harness-supervisor/job-kinds` exports, because extension packages do not
+ * depend on the supervisor; apps/cli's `run-programs.test.ts` holds the copies equal.
+ */
+const STARTED_BY: ReadonlyArray<string> = [
+  "CREWHAUS_HOME_JOB",
+  "CREWHAUS_HOME_JOB_OWNER",
+  "CREWHAUS_AGENT_TOOL",
+];
+
+/**
  * Build the env that hook subprocesses inherit. Strips every variable that
  * could exfiltrate credentials; allows only a hard-coded `PATH`, locale
- * vars, and a few harmless identity bits. Used internally by `runHooks`;
- * exported for the T8 security test.
+ * vars, a few harmless identity bits, and who started the run, so a
+ * `crewhaus` command in a hook starts only where the run itself could start
+ * it. Those names are always there, empty where the run has none: Bun fills
+ * a missing name from the env files of the folder a program starts in. Used
+ * internally by `runHooks`; exported for the T8 security test.
  */
 export function buildHookEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { PATH: SAFE_PATH };
@@ -546,6 +561,7 @@ export function buildHookEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.Pr
   for (const [k, v] of Object.entries(parent)) {
     if (k.startsWith(LC_PREFIX) && typeof v === "string" && v.length > 0) out[k] = v;
   }
+  for (const k of STARTED_BY) out[k] = parent[k] ?? "";
   return out;
 }
 

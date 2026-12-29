@@ -28,6 +28,7 @@ import { openBudgetLedger } from "@crewhaus/control-records/budget";
 import { AREA_RUNTIMES, type ControlService, wireControl } from "@crewhaus/control-service";
 import { discoverProject } from "@crewhaus/tool-project/repo-discovery";
 import { v1Home } from "../../../packages/hangar-server/src/__test__/v1-home";
+import { atDispatch } from "./__test__/at-dispatch";
 import { shellWords } from "./__test__/twin-check";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runProjectCommand } from "./project-cmd";
@@ -81,7 +82,9 @@ function world(spec = SPEC) {
     repo: (argv: readonly string[]) => runRepoCommand(argv, deps({})),
     /** Run from the harness's own directory, as a person does. */
     project: (argv: readonly string[], extra: Record<string, string> = {}, now?: () => number) =>
-      runProjectCommand(argv, deps(extra, now)),
+      atDispatch(["project", ...argv], deps(extra).env, () =>
+        runProjectCommand(argv, deps(extra, now)),
+      ),
   };
 }
 
@@ -336,7 +339,7 @@ describe("crewhaus project usage", () => {
     const agent = { [AGENT_TOOL_ENV]: "Bash" };
     const refused = await w.project(["usage", "connect", file], agent);
     expect(refused.exitCode).toBe(EXIT_FOR_ERROR.forbidden);
-    expect(refused.lines[0]).toContain("a person does this");
+    expect(refused.lines[0]).toContain("started by an agent's tool");
     expect(readProjectUsage(w.harness).state).toBe("absent");
     expect((await w.project(["usage", "connect", file])).exitCode).toBe(0);
     for (const argv of [

@@ -43,9 +43,11 @@ import {
   createPosixProcessOps,
   processMark,
 } from "@crewhaus/harness-supervisor";
+import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { encodeQr, renderQrLines } from "@crewhaus/qr-code";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { SIGNED_TEMPLATE, templateRegistry } from "./__fixtures__/template-registry";
+import { atDispatch } from "./__test__/at-dispatch";
 import {
   HANGAR_LOCK_FILENAME,
   type HangarLock,
@@ -396,6 +398,42 @@ describe("hangar serve --lan", () => {
     expect(printed).not.toContain("fake-token");
     expect(printed).not.toContain("#t=");
     expect(opened.join(" ")).not.toContain("fake-token");
+  });
+
+  test("starts only for a person: no invite is made and no browser opened for an agent or a job", async () => {
+    for (const marks of [{ CREWHAUS_AGENT_TOOL: "Bash" }, homeSpawnEnv({}, undefined, {})]) {
+      const ws = newWorkspace();
+      const opened: string[] = [];
+      const start = (argv: readonly string[], env: Record<string, string | undefined>) =>
+        atDispatch(["hangar", ...argv], env, () =>
+          runHangarCommand(argv, {
+            env: { ...ws.env, ...env },
+            isPidAlive: () => true,
+            ...BOOTED_BEFORE_LOCK,
+            networkInterfaces: () => LAN_INTERFACES,
+            openBrowser: (url) => opened.push(url),
+            startServer: () => {
+              throw new Error(SERVER_FACTORY_REACHED);
+            },
+          }),
+        );
+      const lan = ["--lan", "--lan-role", "owner"];
+      for (const argv of [lan, ["serve", ...lan], ["serve", "--no-auth"]]) {
+        expect([argv.join(" "), (await start(argv, marks)).exitCode]).toEqual([argv.join(" "), 51]);
+        // In a person's terminal the same tokens get as far as the server.
+        await expect(start(argv, {})).rejects.toThrow(SERVER_FACTORY_REACHED);
+      }
+      // Where the installed service runs, starting Home opens it, signed in.
+      writeHangarLock(ws.hangarRoot, { ...LOCK, mode: "resident" });
+      for (const argv of [[], ["serve"]]) {
+        expect((await start(argv, marks)).exitCode).toBe(51);
+      }
+      expect(opened).toEqual([]);
+      const access = loadAccessSnapshot(ws.hangarRoot);
+      expect(access.state === "present" ? access.snapshot.invites : []).toEqual([]);
+      expect((await start([], {})).exitCode).toBe(0);
+      expect(opened).toHaveLength(1);
+    }
   });
 
   test("--lan-role gives the invite another role, and needs --lan", async () => {

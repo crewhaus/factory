@@ -918,6 +918,9 @@ function parseServeFlags(argv: readonly string[]): ServeFlags {
   return flags;
 }
 
+/** Whether `serve`'s tokens boot nothing but the throwaway console `--smoke` checks. */
+export const onlySmokes = (argv: readonly string[]): boolean => parseServeFlags(argv).smoke;
+
 /** A marker the embedded UI shell must carry — asserted by `--smoke` so a
  *  compiled binary that lost the static-asset embedding fails loudly. */
 const UI_SHELL_MARKER = "Hangar — CrewHaus";

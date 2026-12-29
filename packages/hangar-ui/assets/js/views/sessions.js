@@ -29,7 +29,9 @@ import {
   clampText,
   fmtRelativeTime,
   fmtUsd,
+  hiddenWords,
   interleaveTranscript,
+  keptFrom,
   ttlCountdown,
   usdFromMicros,
 } from "../util.js";
@@ -60,10 +62,15 @@ export async function renderSessions(root, ctx) {
   // from deleting them, so the pin is a real write with a visible effect.
   const pins = new Set(data && Array.isArray(data.pins) ? data.pins.map(String) : []);
   const reload = () => renderSessions(root, ctx);
+  // The server's note on a list that has rows: which conversations used private profile notes
+  // could not be checked, so a row can only say that it may have.
+  const note = typeof data?.note === "string" ? data.note : "";
+  if (note !== "") root.appendChild(el("p", { class: "muted", text: note }));
   const tbody = el("tbody");
   for (const s of list) {
     const id = String(s.id ?? s.sessionId ?? "");
     const evicted = s.evicted === true;
+    const kept = keptFrom(s, "people");
     const ttl = evicted
       ? { label: "summary only" }
       : ttlCountdown(s.updatedAt ?? null, nowMs, s.ttlDays ?? undefined);
@@ -71,14 +78,17 @@ export async function renderSessions(root, ctx) {
       el("tr", { class: evicted ? "evicted" : null }, [
         el("td", null, [
           pinToggle(ctx.id, id, pins.has(id), reload),
-          el("a", {
-            class: "mono name-link",
-            href: hrefHarness(ctx.id, "sessions", id),
-            text: id,
-          }),
+          // Its page would refuse, so there is nothing to link to.
+          kept
+            ? el("span", { class: "mono", text: id })
+            : el("a", {
+                class: "mono name-link",
+                href: hrefHarness(ctx.id, "sessions", id),
+                text: id,
+              }),
           evicted ? el("span", { class: "chip chip-warn", text: "summary only" }) : null,
         ]),
-        el("td", { text: s.name ? String(s.name) : "—" }),
+        el("td", { text: hiddenWords(s, note !== "") ?? (s.name ? String(s.name) : "—") }),
         el("td", { class: "mono", text: s.model ? String(s.model) : "—" }),
         el("td", { class: "num", text: String(s.turns ?? s.lastTurnIndex ?? "—") }),
         el("td", { text: fmtRelativeTime(s.updatedAt ?? null, nowMs) }),

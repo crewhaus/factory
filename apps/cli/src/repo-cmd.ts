@@ -41,7 +41,6 @@ import { terminalSafe } from "@crewhaus/run-inspect";
 import type { KeychainPort } from "@crewhaus/secrets-manager";
 import { otherServerOf } from "@crewhaus/tool-codehost/credentials";
 import { syncBinding } from "@crewhaus/tool-project/repo-discovery";
-import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import {
   type DaemonCommandOptions,
   directControl,
@@ -103,12 +102,12 @@ const USAGE = [
   "  access on record for, on its list or not.",
 ];
 
-const WRITES: ReadonlySet<Sub> = new Set([
+/** The verbs that change Home's own records. */
+const HOME_WRITES: ReadonlySet<Sub> = new Set([
   "add",
   "remove",
   "bind",
   "unbind",
-  "sync",
   "grant",
   "ungrant",
 ]);
@@ -155,20 +154,11 @@ async function repoCommandLines(argv: readonly string[], deps: RepoDeps): Promis
     );
   }
   const verb = sub as Sub;
-  const env = deps.env ?? process.env;
-  const agentTool = env[AGENT_TOOL_ENV];
-  if (WRITES.has(verb) && agentTool !== undefined && agentTool !== "") {
-    return {
-      lines: [`repo ${verb}: this command was started by an agent's tool; a person does this`],
-      exitCode: EXIT_FOR_ERROR.forbidden,
-    };
-  }
   // Home's own records are changed in the Home the shell names, never in one a folder's file
   // does. A sync changes the harness's own copy alone.
-  const refusal =
-    WRITES.has(verb) && verb !== "sync"
-      ? homeRefusal({ command: `repo ${verb}`, cwd: deps.cwd })
-      : undefined;
+  const refusal = HOME_WRITES.has(verb)
+    ? homeRefusal({ command: `repo ${verb}`, cwd: deps.cwd })
+    : undefined;
   if (refusal !== undefined) return { lines: [refusal], exitCode: exitFor("invalid") };
   try {
     return await runVerb(verb, argv.slice(1), deps);

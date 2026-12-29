@@ -3,7 +3,8 @@
  * person reads the pattern before it allows anything, and it must read as it matches.
  * One source for every reader, so they refuse the same set: permission-engine's
  * `DISPLAY_CONTROL_RE` and the spec's check on an agreement's sources, commands and
- * destinations are both built from it.
+ * destinations are both built from it. The one exception allows nothing: an agreement's own
+ * ask names a tab and a line break among the signs that end a directory's name.
  *
  * DATA ONLY, like `./builtins.ts`.
  */

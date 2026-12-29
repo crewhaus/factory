@@ -53,10 +53,12 @@ import {
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { templateRegistry } from "./__fixtures__/template-registry";
+import { atDispatch } from "./__test__/at-dispatch";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
 import { type NextOf, nextCommand, runCreateCommand } from "./create-cmd";
 import { runCreateJob } from "./create-job";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { startRefusal } from "./verb-starters";
 
 const IDENTITY = { username: "sam", hostname: "laptop" } as const;
 /** Whether a mode closes nothing here: it stops nobody who runs as root, and no folder on Windows. */
@@ -113,7 +115,14 @@ function world() {
         }),
       ),
     create: (argv: readonly string[], extra: Record<string, string> = {}) =>
-      runCreateCommand(argv, { env: { ...env, ...extra }, cwd: work, control, identity: IDENTITY }),
+      atDispatch(["create", ...argv], { ...env, ...extra }, () =>
+        runCreateCommand(argv, {
+          env: { ...env, ...extra },
+          cwd: work,
+          control,
+          identity: IDENTITY,
+        }),
+      ),
     /** The same command typed by someone else, or in another folder. */
     as: (
       argv: readonly string[],
@@ -315,6 +324,15 @@ describe("crewhaus create", () => {
       const out: string[] = [];
       const positional = action === "list" ? [] : [row.id];
       const at = cwd === w.work ? { dir } : {};
+      const typed = [
+        ...positional,
+        ...(cwd === w.work ? ["--dir", dir] : []),
+        ...Object.entries(flags).flatMap(([name, value]) =>
+          value === true ? [`--${name}`] : [`--${name}`, String(value)],
+        ),
+      ];
+      const refused = await startRefusal(["approvals", action, ...typed], { ...w.env, ...job });
+      if (refused !== undefined) return { code: refused.exitCode, text: refused.line };
       const code = await runApprovalsCommand({ positional, flags: { ...at, ...flags } }, action, {
         env: { ...w.env, ...job },
         cwd,

@@ -11,8 +11,8 @@ import {
   assertDatasetName,
   compareVersions,
 } from "@crewhaus/dataset-registry";
-import { SESSIONS_INDEX_DIRNAME } from "@crewhaus/session-store";
-import type { HarnessRead } from "../context";
+import { SESSIONS_INDEX_DIRNAME, type SavedSummary, touchedAmong } from "@crewhaus/session-store";
+import { HarnessRead, UNREGISTERED_HRN } from "../context";
 import { relOf } from "../context";
 import { type FoldedItem, can, cannot, folded, shellArg } from "../model";
 import {
@@ -37,42 +37,101 @@ const strings = (value: unknown): string[] =>
 /** Where one store root keeps its session summaries. */
 const summariesRel = (root: StoreRoot): string => relOf(root.base, SESSIONS_INDEX_DIRNAME);
 
+/**
+ * Every folder of a harness that holds saved session summaries, the harness's own and each
+ * customer's, as they really are. One that is not there, or leads out of the harness, is none.
+ *
+ * First consumer: Home's people check, for who started a conversation whose log is gone.
+ */
+export function summaryFolders(harnessDir: string): readonly string[] {
+  const read = new HarnessRead({ harnessDir, hrn: UNREGISTERED_HRN });
+  return storeRoots(read).flatMap((root) => read.directory(summariesRel(root), "sessions") ?? []);
+}
+
+/** One saved summary of a harness, and where it is; no `summary` when it can't be read. */
+type Summarized = SavedSummary & {
+  readonly root: StoreRoot;
+  readonly id: string;
+  readonly summary: Readonly<Record<string, unknown>> | undefined;
+};
+
+/** What a row, and the question who started the conversation, need of a summary. */
+const neededOf = ({
+  summarizedAt,
+  outcome,
+  keyFacts,
+  runs,
+}: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> => ({
+  summarizedAt,
+  outcome,
+  keyFacts,
+  runs,
+});
+
+/** One summary's row, added to `out`. */
+function fold(
+  read: HarnessRead,
+  {
+    root,
+    id,
+    summary,
+  }: Pick<Summarized, "root" | "id"> & { readonly summary: Readonly<Record<string, unknown>> },
+  out: FoldedItem[],
+): void {
+  const at = isoOf(summary["summarizedAt"]);
+  const outcome = str(summary["outcome"]) ?? "";
+  const item = folded(read, {
+    store: "sessions",
+    spec: "-",
+    ...(root.partition !== undefined ? { partition: root.partition } : {}),
+    localId: id,
+    title: at !== undefined ? `Conversation of ${at.slice(0, 10)}` : "Conversation",
+    body: [outcome, ...strings(summary["keyFacts"])].filter((t) => t !== "").join("\n"),
+    ...(at !== undefined ? { createdAt: at, updatedAt: at } : {}),
+    author: { kind: "extractor", session: id },
+    origin: { kind: "conversation", session: id },
+    evidence: sessionEvidence(read, root.base, id),
+    // A customer's runs record no use of what they know.
+    ...(root.partition === undefined
+      ? { record: { store: "session", backend: "local", localId: id } as const }
+      : {}),
+    operations: [],
+  });
+  if (item !== undefined) out.push(item);
+}
+
 /** Session summaries: the harness's own, and each customer's in its own partition. */
 export const sessionsAdapter: KnowledgeAdapter = {
   name: "sessions",
   stores: ["sessions"],
   async list(read) {
     const out: FoldedItem[] = [];
+    /** Every summary there is, where a conversation used a person's profile. */
+    const held: Summarized[] = [];
     for (const root of storeRoots(read)) {
       const dir = summariesRel(root);
       for (const name of read.names(dir, "files", "sessions")) {
         const id = name.slice(0, -".json".length);
         if (!name.endsWith(".json") || !SESSION_ID_RE.test(id)) continue;
-        // A conversation that used a person's profile is never indexed.
-        if (read.touchedSessions().has(id)) continue;
         const summary = read.json(relOf(dir, name), "sessions");
-        if (summary === undefined) continue;
-        const at = isoOf(summary["summarizedAt"]);
-        const outcome = str(summary["outcome"]) ?? "";
-        const item = folded(read, {
-          store: "sessions",
-          spec: "-",
-          ...(root.partition !== undefined ? { partition: root.partition } : {}),
-          localId: id,
-          title: at !== undefined ? `Conversation of ${at.slice(0, 10)}` : "Conversation",
-          body: [outcome, ...strings(summary["keyFacts"])].filter((t) => t !== "").join("\n"),
-          ...(at !== undefined ? { createdAt: at, updatedAt: at } : {}),
-          author: { kind: "extractor", session: id },
-          origin: { kind: "conversation", session: id },
-          evidence: sessionEvidence(read, root.base, id),
-          // A customer's runs record no use of what they know.
-          ...(root.partition === undefined
-            ? { record: { store: "session", backend: "local", localId: id } as const }
-            : {}),
-          operations: [],
-        });
-        if (item !== undefined) out.push(item);
+        // A conversation that used a person's profile is never indexed, nor is one that counts
+        // as one by what the summaries say of who started whom, once the logs are gone. So there
+        // all of them are read before the first is judged, and no more is held of each than that
+        // and its row need.
+        if (!read.touchedSessions().any) {
+          if (summary !== undefined) fold(read, { root, id, summary }, out);
+          continue;
+        }
+        // The conversation its name says, and the one it says itself.
+        const sessions = [id, str(summary?.["sessionId"]) ?? id];
+        held.push({ root, id, sessions, summary: summary && neededOf(summary) });
       }
+    }
+    if (held.length === 0) return out;
+    const left = touchedAmong(read.touchedSessions(), held);
+    for (const each of held) {
+      const { summary } = each;
+      if (summary !== undefined && !left.has(each)) fold(read, { ...each, summary }, out);
     }
     return out;
   },

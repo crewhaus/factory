@@ -1910,6 +1910,9 @@ export {
   HARNESS_SETUP_ASK,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_TEXT,
+  asksForItsText,
+  runsCommand,
+  shipsByCommand,
   touchesHarnessSetup,
 } from "./authority/setup-paths";
 

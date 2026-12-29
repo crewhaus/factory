@@ -9,17 +9,21 @@
  * match winning:
  *
  *   1. the spec's own `rules`, as written;
- *   2. `alwaysAsk` for every `ship` and `govern` tool the spec carries, for the fixed
- *      ship commands on `Bash` and `RunCommand` ({@link SHIP_COMMANDS}), and, for every
- *      writer whose class runs on its own, for the harness's own setup
- *      ({@link HARNESS_SETUP_PATHS}: its spec, `.crewhaus/`, skills, memory files and eval
- *      inputs, and the files the spec names for itself: those its stdio MCP servers start
- *      from, its `learning.exam` files and a spec file under another name), which the
- *      owner decides, after one draft allow for a work item's checkout
- *      ({@link WORK_ITEM_CHECKOUTS}); where listed commands run on this computer, also for
- *      a command line that names that setup ({@link commandSetupPatterns});
+ *   2. `alwaysAsk` for every `ship` and `govern` tool the spec carries, for a ship command
+ *      anywhere in the line of a tool that runs one on this computer ({@link commandToolOf},
+ *      {@link SHIP_COMMANDS}), and, for every writer whose class runs on its own, for the
+ *      harness's own setup ({@link HARNESS_SETUP_PATHS}: its spec, `.crewhaus/`, skills,
+ *      memory files and eval inputs, and the files the spec names for itself: those its
+ *      stdio MCP servers start from, its `learning.exam` files and a spec file under
+ *      another name), which the owner decides, after one draft allow for a work item's
+ *      checkout ({@link WORK_ITEM_CHECKOUTS}, never on a tool that runs a command line);
+ *      where listed commands run on this computer, also for a command line that names that
+ *      setup ({@link commandSetupPatterns}), for one that holds a variable or a substitution
+ *      ({@link UNREAD_WORD_PATTERNS}) or names a shell ({@link NAMED_SHELL_PATTERNS}), and for
+ *      a shell's own line that holds other text it does not say the meaning of
+ *      ({@link UNREAD_TEXT_PATTERNS}) or a file pattern ({@link FILE_PATTERN_PATTERNS});
  *   3. `alwaysAllow` for each class that runs on its own, scoped by its limits: research
- *      `sources`, draft `commands` (on `Bash` and `RunCommand` only once the owner
+ *      `sources`, draft `commands` (on a tool that runs a command line only once the owner
  *      confirmed that the project's checks run on this computer, `checks_on:
  *      this-computer`; a sandboxed tool runs them in its sandbox), publish
  *      `destinations` ({@link DESTINATION_TOOLS});
@@ -43,7 +47,15 @@ import type {
   IrPermissions,
 } from "@crewhaus/ir";
 import { policyRevision } from "@crewhaus/ir/policy";
-import { BUILTIN_TOOLS, commandWrapperOf, shipCommandFamilyOf } from "@crewhaus/tool-categories";
+import {
+  BUILTIN_TOOLS,
+  SHIP_COMMANDS_BY_GLOB,
+  SHIP_COMMAND_GLOBS,
+  commandWrapperOf,
+  goesOnToCommand,
+  shipCommandFamilyOf,
+  shipProgramOf,
+} from "@crewhaus/tool-categories";
 import {
   compilePattern,
   escapeGlobLiteral,
@@ -65,14 +77,19 @@ import {
 } from "./classes";
 import { guardsOverridden } from "./override";
 import {
-  COMMAND_TOOLS,
+  FILE_PATTERN_PATTERNS,
   HARNESS_SETUP_ASK,
   HARNESS_SETUP_PATHS,
   HARNESS_SETUP_ROOT_PATHS,
   HARNESS_SETUP_TEXT,
+  NAMED_SHELL_PATTERNS,
+  UNREAD_TEXT_PATTERNS,
+  UNREAD_WORD_PATTERNS,
   WHOLE_DIRECTORY,
   WORK_ITEM_CHECKOUTS,
+  commandReader,
   commandSetupPatterns,
+  commandValue,
   isCommandSetupPattern,
 } from "./setup-paths";
 
@@ -160,43 +177,13 @@ export const SHIP_ROW = Object.freeze({
   spend: "Spend more — Always asks",
 });
 
-/** Commands that merge, force-push, release, publish or promote: they always ask. */
-export const SHIP_COMMANDS: readonly string[] = Object.freeze([
-  "gh pr merge",
-  "gh pr merge *",
-  "git push --force",
-  "git push --force *",
-  "git push * --force",
-  "git push * --force *",
-  "git push --force-with-lease*",
-  "git push * --force-with-lease*",
-  "git push -f",
-  "git push -f *",
-  "git push * -f",
-  "git push * -f *",
-  "gh release create",
-  "gh release create *",
-  "npm publish",
-  "npm publish *",
-  "crewhaus deploy promote",
-  "crewhaus deploy promote *",
-  "crewhaus work merge",
-  "crewhaus work merge *",
-  "crewhaus work revert",
-  "crewhaus work revert *",
-  "git push",
-  "git push *",
-  "bun publish",
-  "bun publish *",
-  "pnpm publish",
-  "pnpm publish *",
-  "yarn publish",
-  "yarn publish *",
-  "yarn npm publish",
-  "yarn npm publish *",
-  "gh api",
-  "gh api *",
-]);
+/**
+ * The ship commands (`git push`, `gh pr merge`, `npm publish` and the rest of one list), as a
+ * command line names them anywhere in it: they always ask. The list is
+ * `@crewhaus/tool-categories`' ({@link SHIP_COMMAND_GLOBS}), which the park of such a call
+ * reads too.
+ */
+export const SHIP_COMMANDS: readonly string[] = SHIP_COMMAND_GLOBS;
 
 /**
  * Where a destination lets the publish class run on its own: for each kind, the tools that
@@ -325,6 +312,8 @@ type Carried = {
   readonly hasArgs: boolean;
   readonly explicit?: ActionClass;
   readonly mcp: boolean;
+  /** Set for a tool that runs a command line on this computer ({@link commandToolOf}). */
+  readonly command?: CommandTool;
   /**
    * Whether a path field names where it writes: one that is not a store the tool keeps
    * through its own layout (`relocates`) and not one it only reads from (`source`, `reads`).
@@ -353,6 +342,45 @@ export function flagsOf(keyOrName: string): ToolFlags | undefined {
   return TOOL_FLAGS_BY_NAME.get(keyOrName) ?? NON_CLI_TOOL_FLAGS_BY_NAME.get(keyOrName);
 }
 
+/** What a tool that runs a command line on this computer runs it with. */
+export type CommandTool = {
+  /** Its command is a line a shell reads (`Bash`), not a program and its words. */
+  readonly shell: boolean;
+  /**
+   * The agreement's listed commands can cover its calls. Not for a tool that also writes the
+   * paths it is given (`Format`), whose command acts on them and is never the whole call,
+   * nor for one whose class always asks (`HooksManage`).
+   */
+  readonly listed: boolean;
+};
+
+/**
+ * Whether a builtin runs a command line on this computer, read from its flags alone: it is
+ * not read-only, does not run only in a sandbox, and one of the fields that say where it
+ * acts is a command. Every such tool drafts by the agreement's listed commands and by
+ * nothing wider, whatever class the agreement places it in.
+ */
+export function commandToolOf(flags: ToolFlags | undefined): CommandTool | undefined {
+  if (flags === undefined || flags.readOnly || flags.requiresSandbox === true) return undefined;
+  const command = flags.operativeArgs?.find((a) => a.kind === "command");
+  if (command === undefined) return undefined;
+  const alwaysAsks = flags.actionClass === "ship" || flags.actionClass === "govern";
+  return {
+    shell: command.shell === true,
+    listed: !alwaysAsks && writtenPathsOf(flags).length === 0,
+  };
+}
+
+/**
+ * The path fields that name where a tool writes: not a store it keeps through its own layout
+ * (`relocates`), and not one it only reads from (`source`, `reads`).
+ */
+function writtenPathsOf(flags: ToolFlags | undefined) {
+  return (flags?.operativeArgs ?? []).filter(
+    (a) => a.kind === "path" && a.relocates !== true && a.source !== true && a.reads !== true,
+  );
+}
+
 function builtinByKeyOrName(tool: string): { readonly key: string; readonly name: string } {
   const row = (BUILTIN_TOOLS as Readonly<Record<string, { readonly name: string }>>)[tool];
   if (row !== undefined) return { key: tool, name: row.name };
@@ -367,9 +395,8 @@ function carriedOf(tool: string): Carried {
     key
   ];
   const args = flags?.operativeArgs ?? [];
-  const written = args.filter(
-    (a) => a.kind === "path" && a.relocates !== true && a.source !== true && a.reads !== true,
-  );
+  const written = writtenPathsOf(flags);
+  const command = commandToolOf(flags);
   return {
     name,
     readOnly: flags?.readOnly ?? false,
@@ -378,6 +405,7 @@ function carriedOf(tool: string): Carried {
     hasArgs: args.length > 0,
     ...(row?.actionClass !== undefined ? { explicit: row.actionClass } : {}),
     mcp: name.startsWith("mcp__"),
+    ...(command !== undefined ? { command } : {}),
     ...(written.length > 0 ? { writesPath: true } : {}),
     ...(written.some((a) => a.beneath !== undefined) ? { walksPath: true } : {}),
   };
@@ -488,6 +516,41 @@ export function classPoliciesOf(
   return out;
 }
 
+/** What an ask over a line's unread text says it does, for a person reading the rules. */
+const UNREAD_WORD_ASK = "Asks first when the line holds a variable or a substitution";
+const UNREAD_TEXT_ASK =
+  "Asks first when the line holds a variable, a substitution, ~ or a brace list";
+
+/** The text a command tool's line asks the owner about: a shell's own line holds more of it. */
+const unreadPatternsOf = (command: CommandTool): readonly string[] =>
+  command.shell ? UNREAD_TEXT_PATTERNS : UNREAD_WORD_PATTERNS;
+
+/** What an ask over a shell line's file pattern says it does. */
+const FILE_PATTERN_ASK = "Asks first when the line holds a file pattern";
+
+/** What an ask over a shell that a line names says it does. */
+const NAMED_SHELL_ASK = "Asks first when the line hands a shell what it runs";
+
+/**
+ * Whether a listed command ends in an option with no value of its own (`python -c`,
+ * `tsc --noEmit`), its last word read without its quotes. What follows it could be that
+ * option's value, which the entry does not name.
+ */
+function endsInOption(prefix: string): boolean {
+  const last = (prefix.trim().split(/\s+/).at(-1) ?? "").replace(/["'\\]/g, "");
+  return last.startsWith("-") && !last.includes("=");
+}
+
+/**
+ * The pattern that names a directory of the workspace whose name is `form`, a listed
+ * command's allow, and no command: a path is read with `./` in front of it and as an absolute
+ * path, a command only as the call wrote it.
+ */
+function directoryNamed(form: string): string {
+  const plain = form.replace(/^(?:\.\/)+/, "");
+  return plain === form ? `./${plain}` : `/**/${plain}`;
+}
+
 const isUrl = (value: string): boolean =>
   value.startsWith("https://") || value.startsWith("http://");
 
@@ -589,22 +652,78 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
   // A listed command runs on its own on this computer only once the owner confirmed it;
   // otherwise it runs on its own only in a sandbox, through a sandboxed tool.
   const checksHere = block.classes?.draft?.checks_on === "this-computer";
+  const runsListed = classPolicy.draft === "auto" && checksHere;
+  // The spec refuses such a prefix; a literal built by hand still gets no allow for it.
+  const listed = commands.filter(
+    (prefix) =>
+      runsListed &&
+      shipCommandFamilyOf(prefix) === undefined &&
+      commandWrapperOf(prefix) === undefined,
+  );
+  const setupPatterns = listed.length === 0 ? [] : commandSetupPatterns(carriedSetup);
+  // Which of them hold something that asks, whichever tool runs them or in a shell's own line
+  // alone: read once, for every tool.
+  const askingAmong = (among: readonly string[], patterns: readonly string[]) => {
+    const reads = commandReader(among.length === 0 ? [] : patterns);
+    return new Set(among.filter((command) => reads(commandValue(command))));
+  };
+  const asksAnywhere = askingAmong(listed, [
+    ...setupPatterns,
+    ...UNREAD_WORD_PATTERNS,
+    ...NAMED_SHELL_PATTERNS,
+  ]);
+  const asksInShell = askingAmong(listed, [...UNREAD_TEXT_PATTERNS, ...FILE_PATTERN_PATTERNS]);
+  /** The tools a listed command asks in each time, for the note that says so. */
+  const asksEachTime = new Map<string, string[]>();
+  let listedTools = 0;
   const commandAllows = (tool: Carried): void => {
-    if (classPolicy.draft !== "auto" || !checksHere) return;
-    // The spec refuses such a prefix; a literal built by hand still gets no allow for it.
-    const listed = commands.filter(
-      (prefix) =>
-        shipCommandFamilyOf(prefix) === undefined && commandWrapperOf(prefix) === undefined,
-    );
     if (listed.length === 0) return;
+    listedTools += 1;
+    const askOver = (pattern: string, cls: ActionClass, said: string): void => {
+      ask(shipAsks, `${tool.name}(${pattern})`, cls, said);
+    };
     // A command line that names the harness's own setup asks the owner first.
-    for (const pattern of commandSetupPatterns(carriedSetup)) {
-      ask(shipAsks, `${tool.name}(${pattern})`, "govern", HARNESS_SETUP_ASK);
+    for (const pattern of setupPatterns) askOver(pattern, "govern", HARNESS_SETUP_ASK);
+    // So does a line whose text does not say what it names; a line that hands a shell what it
+    // runs, and a shell's own line that holds a file pattern, ask at the tool's own class.
+    if (tool.command !== undefined) {
+      const said = tool.command.shell ? UNREAD_TEXT_ASK : UNREAD_WORD_ASK;
+      for (const pattern of unreadPatternsOf(tool.command)) {
+        askOver(pattern, "govern", said);
+      }
+    }
+    for (const pattern of NAMED_SHELL_PATTERNS) {
+      askOver(pattern, classFor(tool), NAMED_SHELL_ASK);
+    }
+    if (tool.command?.shell === true) {
+      for (const pattern of FILE_PATTERN_PATTERNS) {
+        askOver(pattern, classFor(tool), FILE_PATTERN_ASK);
+      }
     }
     for (const prefix of listed) {
+      // One of these asks comes first for every line that starts with it: no allow says otherwise.
+      if (asksAnywhere.has(prefix) || (tool.command?.shell === true && asksInShell.has(prefix))) {
+        asksEachTime.set(prefix, [...(asksEachTime.get(prefix) ?? []), tool.name]);
+        continue;
+      }
       const literal = escapeGlobLiteral(prefix);
-      allow(`${tool.name}(${literal})`, "draft", `Runs ${prefix} on its own`);
-      allow(`${tool.name}(${literal} *)`, "draft", `Runs ${prefix} on its own`);
+      // A tool that also takes a directory (`RunTests`' `cwd`) reads an allow against it too, and
+      // a directory can have a command's name: one asks. A command written as an absolute path
+      // reads the same as such a directory, so it gets no allow there.
+      const alsoPath = tool.kinds.has("path");
+      if (alsoPath && isAbsolute(prefix)) continue;
+      // An entry that ends in an option names no value for it: only the line as written.
+      const whole = endsInOption(prefix);
+      for (const form of whole ? [literal] : [literal, `${literal} *`]) {
+        if (alsoPath) {
+          ask(shipAsks, `${tool.name}(${directoryNamed(form)})`, classFor(tool), "Asks first");
+        }
+        allow(
+          `${tool.name}(${form})`,
+          "draft",
+          `Runs ${prefix} on its own${whole ? ", exactly as written" : ""}`,
+        );
+      }
     }
   };
 
@@ -624,7 +743,7 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       for (const glob of cls === "draft" ? carriedInCheckouts : []) {
         ask(shipAsks, `${tool.name}(${glob})`, "govern", HARNESS_SETUP_ASK);
       }
-      if (cls === "draft") {
+      if (cls === "draft" && tool.command === undefined) {
         allow(
           `${tool.name}(${WORK_ITEM_CHECKOUTS})`,
           cls,
@@ -638,11 +757,11 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       }
     }
     // A command line drafts only for the commands the agreement lists; a ship command asks.
-    if (COMMAND_TOOLS.has(tool.name)) {
+    if (tool.command !== undefined) {
       for (const shipCommand of SHIP_COMMANDS) {
         ask(shipAsks, `${tool.name}(${shipCommand})`, "ship", "Asks a person first");
       }
-      commandAllows(tool);
+      if (tool.command.listed) commandAllows(tool);
       if (policy !== undefined) ask(asks, tool.name, cls, "Asks first");
       continue;
     }
@@ -710,6 +829,12 @@ export function expandAuthority(block: AuthorityBlock, carried: CarriedTools): E
       ask(asks, tool.name, cls, "Asks first");
     }
   }
+  for (const [prefix, names] of asksEachTime) {
+    const where = names.length === listedTools ? "" : ` in ${names.join(" and ")}`;
+    notes.push(
+      `${prefix} asks each time${where}: it names the harness's own setup or holds text that asks first.`,
+    );
+  }
   const raises: Partial<Record<IrActionClass, "maintainer" | "owner">> = {
     ship: block.classes?.ship?.decided_by ?? "maintainer",
     govern: "owner",
@@ -766,10 +891,21 @@ function partsOf(pattern: string): { readonly tool: string; readonly arg?: strin
   return { tool: pattern.slice(0, open), arg: pattern.slice(open + 1, -1) };
 }
 
+/**
+ * Whether a rule over `tool` with argument `arg` is about its command line: any rule on a
+ * tool that runs one, but for a tool that also writes the paths it is given (`Format`) only
+ * one over a ship command.
+ */
+function namesCommand(tool: string, arg: string | undefined): boolean {
+  const flags = flagsOf(tool);
+  if (commandToolOf(flags) === undefined) return false;
+  return writtenPathsOf(flags).length === 0 || (arg !== undefined && SHIP_COMMANDS.includes(arg));
+}
+
 /** A rule's allow as {@link guardsOverridden} reads it. */
 function proposedOf(rule: Pick<PermissionRule, "pattern">) {
   const { tool, arg } = partsOf(rule.pattern);
-  const kind = flagsOf(tool)?.operativeArgs?.[0]?.kind;
+  const kind = namesCommand(tool, arg) ? "command" : flagsOf(tool)?.operativeArgs?.[0]?.kind;
   return {
     toolName: tool,
     ...(arg !== undefined ? { scopedValue: arg } : {}),
@@ -779,11 +915,13 @@ function proposedOf(rule: Pick<PermissionRule, "pattern">) {
 
 /**
  * The class an agreement's generated rule belongs to, read back from its pattern alone (a
- * deployment record keeps the patterns): a fixed ship command on a command tool is `ship`,
- * a protected-setup path ({@link HARNESS_SETUP_PATHS}, {@link HARNESS_SETUP_ROOT_PATHS},
- * a file the policy's `setupFiles` carries, or {@link commandSetupPatterns} on a command
- * tool) on a tool that is not read-only is `govern`, anything else its tool's class under
- * the agreement.
+ * deployment record keeps the patterns). On a tool that runs a command line
+ * ({@link commandToolOf}) a ship command is `ship`, and the setup as a command line names it
+ * ({@link commandSetupPatterns}) or text that is not read ({@link UNREAD_WORD_PATTERNS}, and
+ * on a shell's line {@link UNREAD_TEXT_PATTERNS}) is `govern`. A protected-setup path
+ * ({@link HARNESS_SETUP_PATHS}, {@link HARNESS_SETUP_ROOT_PATHS}, or a file the policy's
+ * `setupFiles` carries) is `govern` on a tool that is not read-only and acts on paths.
+ * Anything else is its tool's class under the agreement.
  *
  * First consumers: the active agreement's read and the attention producers' snapshot.
  */
@@ -793,14 +931,16 @@ export function generatedRuleClass(
 ): ActionClass {
   const { tool, arg } = partsOf(pattern);
   const carried = policy?.setupFiles ?? [];
-  if (COMMAND_TOOLS.has(tool) && arg !== undefined && SHIP_COMMANDS.includes(arg)) return "ship";
-  if (COMMAND_TOOLS.has(tool) && arg !== undefined && isCommandSetupPattern(arg, carried)) {
-    return "govern";
-  }
   const flags = flagsOf(tool);
+  const command = commandToolOf(flags);
+  if (command !== undefined && arg !== undefined) {
+    if (SHIP_COMMANDS.includes(arg)) return "ship";
+    if (isCommandSetupPattern(arg, carried)) return "govern";
+    if (unreadPatternsOf(command).includes(arg)) return "govern";
+  }
   if (
     arg !== undefined &&
-    !COMMAND_TOOLS.has(tool) &&
+    (command === undefined || writtenPathsOf(flags).length > 0) &&
     flags?.readOnly !== true &&
     (HARNESS_SETUP_PATHS.includes(arg) ||
       HARNESS_SETUP_ROOT_PATHS.includes(arg) ||
@@ -830,6 +970,13 @@ export function generatedRuleClass(
  * at any depth (`**\/<name>`) is read at the root, where the harness keeps it: a setting for
  * one directory of the project is not a conflict because a file of that name could be made in
  * it. Relative and absolute globs are compared at `cwd`, the harness's directory.
+ *
+ * An ask over a command line is met by an allow whose own text it reads as one of its lines
+ * ({@link readsAsAsked}). Else the two are compared by the words the ask names: a ship command
+ * by {@link allowMeetsShip}, the setup by its name, which the allow covers, alone or with more
+ * after it, or holds in its own text.
+ *
+ * An ask over how a call is written ({@link asksForForm}) is met by an allow for every call.
  */
 function allowMeetsAsk(allow: string, ask: string, cwd: string): boolean {
   const { tool, arg } = partsOf(ask);
@@ -841,6 +988,19 @@ function allowMeetsAsk(allow: string, ask: string, cwd: string): boolean {
   }
   if (!matchesToolName(read, tool) && !globsMeet(read.toolGlob, tool)) return false;
   if (read.argGlob === null || arg === undefined) return true;
+  if (asksForForm(ask)) return /^\*+$/.test(read.argGlob);
+  if (namesCommand(tool, arg)) {
+    // A tool that also writes the paths it is given reads such a word as a path.
+    if (writtenPathsOf(flagsOf(tool)).length > 0 && namesPlace(read.argGlob)) return false;
+    if (readsAsAsked(read.argGlob, arg)) return true;
+    if (SHIP_COMMANDS.includes(arg)) return allowMeetsShip(read.argGlob, arg);
+    const words = arg.replace(/^\*\*|\*\*$/g, "");
+    return (
+      globsMeet(read.argGlob, words) ||
+      globsMeet(read.argGlob, `${words} **`) ||
+      read.argGlob.includes(words)
+    );
+  }
   if (flagsOf(tool)?.operativeArgs?.[0]?.kind !== "path") return false;
   const granted = read.argGlob.replace(/^(?:\.\/+)+/, "");
   const asked = arg.replace(/^\*\*\//, "");
@@ -850,10 +1010,187 @@ function allowMeetsAsk(allow: string, ask: string, cwd: string): boolean {
   return globsMeet(granted, `${root}/${asked}`);
 }
 
+/** Whether some line is both `glob` and `words`, alone or with more after them. */
+const meetsWords = (glob: string, words: string): boolean =>
+  globsMeet(glob, words) || globsMeet(glob, `${words} **`);
+
+/** A wildcard of a permission glob, not one a `\` makes a plain sign. */
+const WILDCARD = /(?<!\\)[*?]/;
+
+/** The word an allow's command starts with: its program. */
+const programWordOf = (granted: string): string => granted.split(" ", 1)[0] ?? "";
+
+/**
+ * An allow's command without the directory of its program (`/usr/lib/git-core/git-*` is
+ * `git-*`). A `**` in the program's word stands for more directories too, so `bin/**` and
+ * `/opt/tools**` can end in any program.
+ */
+function withoutDirectory(granted: string): string {
+  const first = programWordOf(granted);
+  return granted.slice(Math.max(first.lastIndexOf("/") + 1, first.lastIndexOf("**")));
+}
+
+/** Whether an allow names files by one path with a wildcard (`skills/**`), and no command. */
+const namesPlace = (granted: string): boolean =>
+  /^\S+$/.test(granted) && /\/|\*\*/.test(granted) && !/^\*+$/.test(granted);
+
+/**
+ * Whether an ask over a command line fires on an allow's command read as a line of a shell's,
+ * through the programs that run another command: `sudo git push`, and `sudo *` and `bash -c *`,
+ * whose command can't be told. A wildcard in the first word is no file pattern of a shell's:
+ * it is read as a letter (`make*`).
+ */
+function readsAsAsked(granted: string, asked: string): boolean {
+  const line = granted.replace(/^\S+/, (first) => first.replace(/[*?]/g, "x"));
+  return commandReader([asked])(commandValue(line, { line: true }));
+}
+
+/**
+ * Whether an option can take the word after it as its value: not one that holds its own
+ * (`--x=1`, `-C.`), nor `--no-pager`.
+ */
+const takesNextWord = (option: string): boolean =>
+  !option.includes("=") && !option.startsWith("--no-") && !/^-[a-z][^a-z]/i.test(option);
+
+/**
+ * Whether the words of an allow behind its program cover the words of a command behind its
+ * own, with options of the program before any of them (`git -C . *`, `gh -R o/r pr *`). An
+ * option is read both ways, on its own and with the word after it as its value
+ * ({@link takesNextWord}). A `*` in an option or in its value stands for the words after it
+ * too (`gh -R my-org/*`).
+ */
+function coversWords(allow: readonly string[], command: readonly string[]): boolean {
+  const seen = new Set<string>();
+  const from = (i: number, j: number): boolean => {
+    if (j === command.length) return true;
+    if (i >= allow.length || seen.has(`${i} ${j}`)) return false;
+    seen.add(`${i} ${j}`);
+    const word = allow[i] ?? "";
+    const asked = command.slice(j).join(" ");
+    if (meetsWords(allow.slice(i).join(" "), asked)) return true;
+    if (word === command[j]) return from(i + 1, j + 1);
+    if (!word.startsWith("-")) return false;
+    const goesOn = (at: number): boolean => {
+      const wild = (allow[at] ?? "").search(WILDCARD);
+      return wild >= 0 && meetsWords(allow.slice(at).join(" ").slice(wild), ` ${asked}`);
+    };
+    if (goesOn(i) || from(i + 1, j)) return true;
+    return takesNextWord(word) && (goesOn(i + 1) || from(i + 2, j));
+  };
+  return from(0, 0);
+}
+
+/** git's commands that run another one by one word of their own, with that word. */
+const RUNS_BY_WORD: ReadonlyMap<string, string> = new Map([
+  ["git submodule", "foreach"],
+  ["git bisect", "run"],
+  ["git subtree", "push"],
+]);
+
+/**
+ * The commands behind which a program's own commands stand again, with how many words of
+ * their own come first (`yarn workspace web publish`).
+ */
+const STARTS_AGAIN: ReadonlyMap<string, number> = new Map([
+  ["yarn workspace", 1],
+  ["pnpm recursive", 0],
+  ["pnpm multi", 0],
+  ["pnpm m", 0],
+]);
+
+/**
+ * Whether the words of an allow behind `program` cover one of `commands`, or go on behind a
+ * command of the program that runs another one (`git subtree *`, `npm run *`, `yarn
+ * workspace*`), or inside its name (`git sub*`): {@link goesOnToCommand}. They are read from
+ * the first one, from behind the options they start with, each of those read both ways as
+ * above, and from where the program's own commands stand again ({@link STARTS_AGAIN}); each
+ * place once.
+ */
+function coversShip(
+  program: string,
+  allow: readonly string[],
+  commands: ReadonlyArray<readonly string[]>,
+): boolean {
+  const starts = new Set([0]);
+  for (const at of starts) {
+    const words = allow.slice(at);
+    const [first] = words;
+    if (first === undefined) continue;
+    if (commands.some((command) => coversWords(words, command.slice(1)))) return true;
+    const open = words.findIndex((word) => WILDCARD.test(word));
+    if (open < 0) continue;
+    if (first.startsWith("-")) {
+      if (open === 0) continue;
+      starts.add(at + 1);
+      if (takesNextWord(first)) starts.add(at + 2);
+      continue;
+    }
+    const again = STARTS_AGAIN.get(`${program} ${first}`);
+    if (again !== undefined && open > again) {
+      starts.add(at + 1 + again);
+      continue;
+    }
+    const byWord = RUNS_BY_WORD.get(`${program} ${first}`);
+    if (byWord !== undefined && open > 0) {
+      if (coversWords(words.slice(1), [byWord])) return true;
+      continue;
+    }
+    const goesOn = words[open] ?? "";
+    const start = goesOn.slice(0, goesOn.search(WILDCARD));
+    if (goesOnToCommand(program, words.slice(0, open), start)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an allow's command covers one of the commands a ship ask names
+ * ({@link SHIP_COMMANDS_BY_GLOB}), each read by all its words: `gh pr *`, `gh pr m*`,
+ * `git pu* origin` and `git -C *` do, `gh pr view *` and `git log *` do not
+ * ({@link coversShip}). The program counts by a path, at a version and behind other words, as
+ * {@link shipProgramOf} reads it (`/usr/bin/git *`, `npm@10 *`, `env git *`), and with a
+ * wildcard right behind its name (`env git*`).
+ */
+function allowMeetsShip(granted: string, ask: string): boolean {
+  const commands = SHIP_COMMANDS_BY_GLOB.get(ask) ?? [];
+  const words = granted.split(" ");
+  const lines = [granted, withoutDirectory(granted)];
+  for (const command of commands) {
+    const text = command.join(" ");
+    if (granted.includes(text) || lines.some((line) => meetsWords(line, text))) return true;
+  }
+  return words.some((word, i) => {
+    const program = shipProgramOf(word) ?? shipProgramOf(word.replace(/\*+$/, ""));
+    const own = commands.filter(([named]) => named === program);
+    if (program === undefined || own.length === 0) return false;
+    return word.endsWith("*") || coversShip(program, words.slice(i + 1), own);
+  });
+}
+
+/**
+ * Whether an agreement's ask is over how a command tool's call is written and not over what
+ * it names: text a shell's line leaves unread, a file pattern, a shell it names, or a
+ * directory that has a listed command's name. Such an ask names no conflict: the ask for the
+ * whole tool does.
+ */
+function asksForForm(ask: string): boolean {
+  const { tool, arg } = partsOf(ask);
+  return (
+    arg !== undefined &&
+    commandToolOf(flagsOf(tool)) !== undefined &&
+    (/^(?:\.|\/\*\*)\//.test(arg) ||
+      UNREAD_TEXT_PATTERNS.includes(arg) ||
+      NAMED_SHELL_PATTERNS.includes(arg) ||
+      FILE_PATTERN_PATTERNS.includes(arg))
+  );
+}
+
 /** Whether a settings or spec allow decides some call an agreement's ask covers. */
 function allowOutranksAsk(allow: PermissionRule, ask: PermissionRule, cwd: string): boolean {
+  const { tool, arg } = partsOf(ask.pattern);
   return (
-    guardsOverridden(proposedOf(allow), [ask], cwd).length > 0 ||
+    (!asksForForm(ask.pattern) &&
+      !(arg !== undefined && namesCommand(tool, arg)) &&
+      guardsOverridden(proposedOf(allow), [ask], cwd).length > 0) ||
     allowMeetsAsk(allow.pattern, ask.pattern, cwd)
   );
 }
@@ -880,7 +1217,9 @@ export function conflictsWith(
     if (setting.type !== "alwaysAllow") continue;
     const classes = new Set<ActionClass>();
     for (const rule of generated) {
-      if (rule.type !== "alwaysAsk" || classes.has(rule.class)) continue;
+      if (rule.type !== "alwaysAsk" || classes.has(rule.class) || asksForForm(rule.pattern)) {
+        continue;
+      }
       const asRule: PermissionRule = { type: rule.type, pattern: rule.pattern, source: "yaml" };
       if (allowOutranksAsk(setting, asRule, cwd)) {
         classes.add(rule.class);
@@ -1099,14 +1438,37 @@ export function authorityView(
   const allowed = new Set(policy.allow.map((p) => partsOf(p).tool));
   const ruled = new Set([...policy.allow, ...policy.ask].map((p) => partsOf(p).tool));
   const sandboxed = SANDBOXED_CODE_TOOLS.some((t) => allowed.has(t));
-  const commandTool = [...COMMAND_TOOLS].some((t) => ruled.has(t));
+  const commandTools = [...ruled].filter((t) => commandToolOf(flagsOf(t))?.listed === true);
+  const commandTool = commandTools.length > 0;
   const listed = limits.commands ?? [];
-  const runsHere = commandTool && policy.localChecks === true && listed.length > 0;
+  const here = commandTool && policy.localChecks === true && listed.length > 0;
+  // One the agreement places in `ship` asks as a whole: the ship row says so.
+  const byLine = commandTools.filter((t) => policy.ask.some((p) => p.startsWith(`${t}(`)));
+  const runners = byLine.length > 0 ? byLine : commandTools;
+  // A listed command asks each time in a tool that has no allow of its own for it.
+  const allows = new Set(policy.allow);
+  const asksIn = (command: string): string =>
+    runners.filter((t) => !allows.has(`${t}(${escapeGlobLiteral(command)})`)).join(" and ");
+  const runsHere = listed.filter((command) => here && asksIn(command) === "");
+  const everywhere = runners.join(" and ");
+  const asksHere = new Map<string, string[]>();
+  for (const command of here ? listed : []) {
+    const tools = asksIn(command);
+    if (tools !== "") asksHere.set(tools, [...(asksHere.get(tools) ?? []), command]);
+  }
   // With this carried, no write by path runs on its own.
   const everyWriteAsks = policy.setupFiles?.includes(WHOLE_DIRECTORY) === true;
   const commandLines = (): string[] => [
-    ...(runsHere
-      ? [`These commands run on their own: ${listed.join(", ")}`]
+    ...(here
+      ? [
+          ...(runsHere.length > 0
+            ? [`These commands run on their own: ${runsHere.join(", ")}`]
+            : []),
+          ...[...asksHere].map(
+            ([tools, asking]) =>
+              `These commands ask each time${tools === everywhere ? "" : ` in ${tools}`}: ${asking.join(", ")}`,
+          ),
+        ]
       : commandTool && listed.length > 0
         ? [`These commands ask until the owner allows them on this computer: ${listed.join(", ")}`]
         : sandboxed
@@ -1161,7 +1523,7 @@ export function authorityView(
             p === undefined
               ? unset
               : p === "auto" && sandboxed
-                ? runsHere
+                ? commandTools.some((tool) => allowed.has(tool))
                   ? "Any other command on this computer asks"
                   : "Commands outside the sandbox ask"
                 : "Any other command asks",

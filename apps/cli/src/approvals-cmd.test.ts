@@ -49,7 +49,6 @@ import { managerHookArgv } from "../../../packages/runtime-core/src/hook-targets
 import { _setApprovalSeamsForTest } from "../../../packages/session-store/src/approvals/decide";
 import { PLANTED, PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
-  AGENT_TOOL_REFUSAL,
   type ApprovalsDeps,
   NO_HARNESS_FOLDER_LINE,
   NO_HARNESS_LINE,
@@ -61,6 +60,7 @@ import {
   settingsApplyGate,
 } from "./approvals-cmd";
 import { directControl, harnessIdOf, liveHarnessDirs } from "./daemon-cmd";
+import { startRefusal } from "./verb-starters";
 
 const TMP: string[] = [];
 afterAll(() => {
@@ -202,6 +202,10 @@ function rig(hangarRoot: string, harness = tmp("approvals-harness-")): Rig {
           flags[name] = rest[i + 1] ?? "";
           i += 1;
         }
+      }
+      const refused = await startRefusal(["approvals", ...argv], over.env ?? env);
+      if (refused !== undefined) {
+        return { code: refused.exitCode, stdout, stderr: `${refused.line}\n` };
       }
       const code = await runApprovalsCommand({ positional: words, flags }, action, {
         env,
@@ -1279,7 +1283,7 @@ describe("a command an agent's tool started", () => {
     ]) {
       const refused = await r.run(argv, { env });
       expect([argv[0], refused.code]).toEqual([argv[0], 51]);
-      expect(refused.stderr).toContain(AGENT_TOOL_REFUSAL);
+      expect(refused.stderr).toContain("started by an agent's tool");
     }
     expect(readFileSync(join(root, "approvals.jsonl")).equals(before)).toBe(true);
     expect(decisionClaims(root)).toEqual([]);

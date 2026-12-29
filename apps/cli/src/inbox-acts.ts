@@ -5,7 +5,8 @@
  * reading only, and run under a receipt in the harness's own ledger, with Home open or
  * not. A refusal writes nothing. An item about several harnesses is acted on in each.
  *
- * A command started by an agent's tool does nothing here: a person decides.
+ * A person acts on the inbox: each act is a person's verb in `./verb-starters`, which the
+ * dispatch asks before the verb runs.
  */
 import {
   closeSync,
@@ -55,10 +56,6 @@ import { type GraphResumeDeps, startGraphResume } from "./graph-resume";
 /** Said where a harness's sessions folder lies outside it, so no rating is recorded there. */
 const SESSIONS_OUTSIDE =
   "this harness's sessions folder is outside its folder, so the rating can't be recorded there";
-
-/** What a command an agent's tool started is told. */
-export const INBOX_AGENT_REFUSAL =
-  "This command was started by an agent's tool; a person acts on the inbox.";
 
 /** The verbs that act, each the operation it is and the receipt it writes. */
 export const INBOX_ACTS = {

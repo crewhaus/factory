@@ -123,15 +123,19 @@ export type SessionRow = {
   readonly lastTurnIndex: number;
   readonly ageDays: number;
   readonly evicted: false;
-  /** Set on a conversation that used private profile notes: its name and model are left out. */
-  readonly withheld?: "people";
+  /**
+   * Why something is left out for this caller: `people`, the name and model of a conversation
+   * kept from them; `content`, those of one that is content to them (`people-marks.ts`
+   * `sessionsListed`).
+   */
+  readonly hidden?: readonly string[];
 };
 
 export type EvictedSessionRow = {
   readonly id: string;
   readonly evicted: true;
-  /** Set on a conversation that used private profile notes: its summary is left out. */
-  readonly withheld?: "people";
+  /** As on a {@link SessionRow}: `people`, the summary; `content`, all of it but its counts. */
+  readonly hidden?: readonly string[];
   /** The durable sessions-index summary, passed through tolerantly. */
   readonly summary: Record<string, unknown>;
   readonly summarizedAt: string;
@@ -155,6 +159,20 @@ export const PEOPLE_UNDETERMINED_MESSAGE =
 /** The listing's note when which conversations used profile notes can't be told. */
 export const PEOPLE_UNDETERMINED_NOTE =
   "Which conversations used private profile notes couldn't be checked, so each is shown by id, times and counts only.";
+
+/** The listing's note when Home has not caught up with the harness's run records. */
+export const PEOPLE_UNVOUCHED_NOTE =
+  "Home hasn't caught up with this harness's run records, so which conversations used private profile notes couldn't be checked. Each that may have is shown by id, times and counts only.";
+
+/** The listing's note when whether some of its rows used profile notes can't be told. */
+export const PEOPLE_UNPLACED_NOTE =
+  "Whether some of these conversations used private profile notes couldn't be checked, so each of those is shown by id, times and counts only.";
+
+/** The same two for a list of what is quoted from conversations: ratings, or mined cases. */
+export const QUOTED_UNVOUCHED_NOTE =
+  "Home hasn't caught up with this harness's run records, so which conversations used private profile notes couldn't be checked. What is quoted from each that may have is left out.";
+export const QUOTED_UNDETERMINED_NOTE =
+  "Whether each of these conversations used private profile notes couldn't be checked. What is quoted from one that may have is left out.";
 
 /**
  * Which of a harness's conversations used private profile notes, and the runs of those.
@@ -263,14 +281,6 @@ export function touchedKept(
   return undefined;
 }
 
-/** Whether a conversation is kept from the sessions list. Could not tell is withheld. */
-export function peopleWithheld(
-  read: Pick<PeopleTouchedRead, "touched" | "undetermined">,
-  id: string,
-): boolean {
-  return read.undetermined || read.touched.has(id);
-}
-
 /** The 403 message for a withheld conversation. */
 export function peopleWithheldMessage(read: Pick<PeopleTouchedRead, "undetermined">): string {
   return read.undetermined ? PEOPLE_UNDETERMINED_MESSAGE : PEOPLE_WITHHELD_MESSAGE;
@@ -297,46 +307,6 @@ export function sessionOfFile(harnessDir: string, real: string): string | undefi
     if (match !== null) return match[1];
   }
   return undefined;
-}
-
-/**
- * The listing with every withheld conversation kept to fields no conversation's content
- * shaped: its id, times and counts. Its name, model and summary are left out, and it
- * carries `withheld: "people"`. When the records can't be read, every conversation is
- * withheld and the note says why; a listing that already says why it is empty keeps its note.
- */
-export function withPeopleWithheld(
-  listing: SessionListing,
-  read: PeopleTouchedRead,
-): SessionListing {
-  if (!read.undetermined && read.touched.size === 0) return listing;
-  return {
-    ...listing,
-    ...(read.undetermined ? { note: listing.note ?? PEOPLE_UNDETERMINED_NOTE } : {}),
-    sessions: listing.sessions.map((row) => {
-      if (!peopleWithheld(read, row.id)) return row;
-      if (row.evicted) {
-        return {
-          id: row.id,
-          evicted: true,
-          summary: {},
-          summarizedAt: row.summarizedAt,
-          withheld: "people",
-        };
-      }
-      return {
-        id: row.id,
-        name: "",
-        model: "",
-        target: row.target,
-        updatedAt: row.updatedAt,
-        lastTurnIndex: row.lastTurnIndex,
-        ageDays: row.ageDays,
-        evicted: false,
-        withheld: "people",
-      };
-    }),
-  };
 }
 
 function listDirSafe(dir: string): string[] {
