@@ -288,3 +288,32 @@ describe("T3 — child-process SIGTERM on parent abort", () => {
     expect(exitCode).not.toBe(0);
   });
 });
+
+describe("a child that is held by its signal alone", () => {
+  /** Several collections: one may leave what the stack still names. */
+  const collect = async (): Promise<void> => {
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+    }
+  };
+
+  test("still hears its parent", async () => {
+    const root = createAbortTree();
+    // What a tool is handed: the call that made the child is over, the work goes on.
+    const signals = Array.from({ length: 20 }, () => root.child().signal);
+    await collect();
+    root.abort(new Error("stop"));
+    expect(signals.map(({ aborted }) => aborted)).toEqual(signals.map(() => true));
+    expect((signals[0]?.reason as Error).message).toBe("stop");
+  });
+
+  test("is let go of with its signal", async () => {
+    const root = createAbortTree();
+    const signals = Array.from({ length: 200 }, () => new WeakRef(root.child().signal));
+    await collect();
+    // The last ones may still stand in a register.
+    expect(signals.filter((ref) => ref.deref() !== undefined).length).toBeLessThan(20);
+    expect(root.signal.aborted).toBe(false);
+  });
+});

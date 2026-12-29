@@ -15,17 +15,14 @@
  * - {@link exitLines} for every line a command returns, at its one exit.
  */
 
-import { DISPLAY_CONTROL_RE, holdsDisplayControl } from "@crewhaus/permission-engine";
+import {
+  DISPLAY_CONTROL_RE,
+  escapeDisplayControls,
+  holdsDisplayControl,
+} from "@crewhaus/permission-engine";
 
 /** Every character {@link DISPLAY_CONTROL_RE} names, matched throughout a string. */
 const DISPLAY_CONTROLS = new RegExp(DISPLAY_CONTROL_RE.source, "gu");
-
-/** One code point as `\uXXXX`, or `\u{XXXXX}` above U+FFFF, in lowercase hex. */
-function escapeCodePoint(char: string): string {
-  const code = char.codePointAt(0) ?? 0;
-  const hex = code.toString(16);
-  return code > 0xffff ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`;
-}
 
 /**
  * `text` with each control, bidirectional-text or other invisible character written as
@@ -33,7 +30,7 @@ function escapeCodePoint(char: string): string {
  * written as escapes too: one value prints on one line.
  */
 export function escapeControls(text: string): string {
-  return text.replace(DISPLAY_CONTROLS, escapeCodePoint);
+  return escapeDisplayControls(text);
 }
 
 /**
@@ -52,7 +49,7 @@ export function displayPattern(text: string): string {
  * line. Output that holds several lines on purpose is split on `"\n"` before it gets here.
  */
 export function printable(line: string): string {
-  return line.replace(DISPLAY_CONTROLS, (char) => (char === "\t" ? char : escapeCodePoint(char)));
+  return escapeDisplayControls(line, "\t");
 }
 
 /**

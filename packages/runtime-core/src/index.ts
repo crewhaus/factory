@@ -1,4 +1,4 @@
-import { dirname as pathDirname, resolve as resolvePath } from "node:path";
+import { dirname as pathDirname, join as pathJoin, resolve as resolvePath } from "node:path";
 import * as readline from "node:readline/promises";
 import type Anthropic from "@anthropic-ai/sdk";
 import { type AbortTree, createAbortTree } from "@crewhaus/abort-controller";
@@ -120,6 +120,7 @@ import {
   type PermissionRule,
   type RuleSet,
   emptyRuleSet,
+  escapeDisplayControls,
   evaluateJustification,
   evaluateWithReason,
   loadSettingsRules,
@@ -229,6 +230,13 @@ import {
 } from "@crewhaus/turn-state-machine";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { admitLoop } from "./admission";
+import {
+  type ApprovalQuestion,
+  type ApprovalRequest,
+  approvalQuestion,
+  approves,
+  fieldsNotTaken,
+} from "./approval-question";
 import {
   type StreamRenderer,
   createCliMarkdownRenderer,
@@ -3880,6 +3888,20 @@ export function timeoutAbortReason(signal: AbortSignal): TimeoutAbortReason | un
   };
 }
 
+/** Wait `ms`, or only until `signal` is aborted. */
+function waitOrStop(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const end = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", end);
+      resolve();
+    };
+    const timer = setTimeout(end, ms);
+    signal.addEventListener("abort", end, { once: true });
+  });
+}
+
 /** Spec key each scope lowers from — used in detail/remediation copy. */
 const TIMEOUT_SPEC_KEYS: Readonly<Record<TimeoutScope, string>> = {
   run: "limits.deadline_ms",
@@ -7097,7 +7119,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     out.spinner.stop();
     const noun =
       scope === "run" ? "run deadline" : scope === "turn" ? "turn timeout" : "model call timeout";
-    out.write(`\n[${noun}: ${limitMs}ms elapsed — aborting]\n`);
+    out.notice(`\n[${noun}: ${limitMs}ms elapsed — aborting]\n`);
     runContext.logger.warn("wall-clock limit fired", { scope, limitMs });
     tree.abort({ crewhausTimeout: scope, limitMs } satisfies TimeoutAbortReason);
   };
@@ -7143,7 +7165,17 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   // without one an ask is parked or denied.
   // The initial assignment makes the second assignment legal under biome's
   // `useConst` rule (which fires on exactly-one-assignment lets).
-  let askApproval = opts.askApproval;
+  const callersAnswer = opts.askApproval;
+  let askApproval:
+    | ((
+        asked: Omit<ApprovalRequest, "keptAt">,
+        callId: string,
+        turn: AbortSignal,
+      ) => Promise<boolean>)
+    | undefined =
+    callersAnswer !== undefined
+      ? ({ toolName, input }) => callersAnswer(toolName, input)
+      : undefined;
 
   // Loop contract 0.4 (Batch C, G11) — headless ask-approval parking. `askMode`
   // is the lowered `permissions.ask_mode` (absent ⇒ "pause"); `approvals` is
@@ -7206,7 +7238,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   const activeToolNames: string[] = [];
   const toolSpinnerLabel = (): string =>
     activeToolNames.length === 1
-      ? `running ${activeToolNames[0]}`
+      ? `running ${escapeDisplayControls(activeToolNames[0] ?? "")}`
       : `running ${activeToolNames.length} tools`;
   const beginToolWork = (name: string): void => {
     activeToolNames.push(name);
@@ -7258,6 +7290,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // the egress classifier, the result record — reads through `tu`. Rebinding
     // here is what makes the substitution reach all of them instead of one.
     let tu = tuAsRequested;
+    // The turn this call was made in: once it is over, nothing more is asked for it.
+    const { signal: turnSignal } = turnAbort;
     // End the "thinking" wait — but only when no tool is already mid-flight.
     // The streaming executor dispatches concurrency-safe tools with overlap, so
     // an unconditional stop here would tear down a sibling tool's live spinner;
@@ -7266,7 +7300,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // spinner-aware sink, which erases+redraws around it so the persistent
     // `[tool: …]` line sits cleanly above any animation that follows.
     if (activeToolNames.length === 0) out.spinner.stop();
-    out.write(`[tool: ${tu.name}]\n`);
+    // The name is the model's, also when no tool has it. A call of a turn that is over does
+    // not run, so it is not named as one that does.
+    if (!turnSignal.aborted) out.write(`[tool: ${escapeDisplayControls(tu.name)}]\n`);
     // Item 7 — stamp the per-tool cost attribution when the producing response
     // was priceable (non-streaming path only; see `toolCostAttribution`).
     // Consume the entry so the map stays bounded across a long run.
@@ -7384,6 +7420,16 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       await spans.closeTool(toolSpan, { isError: result.is_error === true });
       return result;
     };
+    // Once its turn is stopped no call begins, not even one that a rule allows. The model
+    // still gets a result for it.
+    const notRun = (note = ""): Promise<Anthropic.ToolResultBlockParam> =>
+      finish({
+        type: "tool_result",
+        tool_use_id: tu.id,
+        content: `not run: the turn was stopped${note}`,
+        is_error: true,
+      });
+    if (turnSignal.aborted) return notRun();
     if (!tool) {
       return finish({
         type: "tool_result",
@@ -7633,8 +7679,18 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       denialMessage = decisionDetails.reason ?? "tool denied by permission policy";
     } else if (decision === "ask") {
       if (askApproval !== undefined) {
-        // Interactive REPL path — unchanged: prompt on stdin.
-        approved = await askApproval(tu.name, tu.input);
+        // Interactive REPL path: prompt on stdin. It shows what the model asked for, its
+        // justification included, and says which fields the tool never receives.
+        approved = await askApproval(
+          {
+            toolName: tu.name,
+            input: tu.input,
+            operativeArgs: tool.operativeArgs,
+            notTaken: fieldsNotTaken(tool.inputSchema, operativeInput, subject.input),
+          },
+          tu.id,
+          turnSignal,
+        );
         if (!approved) denialMessage = "tool denied by user";
       } else if (landsAnywhere(gateView)) {
         // An approval covers the place it was made for, so one could never be used here.
@@ -8448,6 +8504,13 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       }
     }
 
+    // The turn may have been stopped while the call waited at a gate.
+    if (turnSignal.aborted) {
+      heldGrant?.release();
+      replayedFrom = undefined;
+      return notRun();
+    }
+
     // The call has passed every gate that can refuse it, so the grant it runs
     // under is spent here; a call a gate above refused left it unspent.
     // 0.9.0 — the spend is the last check: where the call lands now (the
@@ -8465,6 +8528,11 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         ...(spent.outcome === "refused" ? { reason: spent.reason } : {}),
         refs: { approval: held.approvalId },
       });
+      // The turn may have been stopped while the approval was spent, too.
+      if (turnSignal.aborted) {
+        replayedFrom = undefined;
+        return notRun(spent.outcome === "consumed" ? " (its approval is already used)" : "");
+      }
       if (spent.outcome === "refused") {
         runContext.logger.info("tool approval not used", {
           approvalId: held.approvalId,
@@ -8561,6 +8629,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       : tools;
     const bridge: RuntimeBridge = {
       runContext,
+      // A stop of this turn reaches a sub-agent the call starts, too.
+      abortSignal: toolAbort.signal,
       // What the tool (and a sub-agent it starts) writes belongs to this call.
       eventLog: stampLines(eventLog, () => toolSpan.id),
       parentSpanId: toolSpan.id,
@@ -11044,7 +11114,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
             case "retry":
               // Surface the back-off wait instead of stalling silently.
               out.spinner.start("retrying");
-              await new Promise((resolve) => setTimeout(resolve, action.delayMs));
+              // A stopped turn waits no longer: the next model call finds it stopped.
+              await waitOrStop(action.delayMs, turnAbort.signal);
               out.spinner.stop();
               state = transition(state, { kind: "RecoveryDone" });
               break;
@@ -13243,8 +13314,12 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   // also catch the post-close throw — close can fire either before we issue
   // the next prompt or while we're already awaiting one.
   const STDIN_CLOSED = Symbol("stdin-closed");
+  let stdinClosed = false;
   const closedSignal = new Promise<typeof STDIN_CLOSED>((resolve) => {
-    rl.once("close", () => resolve(STDIN_CLOSED));
+    rl.once("close", () => {
+      stdinClosed = true;
+      resolve(STDIN_CLOSED);
+    });
   });
 
   // G10 — a fired run deadline must also interrupt an IDLE `rl.question`
@@ -13262,20 +13337,56 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   // Wire the permission-ask prompter once the readline interface exists.
   // Treats a closed stdin as "deny" so a piped non-interactive input does
   // not stall on the approval prompt.
-  askApproval = async (toolName: string, input: unknown): Promise<boolean> => {
-    const inputPreview = JSON.stringify(input).slice(0, 200);
+  const askAtTerminal = async (question: ApprovalQuestion, turn: AbortSignal): Promise<boolean> => {
+    // What the run prints meanwhile waits until the question is over.
+    out.spinner.hold();
     try {
-      const result = await Promise.race([
-        rl.question(`approve ${toolName} ${inputPreview} [y/N] > `),
-        closedSignal,
-      ]);
-      if (result === STDIN_CLOSED) return false;
-      const normalized = result.trim().toLowerCase();
-      return normalized === "y" || normalized === "yes";
+      // Written where readline prints its prompt, right before it. Not part of the prompt:
+      // on a terminal readline draws the whole prompt again on every editing key.
+      //
+      // The rule: every row readline climbs over is one of its own. It draws a prompt by
+      // going up as many rows as the line typed so far takes and clearing from there, and it
+      // does not know of `shown`. So `shown` ends with that many empty rows. What the person
+      // has typed so far stands in the row the call would start in: it is cleared first, and
+      // readline draws it again behind the prompt.
+      if (question.shown !== "") {
+        const typed = rl.terminal && rl.line !== "";
+        const typedRows = typed ? rl.getCursorPos().rows : 0;
+        const clear = typed ? "\r\x1b[J" : "";
+        process.stdout.write(clear + question.shown + "\n".repeat(typedRows));
+      }
+      // The question ends with its turn: a stop withdraws it, and the next line typed belongs
+      // to the next prompt. Bun refuses a signal that is aborted already, so that is asked
+      // right before. An answer that comes together with the stop is no as well.
+      if (turn.aborted) return false;
+      const answered = rl.question(question.prompt, { signal: turn });
+      const result = await Promise.race([answered, closedSignal]);
+      if (result === STDIN_CLOSED || turn.aborted) return false;
+      if (approves(question, result)) return true;
+      if (question.needsWholeWord && result.trim().toLowerCase() === "y") {
+        process.stdout.write("Not approved: this one needs the whole word yes.\n");
+      }
+      return false;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ERR_USE_AFTER_CLOSE") return false;
+      const { code } = err as NodeJS.ErrnoException;
+      if (code === "ERR_USE_AFTER_CLOSE" || (code === "ABORT_ERR" && turn.aborted)) return false;
       throw err;
+    } finally {
+      out.spinner.release();
     }
+  };
+  // One question at a time: calls that run side by side wait for the answer before theirs.
+  let lastAnswer: Promise<unknown> = Promise.resolve();
+  // Its turn may be stopped, or stdin close, while it waits: then the answer is no, unasked.
+  askApproval = (asked, callId, turn) => {
+    const file = pathJoin(sessionRootDir ?? DEFAULT_ROOT_DIR, `${sessionId}.jsonl`);
+    const answer = lastAnswer.then(() => {
+      if (stdinClosed || turn.aborted) return false;
+      const keptAt = persistSession ? { file, callId } : undefined;
+      return askAtTerminal(approvalQuestion({ ...asked, keptAt }), turn);
+    });
+    lastAnswer = answer.catch(() => undefined);
+    return answer;
   };
 
   const providerNote = providerId === "anthropic" ? "" : ` [${providerId}]`;
@@ -13310,15 +13421,24 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     out.spinner.stop();
     sigintPresses += 1;
     if (sigintPresses === 1) {
-      out.write("\n[turn aborted; press Ctrl-C again to exit]\n");
+      out.notice("\n[turn aborted; press Ctrl-C again to exit]\n");
       turnAbort.abort();
     } else {
-      out.write("\n[exiting]\n");
+      out.notice("\n[exiting]\n");
       process.exit(130);
     }
   };
+  // Whether the `you> ` question is open.
+  let atPrompt = false;
   if (shouldInstallSigint) {
     process.on("SIGINT", sigintHandler);
+    // On a terminal readline reads the Ctrl-C key itself and the process gets no signal.
+    // There it does what the signal does, except at the idle prompt: no turn runs, so it
+    // ends the run, and the turn made for the next message is left alone.
+    rl.on("SIGINT", () => {
+      if (atPrompt) rl.close();
+      else sigintHandler();
+    });
   }
 
   // Item 1 — set once the REPL loop has run to completion without throwing.
@@ -13336,12 +13456,15 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
 
       let userInput: string;
       try {
+        atPrompt = true;
         const result = await Promise.race([rl.question("\nyou> "), closedSignal, runAbortedSignal]);
         if (result === STDIN_CLOSED || result === RUN_ABORTED) break;
         userInput = result.trim();
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ERR_USE_AFTER_CLOSE") break;
         throw err;
+      } finally {
+        atPrompt = false;
       }
       if (userInput === "") continue;
       if (userInput === "exit" || userInput === "quit") break;

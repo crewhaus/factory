@@ -220,7 +220,13 @@ import {
 } from "../packages/preflight/src/index";
 import { openScoreboard } from "../packages/routing-store/src/index";
 import { createRunContext, tagContent } from "../packages/run-context/src/index";
+import {
+  QUESTION_ROWS,
+  approvalQuestion,
+  approves,
+} from "../packages/runtime-core/src/approval-question";
 import { requiredClassFor } from "../packages/runtime-core/src/decision-binding";
+import { createCliOutput } from "../packages/runtime-core/src/spinner";
 import {
   MEMORY_FLOOR_TARGETS,
   credentialFileRoots,
@@ -10403,6 +10409,85 @@ describe("the release notes say incident and budget notices go when the number r
     for (const named of [
       "open incidents and the tenth of a budget that is spent are told when they rise",
       "a fall sends nothing",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+describe("the release notes say a question in the terminal shows the whole call", () => {
+  test("a call of up to a hundred rows is approved with y, a longer one only with yes, and a bullet says so", () => {
+    const ask = (msg: string) => approvalQuestion({ toolName: "Send", input: { msg } });
+    const whole = ask(`${"x".repeat(300)}\u202e the end`);
+    expect(whole.shown).toContain("\\u202e the end");
+    expect([approves(whole, "y"), approves(whole, "yes")]).toEqual([true, true]);
+    const part = ask("x".repeat((QUESTION_ROWS + 1) * 80));
+    expect(part.shown).toMatch(/This is not all of it: \d+ characters are not shown\./);
+    expect([approves(part, "y"), approves(part, "yes")]).toEqual([false, true]);
+    expect(QUESTION_ROWS).toBe(100);
+    const msg = `${"x".repeat((QUESTION_ROWS + 1) * 80)} the end`;
+    const declared = approvalQuestion({
+      toolName: "Send",
+      input: { msg },
+      operativeArgs: [{ field: "msg", kind: "text" }],
+    });
+    expect(declared.shown).toContain(msg);
+    expect(ask(msg).shown).not.toContain("the end");
+    const printed: string[] = [];
+    const out = createCliOutput({ enabled: false, write: (s) => void printed.push(s) });
+    out.spinner.hold(); // as while a question is open
+    out.write("what the agent writes");
+    expect(printed).toEqual([]);
+    out.spinner.release();
+    expect(printed).toEqual(["what the agent writes"]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A question in the terminal shows the whole call"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "with control and invisible characters as escapes",
+      "A call longer than a hundred rows says how much is not shown",
+      "runs only after the whole word `yes`",
+      "the fields a tool declares for permission rules (a command, a path) are shown whole, however long they are",
+      "What the agent writes meanwhile appears after the answer",
+      "Compile an interactive harness again",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+
+  test("a stop reaches a tool that is working, and a sub-agent", async () => {
+    const { createAbortTree } = await import("../packages/abort-controller/src/index");
+    const { projectParentHandle } = await import("../packages/agent-context-isolation/src/index");
+    const turn = createAbortTree();
+    // A call hands its tool the signal alone, and a sub-agent it starts the same one.
+    const atWork = (() => turn.child().signal)();
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+    }
+    const handle = projectParentHandle({ abortSignal: atWork } as Parameters<
+      typeof projectParentHandle
+    >[0]);
+    turn.abort();
+    expect([atWork.aborted, handle.abortSignal?.aborted]).toEqual([true, true]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A stop reaches what is running"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "by Ctrl-C in the terminal, by its time limit (`limits.turn_timeout_ms`), by the run's (`limits.deadline_ms`)",
+      "with streaming on, by a model call's (`limits.model_call_timeout_ms`)",
+      "a tool that is working is told to stop, and so is a sub-agent, and no further call of that turn runs",
+      "A sub-agent that was stopped is reported to the agent as an error",
+      "An open question in the terminal counts as answered no, and a second Ctrl-C ends the run",
+      "Compile a harness again",
     ]) {
       expect(bullet).toContain(named);
     }

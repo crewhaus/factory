@@ -1562,6 +1562,23 @@ these on: they reach every harness that uses what each one names.
   has to pass `maxBytes`.** Give the size up to which it reads a file whole, and
   a larger file is refused. Give `"in-parts"` when it reads a part at a time.
 
+- **A question in the terminal shows the whole call.** When an interactive run
+  asks whether a tool may run, the question shows all of the call, with control
+  and invisible characters as escapes. A call longer than a hundred rows says how
+  much is not shown and runs only after the whole word `yes`; the fields a tool
+  declares for permission rules (a command, a path) are shown whole, however long
+  they are. What the agent writes meanwhile appears after the answer. Compile an
+  interactive harness again to pick this up.
+
+- **A stop reaches what is running.** When a turn is stopped, by Ctrl-C in the
+  terminal, by its time limit (`limits.turn_timeout_ms`), by the run's
+  (`limits.deadline_ms`) or, with streaming on, by a model call's
+  (`limits.model_call_timeout_ms`), a tool that is working is told to stop, and
+  so is a sub-agent, and no further call of that turn runs. A sub-agent that was
+  stopped is reported to the agent as an error. An open question in the terminal
+  counts as answered no, and a second Ctrl-C ends the run. Compile a harness
+  again to pick this up.
+
 - **`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus reserves for
   itself, in any letter case.** These are the names it sets for the commands it
   starts, such as `CREWHAUS_HOME_JOB` and `CREWHAUS_SERVER`. An `EnvFileUpsert`

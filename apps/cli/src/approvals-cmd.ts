@@ -975,7 +975,9 @@ export async function runApprovalsCommand(
     );
     for (const line of preview.first) out(`${line}\n`);
     confirm = (
-      await deps.ask(`Type the tool's name (${record.toolName}) to make this wider rule: `)
+      await deps.ask(
+        printable(`Type the tool's name (${record.toolName}) to make this wider rule: `),
+      )
     ).trim();
   }
 
@@ -1269,7 +1271,7 @@ export function settingsWriteRefusal(
 async function askAtTerminal(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return await new Promise<string>((done) => rl.question(question, done));
+    return await new Promise<string>((done) => rl.question(printable(question), done));
   } finally {
     rl.close();
   }
