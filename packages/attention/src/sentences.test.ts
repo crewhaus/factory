@@ -62,6 +62,10 @@ describe("what each choice does", () => {
     expect(choiceEffectOf("permission", "grant")).toBe(
       "Allows this one call, and the run goes on.",
     );
+    // The inbox holds no record that Home's own checks ran, so it says nothing of checks.
+    expect(choiceEffectOf("merge-ready", "merge")).toBe(
+      "Approves the merge. Home merges it at exactly this commit.",
+    );
     expect(choiceEffectOf("permission", "toString")).toBe("");
     // The two budget raises are told apart.
     expect(CHOICE_EFFECTS["budget.raise-spec"]).not.toBe(CHOICE_EFFECTS["budget.raise-period"]);

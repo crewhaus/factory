@@ -39,14 +39,16 @@
  * catches, never what an allow grants.)
  */
 import { type Stats, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import * as path from "node:path";
+import type { TextReadingOptions } from "@crewhaus/permission-engine";
 import type { ApprovalPlace } from "@crewhaus/session-store";
 import type {
   PathCanonicalizer,
   ProgramPathReader,
   ProgramPathReading,
 } from "@crewhaus/tool-executor";
-import { PATH_MAX, lstatEntry, physicalPath } from "@crewhaus/tool-safety/fs";
+import { PATH_MAX, foldedName, lstatEntry, physicalPath } from "@crewhaus/tool-safety/fs";
 
 type OperativeValue = ReturnType<PathCanonicalizer>[number];
 
@@ -324,6 +326,15 @@ export function canonicalWorkspacePath(
 const MAX_NAME_CHARS = 255;
 
 /**
+ * Is `name` longer than any a volume holds: an ASCII one past {@link MAX_NAME_CHARS}, or one as
+ * long as a whole path? Any other that long may be a shorter one with its accents written apart.
+ */
+function longerThanAnyName(name: string): boolean {
+  const bytes = Buffer.byteLength(name);
+  return bytes >= PATH_MAX || (bytes > MAX_NAME_CHARS && bytes === name.length);
+}
+
+/**
  * Each place `raw` lands at ({@link landing}), as it is written and with its `..` collapsed, that
  * something may open. One this cannot tell is {@link ANYWHERE_PLACE}, and so is one whose own path
  * is as long as the system's limit: the OS says nothing of it.
@@ -341,14 +352,10 @@ function landings(raw: string, rootAbs: string, follow: boolean): string[] {
 
 /**
  * May an entry have the very name `raw` ends in (`isThere` of a `PathCanonicalizer`), at one of
- * its {@link landings}? An ASCII name longer than any a volume holds is not there, and neither is
- * one as long as a whole path. Any other name that long may be a shorter one with its accents
- * written apart, so it is looked up.
+ * its {@link landings}? One {@link longerThanAnyName} is not there.
  */
 function mayBeThere(raw: string, rootAbs: string): boolean {
-  const name = path.basename(raw);
-  const bytes = Buffer.byteLength(name);
-  if (bytes >= PATH_MAX || (bytes > MAX_NAME_CHARS && bytes === name.length)) return false;
+  if (longerThanAnyName(path.basename(raw))) return false;
   return landings(raw, rootAbs, false).some((at) => at === ANYWHERE_PLACE || nameExists(at));
 }
 
@@ -468,22 +475,61 @@ function landing(raw: string, from: string, follow: boolean, known?: Located): s
  * directory this process may not search, or a name longer than its volume holds?
  */
 function opensNothing({ code, path: at }: NodeJS.ErrnoException): boolean {
-  if (code === "ELOOP" || code === "EACCES" || code === "EPERM") return true;
+  if (code === "ELOOP" || mayNotSearch({ code })) return true;
   // Of a path short enough to be one, the last name is what is too long.
   return code === "ENAMETOOLONG" && typeof at === "string" && Buffer.byteLength(at) < PATH_MAX;
 }
+
+/** Is the error that of a directory this process may not search? */
+function mayNotSearch({ code }: { readonly code?: string | undefined }): boolean {
+  return code === "EACCES" || code === "EPERM";
+}
+
+/** What `ask` says of an entry; `undefined` where this process may not search for it. */
+function whereSearched<T>(ask: () => T): T | undefined {
+  try {
+    return ask();
+  } catch (error) {
+    if (mayNotSearch(error as NodeJS.ErrnoException)) return undefined;
+    throw error;
+  }
+}
+
+/** What a {@link systemWalk} asks of the disk, and what the system reads in a way of its own. */
+type WalkedDisk = {
+  /** The entry at `at`, whose last name is `name`, not followed; `undefined` where there is none. */
+  readonly entryAt: (at: string, name: string) => Pick<Stats, "isSymbolicLink"> | undefined;
+  readonly linkText: (at: string) => string;
+  /** May what follows `at` be read from somewhere else? With `last`, nothing follows it. */
+  readonly readElsewhere: (at: string, last: boolean) => boolean;
+  /** Has the directory `at` a name of its own to walk on from? */
+  readonly hasSecondName: (at: string) => boolean;
+  readonly realpath: (at: string) => string;
+  /** Told of each link the walk comes to at the end of the path and goes on to follow. */
+  readonly onLastLink?: (at: string) => void;
+};
+
+const MACOS_DISK: WalkedDisk = {
+  entryAt: (at) => entryAt(at),
+  linkText: (at) => readlinkSync(at),
+  readElsewhere: (at) => ROOT_DOT_NAME.test(at),
+  hasSecondName: (at) => SECOND_NAME.test(at),
+  realpath: (at) => realpathSync(at),
+};
 
 /**
  * {@link landing} on macOS. What lies under a {@link SECOND_NAME} takes the name the system
  * gives it before the next name is read: the directory above `/System/Volumes/Data/Users` is
  * `/`. Every other name stays as it is written, since the system answers with any name of a
- * file that has several.
+ * file that has several. A {@link textLandingReader} walks by it too, on other systems as well,
+ * with a `disk` of its own.
  */
-function systemWalk(raw: string, from: string, follow: boolean): string {
+function systemWalk(raw: string, from: string, follow: boolean, disk = MACOS_DISK): string {
   const namesOf = (text: string): string[] =>
-    text.split("/").filter((name) => name !== "" && name !== ".");
-  let names = namesOf(raw);
-  let at = path.isAbsolute(raw) ? "/" : from;
+    text.split(path.sep === "\\" ? /[\\/]/ : "/").filter((name) => name !== "" && name !== ".");
+  const rootOf = (text: string): string => path.parse(text).root;
+  let names = namesOf(raw.slice(rootOf(raw).length));
+  let at = path.isAbsolute(raw) ? rootOf(raw) : from;
   let links = 0;
   // The names from the first one that is not there: nothing lies below it, so none of them is
   // looked up, and they are joined once.
@@ -495,25 +541,27 @@ function systemWalk(raw: string, from: string, follow: boolean): string {
       continue;
     }
     const next = missing.length === 0 ? path.join(at, name) : "";
-    if (ROOT_DOT_NAME.test(next)) return ANYWHERE_PLACE;
-    const entry = next === "" ? undefined : entryAt(next);
+    const last = i === names.length - 1;
+    if (next !== "" && disk.readElsewhere(next, last)) return ANYWHERE_PLACE;
+    const entry = next === "" ? undefined : disk.entryAt(next, name);
     if (entry === undefined) {
       missing.push(name);
       continue;
     }
     if (entry.isSymbolicLink()) {
-      if (!follow && i === names.length - 1) return next;
+      if (!follow && last) return next;
+      if (last) disk.onLastLink?.(next);
       if (++links > MAX_LINKS) return UNRESOLVED_PLACE;
-      const text = readlinkSync(next);
-      if (path.isAbsolute(text)) at = "/";
-      names = [...namesOf(text), ...names.slice(i + 1)];
+      const text = disk.linkText(next);
+      if (path.isAbsolute(text)) at = rootOf(text);
+      names = [...namesOf(text.slice(rootOf(text).length)), ...names.slice(i + 1)];
       i = -1;
       continue;
     }
     at = next;
-    if (SECOND_NAME.test(at)) {
+    if (disk.hasSecondName(at)) {
       try {
-        at = realpathSync(at);
+        at = disk.realpath(at);
       } catch {
         return ANYWHERE_PLACE;
       }
@@ -1074,6 +1122,326 @@ export function workspaceRootSpellings(root: string = process.cwd()): string[] {
     // Where the root cannot be walked, it is named as given.
   }
   return real === abs ? [toPosix(abs)] : [toPosix(abs), toPosix(real)];
+}
+
+/** The home directory's absolute spellings; none where the system names no absolute one. */
+export function homeRootSpellings(home: () => string = homedir): string[] {
+  try {
+    const at = home();
+    return path.isAbsolute(at) ? workspaceRootSpellings(at) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * What the permission engine places the strings of a tool that declares no paths by, for one
+ * evaluation of one call. A call approved while it was parked is evaluated again, with a
+ * reading of its own, before it runs: a link may lead somewhere else by then.
+ */
+export function textReadingOptions(
+  root: string = process.cwd(),
+): Required<Pick<TextReadingOptions, "workspaceRoots" | "homeRoots" | "textLanding">> {
+  return {
+    workspaceRoots: workspaceRootSpellings(root),
+    homeRoots: homeRootSpellings(),
+    textLanding: textLandingReader(root),
+  };
+}
+
+/**
+ * The most the texts of one call ask of the disk, counted in names: a path that is looked up
+ * costs each name in it, which is about what the system takes for it, and a directory that is
+ * listed each name it holds.
+ */
+export const MOST_NAMES_OF_TEXTS = 2 ** 18;
+
+/** Something may open a text, and where cannot be told. One error for all of them: a list may hold many. */
+const NOT_TOLD = new Error("where the text leads cannot be told");
+
+/** `ask`, asked once for each path: what it answered, or threw, it does again. */
+function askedOnce<T>(ask: (at: string) => T): (at: string) => T {
+  const told = new Map<string, () => T>();
+  return (at) => {
+    let answer = told.get(at);
+    if (answer === undefined) {
+      try {
+        const value = ask(at);
+        answer = () => value;
+      } catch (error) {
+        answer = () => {
+          throw error;
+        };
+      }
+      told.set(at, answer);
+    }
+    return answer();
+  };
+}
+
+/**
+ * Where a text lands, for one call (`EvaluateOptions.textLanding`): from the workspace at
+ * `root`, as it is written and with its `..` collapsed, with every link along it followed
+ * ({@link landing}). Where it ends in a link, that link is one more place, and so is each it
+ * leads on to: a tool may replace it or open it.
+ *
+ * Most texts are no paths, so a text is not refused for what it cannot be. It may be of any
+ * length, a name no volume holds is not there, and what follows a name that is not there stays
+ * as it is written, with nothing looked up. So does what follows a directory this process may
+ * not search: the place is what was reached, every link so far followed, with those names
+ * below it. `[]`: nothing opens the text, which runs into a loop of links. `undefined`:
+ * something may, and where cannot be told. It comes to a link this process may not read, which
+ * the system follows all the same. On macOS it leads below a {@link ROOT_DOT_NAME} that
+ * is there, or to a {@link SECOND_NAME} the system gives no other name for; or it leads to an
+ * entry whose path is longer than the system takes; or the call has asked for
+ * {@link MOST_NAMES_OF_TEXTS}, and nothing more is looked up.
+ *
+ * Each path is looked up once. `lookUp` gives the entry at a path as {@link entryAt} does.
+ */
+export function textLandingReader(
+  root: string = process.cwd(),
+  lookUp: (at: string) => Pick<Stats, "isSymbolicLink"> | undefined = entryAt,
+): (text: string) => ReadonlyArray<string> | undefined {
+  let read: ((text: string) => ReadonlyArray<string> | undefined) | undefined;
+  const known = new Map<string, ReadonlyArray<string> | undefined>();
+  return (text) => {
+    if (known.has(text)) return known.get(text);
+    read ??= textWalker(root, lookUp);
+    const places = read(text);
+    known.set(text, places);
+    return places;
+  };
+}
+
+/** {@link textLandingReader} without its memory of whole texts. */
+function textWalker(
+  root: string,
+  lookUp: (at: string) => Pick<Stats, "isSymbolicLink"> | undefined,
+): (text: string) => ReadonlyArray<string> | undefined {
+  const rootAbs = path.resolve(root);
+  // Walked, since `realpath` says nothing of a directory that can be searched and not read.
+  const located = landing(rootAbs, rootAbs, true);
+  const rootReal = isPlace(located) ? located : rootAbs;
+  let namesLeft = MOST_NAMES_OF_TEXTS;
+  const count = (names: number): void => {
+    namesLeft -= names;
+    if (namesLeft < 0) throw NOT_TOLD;
+  };
+  const walk =
+    process.platform === "win32"
+      ? windowsTextWalk(rootReal, [root, rootReal, ...homeRootSpellings()], count)
+      : systemTextWalk(rootReal, lookUp, count);
+  return (text) => {
+    // Collapsing a `..` is what sets the readings apart: from the root as it is named, and from
+    // the directory it is.
+    const readings = text.includes("..")
+      ? new Set([text, path.resolve(rootAbs, text), path.resolve(rootReal, text)])
+      : [text];
+    const places = new Set<string>();
+    for (const reading of readings) {
+      let landed: ReadonlyArray<string>;
+      try {
+        landed = walk(reading);
+      } catch {
+        return undefined;
+      }
+      if (landed.includes(ANYWHERE_PLACE)) return undefined;
+      for (const at of landed) if (at !== UNRESOLVED_PLACE) places.add(toPosix(at));
+    }
+    return [...places];
+  };
+}
+
+/** One text walked by {@link systemWalk}, each path looked up once and counted. */
+function systemTextWalk(
+  rootReal: string,
+  lookUp: (at: string) => Pick<Stats, "isSymbolicLink"> | undefined,
+  count: (names: number) => void,
+): (text: string) => ReadonlyArray<string> {
+  const countPath = (at: string): void => count(at.split("/").length - 1);
+  /** The names in a directory, as they compare; none where it is no directory. */
+  const namesHeld = askedOnce((dir) => {
+    try {
+      const names = readdirSync(dir);
+      count(names.length);
+      return new Set(names.map(foldedName));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return new Set<string>();
+      throw NOT_TOLD;
+    }
+  });
+  const entry = askedOnce((at) => {
+    countPath(at);
+    if (Buffer.byteLength(at) >= PATH_MAX) {
+      // The system takes no path this long. From the directory in front of it a tool may still
+      // open the name, where it is there.
+      const dir = path.dirname(at);
+      if (Buffer.byteLength(dir) < PATH_MAX && !namesHeld(dir).has(foldedName(path.basename(at)))) {
+        return undefined;
+      }
+      throw NOT_TOLD;
+    }
+    try {
+      return whereSearched(() => lookUp(at));
+    } catch (error) {
+      // Of a path short enough to be one, the last name is what is too long.
+      if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG") return undefined;
+      throw error;
+    }
+  });
+  const linkText = askedOnce((at) => {
+    countPath(at);
+    // The system follows a link this process may not read all the same: not caught here, the
+    // error leaves the text's place untold.
+    const text = readlinkSync(at);
+    // It follows a link's bytes: this is what stands for those that are no text.
+    if (text.includes("\uFFFD")) throw NOT_TOLD;
+    return text;
+  });
+  const realpath = askedOnce((at) => {
+    countPath(at);
+    return realpathSync(at);
+  });
+  const macOS = process.platform === "darwin";
+  const there = (at: string, name: string) =>
+    name.includes("\0") || longerThanAnyName(name) ? undefined : entry(at);
+  return (text) => {
+    const links: string[] = [];
+    const at = systemWalk(text, rootReal, true, {
+      entryAt: there,
+      linkText,
+      // One that is not there is an ordinary name, and what is written below it stays.
+      readElsewhere: (at, last) =>
+        macOS &&
+        !last &&
+        ROOT_DOT_NAME.exec(at)?.[0] === at &&
+        there(at, at.slice(1)) !== undefined,
+      hasSecondName: (at) => macOS && SECOND_NAME.test(at),
+      realpath,
+      onLastLink: (link) => links.push(link),
+    });
+    return [...links, at];
+  };
+}
+
+/** The computer a Windows path to a share names (`\\host\share`), in small letters. */
+function hostOf(text: string): string | undefined {
+  return /^[\\/]{2}(?:[?.][\\/]+unc[\\/]+)?([^\\/]+)/i.exec(text)?.[1]?.toLowerCase();
+}
+
+/**
+ * `text` with the drive or the share Windows opens it on written in front, so that it compares
+ * with a place that is spelled that way; its `..` stay. `root` is the working directory:
+ *
+ * - `\\?\` and `\\.\` in front of a drive or of `UNC\host` change nothing. In front of
+ *   anything else they name a device, and where that leads cannot be told: `undefined`;
+ * - a path with one separator in front starts at the top of the working directory's drive;
+ * - `C:name` starts in the working directory where that lies on the same drive, and in the one
+ *   the environment keeps for any other (`=D:`), else at its top;
+ * - `C$` on this computer (`\\localhost\C$`) is the drive itself, unless `hosts` names that
+ *   computer: then the places it is compared with are spelled by it.
+ */
+export function windowsSpelling(
+  text: string,
+  root: string,
+  hosts: ReadonlySet<string | undefined>,
+): string | undefined {
+  const device = /^(?:[\\/]{2}[?.]|\\\?\?)[\\/]+/.exec(text)?.[0];
+  let named = device === undefined ? text : text.slice(device.length);
+  if (device !== undefined) {
+    if (/^unc[\\/]/i.test(named)) named = named.replace(/^unc[\\/]+/i, "//");
+    else if (!/^[a-z]:[\\/]/i.test(named)) return undefined;
+  }
+  const host = hostOf(named);
+  if (host !== undefined) {
+    const here = /^(?:localhost|127(?:\.\d+){3})$/.test(host) || host === hostname().toLowerCase();
+    const drive = /^[\\/]+[^\\/]+[\\/]+([a-z])\$(?=[\\/]|$)/i.exec(named);
+    if (!here || drive === null || hosts.has(host)) return named;
+    return `${drive[1]}:${named.slice(drive[0].length) || "/"}`;
+  }
+  const top = path.win32.parse(root).root.replace(/[\\/]+$/, "");
+  if (/^[\\/]/.test(named)) return top + named;
+  const drive = /^[a-z]:(?![\\/])/i.exec(named)?.[0];
+  if (drive === undefined) return named;
+  const own = drive.toLowerCase() === top.toLowerCase();
+  const from = own ? "." : (process.env[`=${drive.toUpperCase()}`] ?? drive);
+  return `${from}/${named.slice(drive.length)}`;
+}
+
+/** What {@link windowsTextWalk} walks by where a directory may not be searched. */
+const WHERE_SEARCHED: WalkedDisk = {
+  entryAt: (at) => whereSearched(() => entryAt(at)),
+  // One that may not be read is followed all the same: the error leaves the place untold.
+  linkText: (at) => readlinkSync(at),
+  readElsewhere: () => false,
+  hasSecondName: () => false,
+  realpath: (at) => at,
+};
+
+/**
+ * One text walked by {@link walkByName}, which asks the disk itself: its names are counted
+ * before it does. The first name no volume holds ends the walk, and what follows it stays as
+ * it is written. A text is walked by its {@link windowsSpelling}. One that names another
+ * computer is a place as it is written, and that one is asked nothing: it may be any computer.
+ * Only one that a directory in `own` lies on is, the workspace's and the home directory's.
+ */
+function windowsTextWalk(
+  rootReal: string,
+  own: ReadonlyArray<string>,
+  count: (names: number) => void,
+): (text: string) => ReadonlyArray<string> {
+  const names = (text: string): number => text.split(/[\\/]+/).length;
+  const known = { lexical: rootReal, physical: rootReal };
+  const hosts = new Set(own.map(hostOf));
+  /** The text of the link at `at`; `undefined` for anything else, and where that cannot be told. */
+  const linkAt = (at: string): string | undefined => {
+    count(names(at));
+    try {
+      return entryAt(at)?.isSymbolicLink() === true ? readlinkSync(at) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /** Where `raw` lands, read from the directory `from`. */
+  const landed = (raw: string, from: string, follow: boolean): string => {
+    count(names(raw));
+    try {
+      return walkByName(raw, from, follow, known);
+    } catch (error) {
+      if (mayNotSearch(error as NodeJS.ErrnoException)) {
+        count(names(raw));
+        return systemWalk(raw, from, follow, WHERE_SEARCHED);
+      }
+      return opensNothing(error as NodeJS.ErrnoException) ? UNRESOLVED_PLACE : ANYWHERE_PLACE;
+    }
+  };
+  return (written) => {
+    const text = windowsSpelling(written, rootReal, hosts);
+    if (text === undefined) throw NOT_TOLD;
+    const host = hostOf(text);
+    if (host !== undefined && !hosts.has(host)) return [path.normalize(text)];
+    let end = text.length;
+    for (const { 0: name, index } of text.matchAll(/[^\\/]+/g)) {
+      if (name.includes("\0") || longerThanAnyName(name)) {
+        end = index;
+        break;
+      }
+    }
+    if (end < text.length) {
+      const at = landed(text.slice(0, end), rootReal, true);
+      return [isPlace(at) ? path.join(at, text.slice(end)) : at];
+    }
+    // The text's last name, then where it leads, one link at a time.
+    const places = [landed(text, rootReal, false)];
+    for (let links = 0; links < MAX_LINKS; links++) {
+      const at = places.at(-1) as string;
+      const next = isPlace(at) ? linkAt(at) : undefined;
+      if (next === undefined) break;
+      places.push(landed(next, path.dirname(at), false));
+    }
+    places.push(landed(text, rootReal, true));
+    return places;
+  };
 }
 
 /**

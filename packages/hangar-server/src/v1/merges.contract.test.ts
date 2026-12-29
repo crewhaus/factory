@@ -65,6 +65,7 @@ beforeAll(async () => {
         method: "squash",
         maxFiles: 20,
         maxLines: 800,
+        mayChange: ["src/**/*.ts"],
         protectedPaths: BUILTIN,
         heldOutChecks: [],
         watchMs: 86_400_000,

@@ -113,17 +113,97 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 /** POSIX only: on Windows git's output needs no file. */
 test.if(process.platform !== "win32")("a git that gave no answer is not a missing branch", () => {
   const fake = start({ repos: ["acme/widgets"] });
-  const sha = fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a" });
+  fake.writeOnBranch("acme/widgets", "main", { "a.txt": "a" });
   const before = process.env["TMPDIR"];
   process.env["TMPDIR"] = join(tempDir(), "no-such-temp");
   try {
-    expect(() => fake.branchSha("acme/widgets", "main")).toThrow("git rev-parse gave no answer: ");
+    expect(() => fake.branchSha("acme/widgets", "gone")).toThrow("git rev-parse gave no answer: ");
   } finally {
     if (before === undefined) Reflect.deleteProperty(process.env, "TMPDIR");
     else process.env["TMPDIR"] = before;
   }
-  expect(fake.branchSha("acme/widgets", "main")).toBe(sha);
   expect(fake.branchSha("acme/widgets", "gone")).toBeUndefined();
+});
+
+describe("a seeded repository, and what the host asks git", () => {
+  const SEED = { "docs/a.md": "# A\n", "docs/latest.md": "-> a.md" };
+
+  test("main holds the seed as one commit, a clone and a push work, and a second host starts no git", async () => {
+    const fake = start({ repos: ["acme/widgets"], seed: { "acme/widgets": SEED } });
+    const tip = fake.branchSha("acme/widgets", "main") as string;
+    const work = tempDir();
+    await git(work, "clone", "--quiet", fake.gitUrl("acme/widgets"), ".");
+    expect((await git(work, "log", "--format=%H %s")).trim()).toBe(`${tip} First`);
+    const listed = await git(work, "ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD");
+    expect(listed.trim().split("\n")).toEqual(["100644 docs/a.md", "120000 docs/latest.md"]);
+    expect(await git(work, "show", "HEAD:docs/a.md")).toBe("# A\n");
+    await git(work, "commit", "--quiet", "--allow-empty", "-m", "Second");
+    await git(work, "push", "--quiet", "origin", "HEAD:main");
+    const pushed = (await git(work, "rev-parse", "HEAD")).trim();
+    expect(fake.branchSha("acme/widgets", "main")).toBe(pushed);
+
+    const other = start({ repos: ["acme/widgets"], seed: { "acme/widgets": SEED } });
+    expect(other.branchSha("acme/widgets", "main")).toBe(tip);
+    expect(other.gitStarts()).toBe(0);
+    // Other files are another repository.
+    const more = { "acme/widgets": { ...SEED, "b.md": "b\n" } };
+    const third = start({ repos: ["acme/widgets"], seed: more });
+    expect(third.branchSha("acme/widgets", "main")).not.toBe(tip);
+  }, 20_000); // several real git children
+
+  test("a pull request read again starts no git, and reads anew once a branch moved", async () => {
+    const fake = start({ repos: ["acme/widgets"], seed: { "acme/widgets": SEED } });
+    fake.writeOnBranch("acme/widgets", "b", { "b.txt": "b\n" }, "change", "main");
+    await api(fake, "POST", "/repos/acme/widgets/pulls", { title: "T", head: "b", base: "main" });
+    const read = async () => {
+      const get = async (tail: string) =>
+        (await (await api(fake, "GET", `/repos/acme/widgets/pulls/1${tail}`)).json()) as never;
+      const pull: { head: { sha: string }; commits: number } = await get("");
+      const files: { filename: string }[] = await get("/files");
+      return [pull.head.sha, pull.commits, files.map((f) => f.filename)];
+    };
+    const first = await read();
+    expect(first).toEqual([fake.branchSha("acme/widgets", "b"), 1, ["b.txt"]]);
+    const before = fake.gitStarts();
+    expect(before).toBeGreaterThan(0);
+    expect(await read()).toEqual(first);
+    expect(fake.gitStarts()).toBe(before);
+
+    const moved = fake.writeOnBranch("acme/widgets", "b", { "c.txt": "c\n" }, "more");
+    expect(await read()).toEqual([moved, 2, ["b.txt", "c.txt"]]);
+    // The base moves too: the same two files, past another commit.
+    fake.writeOnBranch("acme/widgets", "main", { "c.txt": "c\n" }, "other work");
+    expect(await read()).toEqual([moved, 2, ["b.txt", "c.txt"]]);
+    // A head a test names in another way than by a whole id is looked up each time.
+    fake.setPullHead("acme/widgets", 1, "b");
+    expect(await read()).toEqual(["b", 2, ["b.txt", "c.txt"]]);
+    fake.writeOnBranch("acme/widgets", "b", { "d.txt": "d\n" }, "last");
+    expect(await read()).toEqual(["b", 3, ["b.txt", "c.txt", "d.txt"]]);
+  }, 20_000); // several real git children
+
+  test("refs asked for again start the server's git alone: the pull request's ref is there", async () => {
+    const fake = start({ repos: ["acme/widgets"], seed: { "acme/widgets": SEED } });
+    const head = fake.writeOnBranch("acme/widgets", "b", { "b.txt": "b\n" }, "change", "main");
+    await api(fake, "POST", "/repos/acme/widgets/pulls", { title: "T", head: "b", base: "main" });
+    const refs = async () =>
+      await (
+        await fetch(`${fake.gitUrl("acme/widgets")}/info/refs?service=git-upload-pack`)
+      ).text();
+    expect(await refs()).toContain(`${head} refs/pull/1/head`);
+    const before = fake.gitStarts();
+    expect(await refs()).toContain(`${head} refs/pull/1/head`);
+    expect(fake.gitStarts()).toBe(before + 1);
+  }, 20_000); // several real git children
+
+  test("a branch without a file of its own is git's to answer", () => {
+    const fake = start({ repos: ["acme/widgets"], seed: { "acme/widgets": SEED } });
+    const tip = fake.branchSha("acme/widgets", "main");
+    for (const name of ["gone", "../heads/main", "heads/../main", ""]) {
+      expect([name, fake.branchSha("acme/widgets", name)]).toEqual([name, undefined]);
+    }
+    expect(fake.gitStarts()).toBeGreaterThanOrEqual(4);
+    expect(fake.branchSha("acme/widgets", "main")).toBe(tip);
+  }, 20_000); // several real git children
 });
 
 describe("the REST subset", () => {

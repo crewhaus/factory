@@ -10,6 +10,7 @@ import {
   DELEGATION_LOG_REASONS,
   DELEGATION_MAX_DAYS,
   GATE_IDS,
+  GATE_REASONS,
   type GateVerdict,
   authorizeDelegated,
   commandLineOf,
@@ -504,6 +505,107 @@ describe("renderConsequences", () => {
     }
   });
 
+  test("a path a shell would read as a pattern is one quoted word, and the shell gives it back", async () => {
+    const words = [
+      "--protected-paths",
+      "src/**/*.ts",
+      "docs/mi página",
+      "app/(shop)",
+      "@acme/a.ts",
+    ];
+    const line = commandLineOf(words) as string;
+    expect(line).toBe("--protected-paths 'src/**/*.ts' 'docs/mi página' 'app/(shop)' '@acme/a.ts'");
+    const read = Bun.spawn(["sh", "-c", `printf '%s\\n' ${line}`], { cwd: "/", stdout: "pipe" });
+    const said = await new Response(read.stdout).text();
+    expect(await read.exited).toBe(0);
+    expect(said.trimEnd().split("\n")).toEqual(words);
+    // Nothing a quote could not hold, nothing a program could take for an option.
+    for (const bad of ["a'b*", "a$b", "a`b", "a;b*", "-*", "-rf *", "a\\b", "a\n*"]) {
+      expect([bad, commandLineOf([bad])]).toEqual([bad, undefined]);
+    }
+  });
+
+  test("a command line holds a rule's 32 paths and every other term, and ends at 128 words", () => {
+    const protected_paths = Array.from({ length: 32 }, (_, i) => `src/**/p${i}*.ts`);
+    const repositories = Array.from({ length: 8 }, (_, i) => `repo-${i}`);
+    const longest = renderConsequences(
+      page({
+        terms: {
+          days: 14,
+          maxUses: 3,
+          scope: { protected_paths, repositories, max_files: 5, max_lines: 100, watch: "12h" },
+        },
+        digest: "e".repeat(64),
+        command: { kind: "enable", proposal: mintId("dec") },
+      }),
+    );
+    expect(longest.argv.length).toBeLessThanOrEqual(128);
+    expect(longest.text).toContain("'src/**/p31*.ts'");
+    expect(commandLineOf(Array(128).fill("a"))).toBeDefined();
+    expect(commandLineOf(Array(129).fill("a"))).toBeUndefined();
+  });
+
+  test("a line's first word names its section; good.none only when that one would be empty", () => {
+    const files = { template: "does.merge.files", params: { paths: ["src/**/*.ts", "a b.md"] } };
+    const held = { template: "never.merge.held-out", params: { paths: ["src/cli.ts"] } };
+    const words = { template: "never.merge.words", params: { paths: ["run"] } };
+    const good = { template: "good.names-setup", params: { paths: ["package.json"] } };
+    const lines = (host: readonly { template: string; params?: Record<string, unknown> }[]) => {
+      const drawn = renderConsequences(page({ host }));
+      expect(drawn.material["host"]).toEqual(
+        host.map((line) => ({ template: line.template, params: line.params ?? {} })),
+      );
+      return (id: string) => drawn.sections.find((s) => s.id === id)?.lines ?? [];
+    };
+    const some = lines([words, good, files, held]);
+    expect(some("does")).toEqual([
+      "Merge pull requests this harness opened, once every check below passes.",
+      "It may add, change, rename or remove only these files: src/**/*.ts, a b.md.",
+    ]);
+    expect(some("never-covered").slice(1)).toEqual([
+      "A folder or file with one of these names waits too, unless your list names it: run.",
+      "These wait too, because a held-out check names them: src/cli.ts.",
+    ]);
+    expect(some("good-to-know")).toEqual([
+      "Your list names files that can change what your checks do: package.json.",
+    ]);
+    const none = lines([files]);
+    expect(none("does")).toHaveLength(2);
+    expect(none("good-to-know")).toEqual(["Nothing more to know before turning it on."]);
+  });
+
+  test("what the merge page says before a rule is on", () => {
+    const { sections } = renderConsequences(page());
+    const lines = (id: string) => sections.find((s) => s.id === id)?.lines ?? [];
+    expect(lines("only-when")).toContain(
+      "· the change is one this harness made, within this rule's limits, and every file in it is on the list above",
+    );
+    expect(lines("never-covered")).toEqual([
+      "Any file that isn't on the list. Even in a listed folder, these wait: files named like tests, such as dates.test.ts or a code file in a tests folder; symbolic links (files that only point to another file); .github, CODEOWNERS and CrewHaus's own files; and instructions for agents such as AGENTS.md and CLAUDE.md. A file that a held-out check names by its path, with no folder, or behind a command such as $(pwd)/verify.ts waits too. A file that only shares its name with one it names in another folder, or behind a variable such as $DIR/verify.ts, waits until the list spells that name. A file at the top of the repository always waits when a held-out check uses its name. Setup files and folders a held-out check names wait too, unless the list names them. Also other repositories, deployments and anything over this rule's limits. Those still ask.",
+    ]);
+    expect(renderLine({ template: "never.merge.paths", params: { paths: ["src/billing"] } })).toBe(
+      "These always wait for you: src/billing.",
+    );
+  });
+
+  test("a line of paths takes 1 to 96 entries a list could hold, and nothing else", () => {
+    const line = (paths: unknown) =>
+      renderLine({ template: "does.merge.files", params: { paths } });
+    expect(line(Array(96).fill("a.ts"))).toContain("a.ts, a.ts");
+    for (const bad of [
+      [],
+      Array(97).fill("a.ts"),
+      "a.ts",
+      [1],
+      [""],
+      ["a\nb"],
+      ["{a}"],
+      ["a".repeat(201)],
+    ]) {
+      expect(() => line(bad)).toThrow("not a valid paths");
+    }
+  });
+
   test("the page's digest and a request's id go on its CLI line, never into its material", () => {
     const digest = "e".repeat(64);
     const proposal = mintId("dec");
@@ -645,6 +747,21 @@ describe("the area module", () => {
     expect([...RECEIPT_AUTHORITY_KINDS]).toEqual(["delegation", "assistant-rule"]);
     expect([...DELEGATION_ACTIONS]).toEqual(["merge", "rollout", "adopt", "assistant"]);
     expect([...SUSPEND_REASONS]).toHaveLength(8);
+    expect([...GATE_REASONS]).toEqual([
+      "checks_failed",
+      "checks_missing",
+      "holdout_absent",
+      "not_listed",
+      "protected_path",
+      "test_or_setup",
+      "unusual_file",
+      "review_required",
+      "over_limit",
+      "not_routine",
+      "stale",
+      "no_evidence",
+      "gate_error",
+    ]);
     expect([...DELEGATION_LOG_EVENTS]).toEqual([
       "checked",
       "refused",

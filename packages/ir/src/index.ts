@@ -2931,20 +2931,28 @@ export type { IrBudgetPeriod } from "./budget-period";
 
 // Named schedule lanes (#514). See ./schedule-lanes.ts.
 export type { IrScheduleLane } from "./schedule-lanes";
-// The delegation ceiling (#514). See ./delegation.ts.
-export type { IrDelegationCeiling, IrDelegationMerge } from "./delegation";
+// The delegation ceiling (#514), and what a delegated merge may change. See ./delegation.ts and
+// ./merge-list.ts.
+export type {
+  IrDelegationCeiling,
+  IrDelegationMerge,
+  MergeFile,
+  MergeList,
+  MergeListNotes,
+  MergeListProblem,
+  MergeWait,
+  MergeWaitCause,
+  MergeWaitReason,
+} from "./delegation";
 export {
   BUILTIN_PROTECTED_PATHS,
-  HELD_OUT_RUNNER_PATHS,
-  RUNNER_DEFINITION_PATHS,
-  canonicalCheckWord,
-  checkPathOf,
+  MERGE_LIST_ENTRY_RE,
   foldProtectedPath,
-  judgePathsOf,
-  protectedPathMatches,
-  runnerOf,
-  selectorGlobsOf,
-  selectorPathsOf,
+  mayChangeProblem,
+  mergeListNotes,
+  mergeListProblems,
+  mergeWaits,
+  protectedPathProblem,
 } from "./delegation";
 export type {
   IrActionClass,

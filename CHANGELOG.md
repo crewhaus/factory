@@ -214,10 +214,12 @@ these on: they reach every harness that uses what each one names.
   root such as `/.vol/…`, or it is far longer than the system takes and reads as
   inside the workspace or has a `..` after a name. Such a path may lie
   anywhere: a tool that is not read-only is refused, and no allow scoped to a path
-  covers the call, so write the file's ordinary path. Read from a tool that
-  declares no paths, a relative path that leads out of the working directory is
-  compared where it lands from there, without following links. `Bash` and
-  `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
+  covers the call, so write the file's ordinary path. From a tool that declares no
+  paths, each string that reads as a path, an object's keys and the path a `file:`
+  URL names included, is compared where it lands: from the working directory, or
+  from the home directory when it starts with `~/`, with every link along it
+  followed. Input too large or too deeply nested to check whole is refused. `Bash`
+  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
   this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
@@ -1300,18 +1302,6 @@ these on: they reach every harness that uses what each one names.
   open `.crewhaus/review/`. A run's search row leaves out such a conversation's
   name. Proofs and review excerpts are also withheld, with or without people
   records, for as long as Home has not caught up with a harness's run records.
-
-- **A delegated merge never changes what judges it.** With
-  `permissions.delegation.merge` set, a pull request waits for a person when it
-  changes a file or directory a check's words select (in any spelling its
-  runner accepts, including a filter such as `bun test tests/holdout`), the
-  files that define how a check runs (such as `package.json`, a lockfile,
-  `bunfig.toml`, `tsconfig.json`, `pyproject.toml` or a `Makefile`) and the
-  scripts and files they name, a top-level module Python would import ahead
-  of its own, a symbolic link, or a protected path in any spelling a
-  case-insensitive file system opens as the same file. Held-out checks run in a fresh copy of the
-  merge result of their own. A held-out check run by a program Home does not
-  know needs the files that define it listed in `protected_paths`.
 
 - **An overdue dream's webhook notice names its harness.** On Home's webhook,
   `ref` on an overdue dream's notice is the harness id.

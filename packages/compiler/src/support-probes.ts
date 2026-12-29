@@ -407,7 +407,9 @@ const MERGE_BINDING = {
 function mergeCeilingProbe(leaf: string, extra: SpecFragment): FeatureProbe {
   const feature = `permissions.delegation.merge.${leaf}`;
   const snippet = {
-    permissions: { delegation: { merge: { repositories: ["app"], ...extra } } },
+    permissions: {
+      delegation: { merge: { repositories: ["app"], may_change: ["src/**/*.ts"], ...extra } },
+    },
   };
   return {
     feature,
@@ -437,7 +439,8 @@ const MERGE_CEILING_PROBES: ReadonlyArray<FeatureProbe> = [
   mergeCeilingProbe("method", { method: "merge" }),
   mergeCeilingProbe("max_files", { max_files: 5 }),
   mergeCeilingProbe("max_lines", { max_lines: 200 }),
-  mergeCeilingProbe("protected_paths", { protected_paths: ["test/**"] }),
+  mergeCeilingProbe("may_change", { may_change: ["src/**/*.ts", "docs/**/*.md"] }),
+  mergeCeilingProbe("protected_paths", { protected_paths: ["src/billing"] }),
   mergeCeilingProbe("held_out_checks", { held_out_checks: [["bun", "run", "test:integration"]] }),
   mergeCeilingProbe("watch", { watch: "12h" }),
 ];

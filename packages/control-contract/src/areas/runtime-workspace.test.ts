@@ -15,7 +15,9 @@ import {
   WORK_PR_LOG_KEYS,
   WORK_PUBLISH_LOG_KEYS,
   canTransition,
+  isRef,
   mintId,
+  parseRef,
   parseTwin,
   renderTwin,
 } from "../index.js";
@@ -54,6 +56,17 @@ describe("the runtime area's workspace half", () => {
       expect(SCHEMAS[op.request]).toBeDefined();
       expect(SCHEMAS[op.response]).toBeDefined();
       expect(op.cliTwin).not.toBeNull();
+    }
+  });
+
+  test("a commit is named by its full SHA, in a harness", () => {
+    for (const sha of ["a".repeat(40), "0".repeat(64)]) {
+      const ref = `${HRN}/commit/${sha}`;
+      expect(parseRef(ref)).toEqual({ scope: HRN, kind: "commit", id: sha });
+      expect(isRef(`home/commit/${sha}`)).toBe(false);
+    }
+    for (const id of ["a".repeat(39), "a".repeat(41), "a".repeat(63), "A".repeat(40), "main"]) {
+      expect([id, isRef(`${HRN}/commit/${id}`)]).toEqual([id, false]);
     }
   });
 

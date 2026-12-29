@@ -1928,6 +1928,10 @@ describe("a Glob pattern stands for every path it can list", () => {
       "(x/[^])x]ecrets/x",
       "(x/[s\\])]ecrets/x",
       ")(x/**/a",
+      // Beside a brace list too.
+      "x(x/{a,b}",
+      "(x/{lib,src}/f.txt",
+      "(y/{a,lib,b}/f.txt",
       // A class that never ends is none.
       "(x)/[(x/**/a",
     ]) {
@@ -1942,7 +1946,6 @@ describe("a Glob pattern stands for every path it can list", () => {
       "(x)/**/a",
       "x(x/s*/a",
       "(x/?/a",
-      "x(x/{a,b}",
       "x)/**/a",
       "x)/[a]",
       "x/[(]x[)]/**/a",

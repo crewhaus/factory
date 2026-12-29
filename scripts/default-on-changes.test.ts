@@ -8502,6 +8502,45 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A tool that declares no paths: each string it carries is compared where it lands, from
+      // the working directory and from the home directory, with every link along it followed.
+      const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
+      const { MAX_INPUT_DEPTH } = await import("../packages/permission-engine/src/index");
+      const undeclared = (input: unknown) => {
+        const { decision, reason } = evaluateWithReason(
+          { toolName: "Remote", input, readOnly: false, destructive: false },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Remote", source: "yaml" }],
+          },
+          {
+            protectedRoots: roots,
+            workspaceRoots: [ws],
+            homeRoots: [home],
+            textLanding: textLandingReader(ws),
+          },
+        );
+        return { decision, reason };
+      };
+      for (const input of [
+        { path: "../state/hangar/x" },
+        { path: "above/hangar/x" },
+        { path: "~/.crewhaus/settings.json" },
+        { files: { [hangar]: "v" } },
+        { uri: `file://${hangar}/x` },
+      ]) {
+        const { decision, reason } = undeclared(input);
+        expect({ input, decision }).toEqual({ input, decision: "deny" });
+        expect(reason).toContain("names a path where");
+        expect(reason).toContain("no rule can allow that");
+      }
+      let deep: unknown = "x";
+      for (let i = 0; i <= MAX_INPUT_DEPTH; i++) deep = [deep];
+      const unread = undeclared(deep);
+      expect(unread.decision).toBe("deny");
+      expect(unread.reason).toContain("holds more, or is nested deeper, than can be checked");
+      expect(undeclared({ path: "src/x.ts" }).decision).toBe("allow");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -8515,6 +8554,10 @@ describe("the release notes name the agreement's default-on changes", () => {
     expect(floor).toContain(
       "Rules and approvals read that place too: an allow covers the call only when it covers that place.",
     );
+    expect(floor).toContain(
+      "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
+    );
+    expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
@@ -9093,31 +9136,6 @@ describe("the release notes name where a run's people mark decides what Home ser
     expect(bullet).toContain("within half a minute of it");
     expect(bullet).toContain("While the ledger ends in such a line, that is every run");
     expect(bullet).toContain("no people records and no marked run");
-  });
-});
-
-describe("the release notes name what a delegated merge protects", () => {
-  const bulletFor = (needle: string): string =>
-    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(needle)) ?? "").replace(
-      /\s+/g,
-      " ",
-    );
-
-  test("a merge ceiling protects what judges a merge, in every spelling, and a bullet says so", async () => {
-    const { protectedPathMatches } = await import("../packages/ir/src/index");
-    const yaml = `${ABSENT_CORPUS.cli}tools: [workspaceOpen]\nrepositories:\n  app:\n    host: github\n    repo: acme/app\n    pull_requests:\n      draft: false\npermissions:\n  delegation:\n    merge:\n      repositories: [app]\n      held_out_checks: [[bun, test, tests/holdout]]\n`;
-    const ir = lower(parseSpec(yaml)) as unknown as {
-      permissions: { delegation: { merge: { protectedPaths: string[] } } };
-    };
-    const paths = ir.permissions.delegation.merge.protectedPaths;
-    expect(paths).toContain("tests/holdout/**");
-    expect(paths).toContain("package.json");
-    expect(paths).toContain("bunfig.toml");
-    expect(protectedPathMatches(".crewhaus/**", ".crewhauſ/settings.json")).toBe(true);
-    const bullet = bulletFor("A delegated merge never changes what judges it");
-    expect(bullet).not.toBe("");
-    expect(bullet).toContain("`package.json`");
-    expect(bullet).toContain("case-insensitive");
   });
 });
 

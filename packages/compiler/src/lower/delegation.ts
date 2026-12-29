@@ -2,7 +2,6 @@ import {
   BUILTIN_PROTECTED_PATHS,
   type IrDelegationCeiling,
   type IrDelegationMerge,
-  judgePathsOf,
 } from "@crewhaus/ir";
 
 /** The ceiling's `max_days` when the spec names none. */
@@ -14,17 +13,13 @@ const DEFAULT_WATCH_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_FILES = 20;
 const DEFAULT_MAX_LINES = 800;
 
-/** The paths a delegated merge never touches: one list, shared with the control plane. */
+/** The files that always wait for a person: one list, shared with the control plane. */
 export { BUILTIN_PROTECTED_PATHS };
-
-/** The repository path an argv word names: one definition, shared with the control plane. */
-export { checkPathOf } from "@crewhaus/ir";
 
 type RepositoryBlock = Readonly<
   Record<
     string,
     {
-      readonly checks?: readonly (readonly string[])[];
       readonly pull_requests?: { readonly max_files?: number; readonly max_lines?: number };
     }
   >
@@ -32,6 +27,7 @@ type RepositoryBlock = Readonly<
 
 type MergeBlock = {
   readonly repositories: readonly string[];
+  readonly may_change: readonly string[];
   readonly method?: "merge" | "squash" | "rebase";
   readonly max_files?: number;
   readonly max_lines?: number;
@@ -61,20 +57,14 @@ function lowerMerge(
   const bindingLines = Math.min(
     ...bindings.map((b) => b?.pull_requests?.max_lines ?? DEFAULT_MAX_LINES),
   );
-  const heldOutChecks = (merge.held_out_checks ?? []).map((argv) => [...argv]);
-  // What judges a merge is protected: the files that define how each check runs, and every
-  // path a check names with everything below it. The control plane derives them again.
-  const judged = judgePathsOf({
-    checks: bindings.flatMap((b) => b?.checks ?? []),
-    heldOut: heldOutChecks,
-  }).paths;
   const protectedPaths = [
-    ...new Set([...BUILTIN_PROTECTED_PATHS, ...judged, ...(merge.protected_paths ?? [])]),
+    ...new Set([...BUILTIN_PROTECTED_PATHS, ...(merge.protected_paths ?? [])]),
   ];
   return {
-    heldOutChecks,
+    heldOutChecks: (merge.held_out_checks ?? []).map((argv) => [...argv]),
     maxFiles: merge.max_files ?? (Number.isFinite(bindingFiles) ? bindingFiles : DEFAULT_MAX_FILES),
     maxLines: merge.max_lines ?? (Number.isFinite(bindingLines) ? bindingLines : DEFAULT_MAX_LINES),
+    mayChange: merge.may_change.map((entry) => entry.normalize("NFC")),
     method: merge.method ?? "squash",
     protectedPaths,
     repositories: names,
@@ -85,10 +75,9 @@ function lowerMerge(
 /**
  * Lower `permissions.delegation` (#514): `{}` when the spec does not declare it, so a
  * spec without it lowers to the same IR, else `{delegation: {maxDays, merge?}}`. The merge
- * member reads the spec's `repositories` for its default limits and for its bindings'
- * checks: their protected paths are the built-ins, then every path that decides how a check
- * judges a change (`judgePathsOf`), then the spec's own. It lowers in the one place every
- * shape's permissions lower; no emitter reads it.
+ * member reads the spec's `repositories` for its default limits. `mayChange` is the spec's
+ * list as written, in NFC; `protectedPaths` are the built-in ones, then the spec's own. It
+ * lowers in the one place every shape's permissions lower; no emitter reads it.
  */
 export function lowerDelegation(
   permissions:

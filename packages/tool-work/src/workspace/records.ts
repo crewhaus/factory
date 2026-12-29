@@ -8,16 +8,18 @@
  * The publish hold is a claim file, `claims/work-publish/<wi>.json`, taken exclusively by the
  * process that publishes and broken only when that process is provably dead.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import {
+  type DelegationTerms,
   MACHINES,
   WORKSPACE_LOG_KEYS,
   WORK_PR_LOG_KEYS,
   WORK_PUBLISH_LOG_KEYS,
   canTransition,
+  canonicalJson,
   isId,
 } from "@crewhaus/control-contract";
 import {
@@ -49,6 +51,7 @@ import {
   workDirOf,
   workspacesLedger,
 } from "../work-items/index";
+import type { RepositoryBinding } from "./bindings";
 
 /** The largest check log, reasons file or publish text kept, in bytes. */
 export const CHECK_LOG_MAX_BYTES = 256 * 1024;
@@ -269,6 +272,43 @@ export function readCheckFile(harnessDir: string, wi: string, name: string): str
     followLeafSymlink: false,
   });
   return read.ok ? read.text : undefined;
+}
+
+/** Remove one content file, contained and never followed; one that is not there is fine. */
+export function removeCheckFile(harnessDir: string, wi: string, name: string): void {
+  if (!isId("wi", wi) || !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(name)) return;
+  removeContainedDir(harnessDir, join(checksDirOf(harnessDir, wi), name));
+}
+
+/** The content file that names what waits for a person at one published head. */
+export const mergeFilesNote = (headSha: string): string =>
+  `merge-files-${headSha.slice(0, 10)}.txt`;
+
+/** What a note's last line starts with, before the {@link mergeJudgeDigest}. */
+export const JUDGED_BY = "judged by ";
+
+/** What a change was put to when its files were found to wait. */
+export type MergeJudge = {
+  /** The active deployment's `merge` member: its lists and its limits count. */
+  readonly ceiling: {
+    readonly mayChange?: unknown;
+    readonly protectedPaths?: unknown;
+    readonly heldOutChecks?: unknown;
+    readonly maxFiles?: unknown;
+    readonly maxLines?: unknown;
+  };
+  /** The project's own checks. */
+  readonly checks: RepositoryBinding["checks"];
+  /** The rule's own terms, which narrow the rest. */
+  readonly scope: DelegationTerms["scope"];
+};
+
+/** The digest of the lists, the checks and the limits a change was put to. */
+export function mergeJudgeDigest({ ceiling, checks, scope = {} }: MergeJudge): string {
+  const { mayChange, protectedPaths, heldOutChecks, maxFiles, maxLines } = ceiling;
+  const lists = { mayChange, protectedPaths, heldOutChecks, maxFiles, maxLines };
+  const text = canonicalJson(JSON.parse(JSON.stringify({ ...lists, checks, scope })));
+  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 }
 
 /** Remove a directory this package made, contained: never followed out of the harness. */

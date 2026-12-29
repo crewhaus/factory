@@ -149,6 +149,7 @@ async function mergesOf(n: number, decided?: object) {
         method: "squash",
         maxFiles: 20,
         maxLines: 800,
+        mayChange: ["src/**/*.ts"],
         protectedPaths: [".github/**", "CODEOWNERS", ".crewhaus/**"],
         heldOutChecks: [],
         watchMs: 86_400_000,
