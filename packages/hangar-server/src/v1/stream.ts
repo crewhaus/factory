@@ -22,7 +22,7 @@
  */
 import type { EventEnvelope, EventType } from "@crewhaus/control-contract";
 import { PEOPLE_SENSITIVITY, type RequestAccess, withholdPeople } from "../access";
-import { type TextScrubber, maskDeep, readyForMask } from "../mask";
+import { type TextScrubber, versionedAnswer } from "../mask";
 import { MAX_SSE_FRAMES, SSE_HEADERS, SSE_HEARTBEAT_MS } from "../runs";
 
 /** One frame, before the people exit and the masker. */
@@ -186,7 +186,7 @@ export function v1EventStream(options: V1StreamOptions): Response {
       };
 
       const send = (frame: StreamFrame): boolean => {
-        const masked = maskDeep(readyForMask(frame.data, options.scrub), options.scrub);
+        const masked = versionedAnswer(frame.data, options.scrub);
         return write(`id: ${frame.id}\nevent: ${frame.event}\ndata: ${JSON.stringify(masked)}\n\n`);
       };
 

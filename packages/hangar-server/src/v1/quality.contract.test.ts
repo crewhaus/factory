@@ -60,7 +60,10 @@ function receipts(dir: string, kind: string): Record<string, unknown>[] {
 }
 
 /** A spec change filed straight into the records, as `changes propose` files one. */
-async function plantChange(dir: string, opts: { intent?: boolean } = {}): Promise<string> {
+async function plantChange(
+  dir: string,
+  opts: { intent?: boolean; edit?: (text: string) => string } = {},
+): Promise<string> {
   const base = readFileSync(join(dir, "crewhaus.yaml"), "utf8");
   const edited = base.replace("Answer briefly.", "Answer briefly and kindly.");
   const created = await createChange({
@@ -72,7 +75,9 @@ async function plantChange(dir: string, opts: { intent?: boolean } = {}): Promis
     dataset: join("eval", "dataset.jsonl"),
     baseText: base,
     // An intent change is the owner's to adopt; a prompt change a maintainer's.
-    candidateText: opts.intent === true ? `${edited}intent:\n  purpose: Help people.\n` : edited,
+    candidateText:
+      opts.edit?.(base) ??
+      (opts.intent === true ? `${edited}intent:\n  purpose: Help people.\n` : edited),
     actor: home.owner,
     now: Date.now,
   });
@@ -450,7 +455,7 @@ describe("a criteria save never writes a masked span back", () => {
     rubric:
       criteria:
         - name: correct
-          description: the answer is correct
+          description: the answer is correct and names ${["ghp", "_", "aB3dE5fG7hI9".repeat(3)].join("")}
           anchors: { "1": a, "2": b, "3": c, "4": d, "5": e }
       passing_score: 4
 criteria:
@@ -484,7 +489,7 @@ criteria:
         op: "editRubricCriterion",
         grader: "judge",
         criterion: "correct",
-        description: "the answer is correct and names ***",
+        description: "the answer is right and names ***",
       },
     ],
   ] as const;
@@ -731,6 +736,30 @@ describe("who may act on a change over the API", () => {
     expect(queued(rollback)["decider"]).toBe("maintainer");
   });
 
+  test("a rollback is for whoever may make the change it writes", async () => {
+    const g = await home.harness("undo-class");
+    const path = join(g.dir, "crewhaus.yaml");
+    const base = `${readFileSync(path, "utf8")}evaluation:\n  protected: true\n  threshold: 0.8\n`;
+    writeFileSync(path, base);
+    // Raising the bar is a maintainer's change; undoing it lowers the bar again.
+    const chg = await plantChange(g.dir, { edit: (text) => text.replace("0.8", "0.9") });
+    await home.sync();
+    const undo = (secret?: string) =>
+      home.call("POST", `${Q(g.id)}/changes/${chg}/rollback`, {
+        ...(secret !== undefined ? { secret } : {}),
+        body: { expect: REV },
+      });
+    const before = jobs.length;
+    const refused = await undo(mia.secret);
+    expect(refused.status).toBe(403);
+    expect(errorOf(refused)).toMatchObject({ reason: "decider", needs: "owner" });
+    expect(jobs.length).toBe(before);
+    expect(receipts(g.dir, "quality.changes.rollback")).toEqual([]);
+    const owned = await undo();
+    expect(owned.status).toBe(202);
+    expect(queued(owned)["decider"]).toBe("owner");
+  });
+
   test("a decline of a change that cannot be declined from where it is writes no receipt", async () => {
     const g = await home.harness("decline-early");
     const chg = await plantChange(g.dir);
@@ -964,6 +993,34 @@ describe("a pin over v1 that changes a protected criterion", () => {
     });
     expect(refused.status).toBe(403);
     expect(byPeople(g.dir)).toEqual([]);
+  });
+
+  test("after a tool's clear whose run nobody can read, a pin is the owner's, under the typed name", async () => {
+    const g = await home.harness("pin-untold");
+    const evals = seedIndex(g.dir, "pin-untold", [SAME]);
+    seedResults(evals, SAME, ["a"]);
+    toolClear(evals, "pin-untold::smoke");
+    const pins = pinsOf(evals);
+    const pin = (body: Record<string, unknown>, secret?: string) =>
+      home.call("POST", `${Q(g.id)}/baselines`, {
+        ...(secret !== undefined ? { secret } : {}),
+        body: { evalrun: SAME, ...body },
+      });
+    const refused = await pin({ confirmName: "pin-untold" }, mia.secret);
+    expect(refused.status).toBe(403);
+    expect(errorOf(refused)).toMatchObject({
+      needs: "h.spec.edit.security",
+      details: { changes: ["what the baseline before it protected cannot be read"] },
+    });
+    const asked = await pin({});
+    expect([asked.status, errorOf(asked)["reason"]]).toEqual([409, "needs_owner"]);
+    expect(byPeople(g.dir)).toEqual([]);
+    expect(pinsOf(evals)).toBe(pins);
+    expect((await pin({ confirmName: "pin-untold" })).status).toBe(200);
+    expect(JSON.parse(pinsOf(evals))["pin-untold::smoke"]).toMatchObject({
+      runId: SAME,
+      rebaselined: { from: OLD, protectedChange: true },
+    });
   });
 
   test("after a tool's clear, a service credential pins only a run measured like the cleared one", async () => {

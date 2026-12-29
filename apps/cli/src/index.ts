@@ -267,6 +267,7 @@ import {
 import {
   type EvalRoutingMode,
   type EvalRunSummary,
+  FALLBACK_CALIBRATION_KEY,
   type GraderLookup,
   createExamRunner,
   defaultGraderRegistry,
@@ -1147,6 +1148,7 @@ import {
   type PairCalibration,
   buildCalibrationCard,
   buildCalibrationFile,
+  calibrationApplyRefusal,
   deriveTurnArms,
   dropDuplicateCandidates,
   extractDatasetCalibrationPairs,
@@ -14871,8 +14873,34 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
     return;
   }
 
-  // Gather rated turns (numeric human rating) from sessions + the feedback dir.
   const specName = cwdSpecName();
+  // One read of the --graders file: what the owner check saw is what the judge is taken from.
+  const gradersPath = strFlag(args, "graders");
+  let gradersRead: { readonly text: string } | { readonly error: unknown } | undefined;
+  const readGraders = (path: string): NonNullable<typeof gradersRead> => {
+    if (gradersRead !== undefined) return gradersRead;
+    try {
+      gradersRead = { text: readFileSync(resolve(path), "utf-8") };
+    } catch (error) {
+      gradersRead = { error };
+    }
+    return gradersRead;
+  };
+  /** Stop here, with nothing applied, when applying is the owner's and this is not the owner. */
+  const requireMayApply = (): void => {
+    const graders = gradersPath === undefined ? undefined : readGraders(gradersPath);
+    const refused = calibrationApplyRefusal({
+      harnessDir: process.cwd(),
+      specName,
+      ...(graders !== undefined ? { graders: "text" in graders ? graders : "unreadable" } : {}),
+      env: process.env,
+    });
+    if (refused !== undefined) die(refused);
+  };
+  const apply = args.flags["apply"] === true;
+  if (apply) requireMayApply();
+
+  // Gather rated turns (numeric human rating) from sessions + the feedback dir.
   let sessionsWanted: number | "all";
   try {
     sessionsWanted = parseSessionsFlag(strFlag(args, "sessions"));
@@ -14977,13 +15005,14 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
   const byModel = args.flags["by-model"] === true;
 
   // The rubric to calibrate: the graders.yaml llm_judge, else a default rubric.
-  const gradersPath = strFlag(args, "graders");
   let rubricObject: unknown = defaultCalibrationRubric();
   let graderName: string | undefined;
   let graderJudgeModel: string | undefined;
   let graderPerModel: Readonly<Record<string, PerModelJudgeOverride>> | undefined;
   if (gradersPath !== undefined) {
-    const { compiled } = parseGradersConfig(readFileSync(resolve(gradersPath), "utf-8"));
+    const graders = readGraders(gradersPath);
+    if ("error" in graders) throw graders.error;
+    const { compiled } = parseGradersConfig(graders.text);
     // NEW-graders-2 interplay: calibration tunes a SCALAR passing cut, so
     // categorical rubrics (label-gated, no 1–5 scale) never calibrate —
     // pick the first scalar llm_judge and say so plainly when none exists.
@@ -15186,7 +15215,7 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
   process.stdout.write(
     reportLine("judge calibrate", persistJudgeCalibrationReport(process.cwd(), card)),
   );
-  if (args.flags["apply"] === true) {
+  if (apply) {
     const path = join(process.cwd(), JUDGE_CALIBRATION_RELPATH);
     let existing: JudgeCalibrationFile | undefined;
     if (existsSync(path)) {
@@ -15199,16 +15228,18 @@ async function runJudgeCalibrate(args: ParsedArgs): Promise<void> {
     const file = buildCalibrationFile(existing, card, new Date().toISOString(), {
       ...(pairCalibrations.length > 0 ? { pairs: pairCalibrations } : {}),
     });
+    // Asked again on the files as they are now: the judge's answers take minutes.
+    requireMayApply();
     // Atomic (temp file + rename): the eval runner reads this file to gate
     // llm_judge graders, and a torn read silently mis-gates a whole run.
     writeCalibrationFileAtomic(path, file);
     const cut = card.recommendedCut?.cut ?? DEFAULT_JUDGE_CUT;
     process.stdout.write(
-      `[judge calibrate] wrote calibrated --min-score ${cut.toFixed(3)} for "${specName ?? "default"}" → ${path}\n`,
+      `[judge calibrate] wrote calibrated --min-score ${cut.toFixed(3)} for "${specName ?? FALLBACK_CALIBRATION_KEY}" → ${path}\n`,
     );
     if (pairCalibrations.length > 0) {
       process.stdout.write(
-        `[judge calibrate] wrote ${pairCalibrations.length} per-model cut(s) under "${specName ?? "default"}".byPair — the eval runner resolves pair → spec → default\n`,
+        `[judge calibrate] wrote ${pairCalibrations.length} per-model cut(s) under "${specName ?? FALLBACK_CALIBRATION_KEY}".byPair — the eval runner resolves pair → spec → default\n`,
       );
     }
   }

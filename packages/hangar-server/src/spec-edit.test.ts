@@ -581,11 +581,18 @@ describe("graders scan", () => {
     ]);
   });
 
-  test("a mask span is only 'newly introduced' when the stored file has fewer of it", () => {
+  test("a mask span is refused where it could stand for a value the pane does not show", () => {
     // The hazard: an editor pane prefilled from a MASKED read, saved back.
-    expect(newlyMaskedSpan("substring: real-value\n", "substring: ***\n")).toBe("***");
-    expect(newlyMaskedSpan('token: "abc"\n', 'token: "[redacted]"\n')).toBe("[redacted]");
-    // An operator's own `***` is theirs to keep — a count, not a substring test.
+    const literal = ["sk", "-", "live", "-", "A".repeat(24)].join("");
+    expect(newlyMaskedSpan(`substring: ${literal}\n`, "substring: ***\n")).toEqual({
+      path: ["substring"],
+      kind: "value",
+      mark: "***",
+    });
+    expect(newlyMaskedSpan('token: "abc"\n', 'token: "[redacted]"\n')).toMatchObject({
+      mark: "[redacted]",
+    });
+    // An operator's own `***` is theirs to keep.
     expect(
       newlyMaskedSpan("criteria: ***bold***\n", "criteria: ***bold*** and brief\n"),
     ).toBeNull();
@@ -2176,8 +2183,9 @@ describe("builders", () => {
       const dir = specHarness(t, "graders-edits-mask");
       const gradersPath = join(dir, "eval", "graders.yaml");
       mkdirSync(join(dir, "eval"), { recursive: true });
-      const stored =
-        "graders:\n  - name: cites\n    type: contains\n    substring: http\ncriteria:\n  - id: cites-sources\n    description: the answer cites a source\n    measured_by: [cites]\n";
+      // Built from parts: a realistic-looking literal must never be committed.
+      const literal = ["sk", "-", "live", "-", "A".repeat(24)].join("");
+      const stored = `graders:\n  - name: cites\n    type: contains\n    substring: http\ncriteria:\n  - id: cites-sources\n    description: the answer cites ${literal}\n    measured_by: [cites]\n`;
       writeFileSync(gradersPath, stored);
       const id = await register(t, dir);
       const rev = String((await t.api(`/api/h/${id}/builders/graders`)).body["hash"]);
@@ -2584,12 +2592,13 @@ describe("maskedPlaceholderPaths", () => {
     expect(found.sort()).toEqual(["a.[redacted]", "a.b.c", "list.1"]);
   });
 
-  test("text the file holds at the same path is kept; the same text elsewhere is not", () => {
+  test("text the file holds is kept, at its path and where it moves to; a new copy of it is not", () => {
     const before = `a:\n  b: "${R}"\nlist:\n  - "${R}"\n  - z\n`;
     expect(maskedPlaceholderPaths(before, before)).toEqual([]);
-    expect(maskedPlaceholderPaths(before, `a:\n  b: "${R}"\n  c: "${R}"\n`)).toEqual([["a", "c"]]);
-    // An index is a path: the item moved, so it is refused at its new place.
-    expect(maskedPlaceholderPaths(before, `list:\n  - z\n  - "${R}"\n`)).toEqual([["list", "1"]]);
+    const copied = before.replace("  - z\n", `  - z\n  - "${R}"\n`);
+    expect(maskedPlaceholderPaths(before, copied)).toEqual([["list", "2"]]);
+    expect(maskedPlaceholderPaths(before, `a:\n  b: "${R}"\n  c: "${R}"\n`)).toEqual([]);
+    expect(maskedPlaceholderPaths(before, `list:\n  - z\n  - "${R}"\n`)).toEqual([]);
     // A key the file already holds is kept.
     const keyed = `tool_config:\n  "${R}":\n    on: true\n`;
     expect(maskedPlaceholderPaths(keyed, keyed)).toEqual([]);

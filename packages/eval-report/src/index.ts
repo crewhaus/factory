@@ -209,7 +209,10 @@ export {
   pinFromIndexEntry,
   pinRefusal,
   pinRun,
+  UNTOLD_BAR,
+  type UntoldPin,
   protectedPinChanges,
+  untoldPinOf,
 } from "./pin";
 // What the console's run and sample views show, read from the records the
 // eval stack really writes.

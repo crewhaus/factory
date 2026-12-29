@@ -23,18 +23,43 @@
  * side-effect-free (the CLI entry file runs an argv switch on import)
  * mirroring `feedback.ts` / `graders-suggest.ts`; the judge model call and
  * every other filesystem access live in `apps/cli/src/index.ts`.
+ *
+ * While a criterion the calibration could move is protected, applying it is the harness's
+ * owner's part: {@link calibrationApplyRefusal} decides it, before the judge is called and
+ * again right before the file is written.
  */
 
 import { randomBytes } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Sample } from "@crewhaus/eval-dataset";
-import { judgeCalibrationPairKey } from "@crewhaus/eval-runner";
+import { FALLBACK_CALIBRATION_KEY, judgeCalibrationPairKey } from "@crewhaus/eval-runner";
+import { type CalibrationTarget, calibrationNeedsOwner } from "@crewhaus/quality-service";
+import { ownerCheck } from "./owner-check";
 
 /** Thrown on malformed flags / unusable inputs. The CLI entry file routes it
  *  through `die()`; tests assert on `.message`. */
 export class JudgeCalibrateError extends Error {
   override readonly name = "JudgeCalibrateError";
+}
+
+/**
+ * Why this command may not apply a calibration here, in one line, or `undefined` when it
+ * may: anyone may while nothing it could move is protected (`calibrationNeedsOwner`), and
+ * otherwise only the harness's owner ({@link ownerCheck}). Reads, and writes nothing.
+ *
+ * First consumer: `crewhaus judge calibrate --apply`.
+ */
+export function calibrationApplyRefusal(
+  target: CalibrationTarget & {
+    readonly env: Readonly<Record<string, string | undefined>>;
+  },
+): string | undefined {
+  const why = calibrationNeedsOwner(target);
+  if (why === undefined) return undefined;
+  const owner = ownerCheck(target.harnessDir, undefined, target.env);
+  if (owner.ok) return undefined;
+  return `judge calibrate --apply needs this harness's owner, because ${why} (${owner.reason}); nothing was written to .crewhaus/judge-calibration.json`;
 }
 
 /** The [0,1] score at/above which a turn is treated as "up-rated" (positive)
@@ -554,7 +579,7 @@ export function buildCalibrationFile(
   now: string,
   opts: { readonly pairs?: ReadonlyArray<PairCalibration> } = {},
 ): JudgeCalibrationFile {
-  const specKey = card.specName ?? "default";
+  const specKey = card.specName ?? FALLBACK_CALIBRATION_KEY;
   const priorEntry = existing?.calibrations[specKey];
   // 0.6.0 §6.2 — `--by-model` REPLACES the pairs it just measured and keeps
   // the ones it did not: an arm that saw no rated turns this time keeps its
