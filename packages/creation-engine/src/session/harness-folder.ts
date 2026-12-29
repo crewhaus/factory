@@ -51,7 +51,7 @@ import {
   readRegularText,
 } from "@crewhaus/tool-safety/regular-file";
 import { isBelow, isUnder } from "../contained";
-import { type ResourceRow, digestOf, isHeld, readResources } from "./store";
+import { type ResourceRow, digestOf, isHeld, readResources, recordResource } from "./store";
 
 /** The writers a generate replaces its own spec as. */
 export const SETUP_WRITERS = ["home.creation", "cli.create"] as const;
@@ -134,6 +134,22 @@ export function removeEmptyParents(top: string, path: string): void {
   }
 }
 
+/**
+ * Whether the folder is there and may not be listed, or what is in it may not be looked at. What
+ * it holds is not known then, its records included: never "nothing". The same on every system.
+ */
+export function isShut(dir: string): boolean {
+  try {
+    if (!isThere(dir)) return false;
+    isThere(join(dir, CREWHAUS_DIR));
+    if (lstatSync(dir).isDirectory()) readdirSync(dir);
+    return false;
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return err.code === "EACCES" || err.code === "EPERM";
+  }
+}
+
 const folderNamed = (row: ResourceRow): string | undefined =>
   row.path === undefined
     ? undefined
@@ -172,6 +188,21 @@ export function startedFolder(root: string, crs: string): string | undefined {
     (r) => (r.kind === "harness-dir" || r.kind === "spec-file") && isHeld(r) && !notKnownMade(r),
   );
   return row === undefined ? undefined : folderNamed(row);
+}
+
+/**
+ * Let go of the folder the session started in, as a cleanup does with what stays: nothing in it
+ * is touched, and the session names it and makes its harness somewhere else.
+ *
+ * First consumer: a generate that names another folder while this one is {@link isShut}.
+ */
+export function letFolderGo(root: string, crs: string, dir: string): void {
+  const rows = readResources(root, crs).filter(
+    (r) => isHeld(r) && !notKnownMade(r) && r.path !== undefined && isUnder(dir, r.path),
+  );
+  for (const { at: _, ...row } of rows) recordResource(root, crs, { ...row, state: "released" });
+  if (rows.some((r) => r.kind === "harness-dir")) return;
+  recordResource(root, crs, { kind: "harness-dir", path: dir, own: true, state: "released" });
 }
 
 /** Why a harness folder stays. */
@@ -289,6 +320,7 @@ export function heldByRecords(
   dir: string,
   probe: LeaseProbe = systemLeaseProbe,
 ): string | undefined {
+  if (isShut(dir)) return RECORDS_UNREADABLE;
   const builds = foldStanding(deploymentsLedger(dir));
   // What can be read already says so, also when a later line of it cannot be.
   const moved = builds.ok && [...builds.objects.values()].some(({ state }) => state !== "prepared");

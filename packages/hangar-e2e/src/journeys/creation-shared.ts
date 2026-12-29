@@ -10,7 +10,7 @@ import {
 } from "@crewhaus/creation-engine/session";
 import type { Page } from "playwright";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
-import { reflowFinding } from "../a11y/reflow";
+import { spacedReflowFinding } from "../a11y/reflow";
 import { type Home, bootHome } from "../boot";
 import type { Fleet } from "../seed/fleet";
 import { axeClean } from "./interrupted-retry.journey";
@@ -103,10 +103,10 @@ export async function atPage(page: Page, title: string, focused = true): Promise
   if (!on) throw new Error(`${title}: focus did not move to the page's heading`);
 }
 
-/** The page is axe-clean wide and at 320 px, where it never scrolls sideways. */
+/** The page is axe-clean wide and at 320 px, where it never scrolls sideways in any font. */
 export async function pageIsClean(page: Page, where: string): Promise<void> {
   await axeClean(page, `${where} (1280 px)`);
-  const wide = await reflowFinding(page);
+  const wide = await spacedReflowFinding(page);
   if (wide !== undefined) throw new Error(`${where} at 320 px: ${wide.detail}`);
   await axeClean(page, `${where} (320 px)`);
   await page.setViewportSize(WIDE);

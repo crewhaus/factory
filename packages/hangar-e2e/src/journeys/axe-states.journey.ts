@@ -18,6 +18,7 @@ import { AXE_TAGS, runAxe } from "../a11y/axe";
 import { rowKey, sortReport } from "../a11y/baseline";
 import { GATE_THEMES, GATE_WIDTHS, gateMessage, gateVerdict } from "../a11y/gate";
 import {
+  type ScreenState,
   a11yFleet,
   enterState,
   mockRefusals,
@@ -26,6 +27,11 @@ import {
 } from "./a11y-states";
 import { creationStates } from "./creation-states";
 import type { Journey } from "./journey";
+
+/** Every state swept, in the order one tab goes through them: the last ones sign it out. */
+export const sweptStates = (
+  harness: Parameters<typeof screenStates>[0],
+): readonly ScreenState[] => [...creationStates(harness), ...screenStates(harness)];
 
 export const axeStates: Journey = {
   id: "axe-states",
@@ -36,7 +42,7 @@ export const axeStates: Journey = {
     "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, New harness building, rehearsed and activated, each Readability choice, and every Quality view empty, populated and refused, and the Quality index not comparable — has no axe violation in either theme at either width.",
   run: async (scope) => {
     const world = await a11yFleet(scope, "axe-states");
-    const states = [...screenStates(world.harness), ...creationStates(world.harness)];
+    const states = sweptStates(world.harness);
     const rows: Record<string, Record<string, number>> = {};
     const samples: Record<string, Readonly<Record<string, readonly string[]>>> = {};
     const notRun: string[] = [];

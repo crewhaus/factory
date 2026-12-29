@@ -37,6 +37,7 @@ import {
   isFileError,
   isOwnPath,
   isRealFolder,
+  isShut,
   isThere,
   linkBetween,
   mayBeThere,
@@ -386,6 +387,7 @@ function ownFolderKept(
   rows: readonly ResourceRow[],
   gone: ReadonlySet<string>,
 ): string | undefined {
+  if (isShut(dir)) return UNREADABLE;
   try {
     const why = isRealFolder(dir) ? folderKept(dir, crs, rows, gone) : undefined;
     // The file itself is named as kept, and its folder was never the session's.

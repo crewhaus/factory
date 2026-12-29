@@ -10,7 +10,6 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -942,7 +941,7 @@ describe("cleanup", () => {
       new Set(["a folder on the way to it is a link"]),
     );
     expect(existsSync(join(whole, "crewhaus.yaml"))).toBe(true);
-    unlinkSync(h.dir);
+    renameSync(h.dir, join(temp("link"), "helper"));
     renameSync(whole, h.dir);
     const some = await h.clean({});
     expect(some.kept.map((k) => [k.item.kind, k.why])).toEqual([

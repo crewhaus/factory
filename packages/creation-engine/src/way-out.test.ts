@@ -1,7 +1,8 @@
 /**
  * A setup is never stuck with a folder: one that cannot be made is refused on the folder and
- * let go, and one that a person changed, moved or closed is kept for them by a cleanup, after
- * which the setup makes its harness somewhere else.
+ * let go, and one that a person changed or moved is kept for them by a cleanup, after which the
+ * setup makes its harness somewhere else. One that a person closed stays whole: the setup makes
+ * its harness somewhere else without a cleanup.
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
@@ -30,7 +31,12 @@ import {
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import { commitSpec, specRev } from "@crewhaus/spec-patch/commit";
 import { generateHarness, newFolderProblem } from "./generation";
-import { RECORDS_UNREADABLE, ownFolders, startedFolder } from "./session/harness-folder";
+import {
+  RECORDS_UNREADABLE,
+  heldByRecords,
+  ownFolders,
+  startedFolder,
+} from "./session/harness-folder";
 import { runCreationJob } from "./session/jobs";
 import {
   type HarnessChecks,
@@ -77,6 +83,12 @@ afterAll(() => {
 
 /** Permissions stop nobody who runs as root, and a mode closes no folder on Windows. */
 const asPerson = test.skipIf(process.platform === "win32" || process.getuid?.() === 0);
+/** The ways to close a folder so that nobody can look at what is in it. */
+const SHUT = [
+  ["to everything", 0o000],
+  ["but for its names", 0o444],
+  ["without the right to enter it", 0o666],
+] as const;
 const MAY_BE_YOURS = "this setup stopped while it was making it, so it may be yours";
 const NO_FOLDER = "A folder cannot be made there. Pick another one.";
 const ME = { managesHome: true, managesRegistry: true, owner: true };
@@ -374,6 +386,9 @@ describe("a folder that cannot be used", () => {
 describe("a setup that stopped on its own folder", () => {
   const WAY_OUT = (crs: string) =>
     `Clean up with crewhaus create cleanup ${crs}, then pick another folder.`;
+  /** A cleanup leaves a closed folder alone, so another one is named right away. */
+  const PAST_A_CLOSED_ONE = (crs: string) =>
+    `Check the folder's permissions, or use another one with crewhaus create generate ${crs} --dir <an empty folder>.`;
 
   test("after a file was changed: the change is kept, and another folder is taken", async () => {
     const s = setup("edited");
@@ -556,7 +571,7 @@ describe("a setup that stopped on its own folder", () => {
       };
       const [, refused] = await throws.said({ dir: shut, afterResource: close });
       expect(refused).toMatch(/^eval\/\S+ could not be written there\. /);
-      expect(refused).toEndWith(WAY_OUT(throws.crs));
+      expect(refused).toEndWith(PAST_A_CLOSED_ONE(throws.crs));
 
       const look = setup("no-look");
       const seen = join(temp("no-look-in"), "helper");
@@ -603,16 +618,53 @@ describe("a setup that stopped on its own folder", () => {
     expect(readdirSync(away, { recursive: true })).toEqual(before);
   });
 
-  asPerson("after the folder was closed: it is named as kept, and another is taken", async () => {
-    const s = setup("shut");
-    const base = temp("shut-in");
-    const [dir, next] = [join(base, "helper"), join(base, "next")];
+  for (const [how, mode] of SHUT) {
+    asPerson(
+      `after the folder was closed ${how}: nothing of it goes, and another is taken`,
+      async () => {
+        for (const own of [false, true]) {
+          const s = setup("shut");
+          const base = temp("shut-in");
+          const [dir, next] = [join(base, "helper"), join(base, "next")];
+          if (own) mkdirSync(dir);
+          await s.stopAt("registry-entry:created", { dir });
+          const before = readdirSync(dir, { recursive: true });
+          closeFolder(dir, mode);
+          // Whether it holds a build that was activated is not known.
+          expect(heldByRecords(dir)).toBe(RECORDS_UNREADABLE);
+          expect((await s.said())[1]).toEndWith(PAST_A_CLOSED_ONE(s.crs));
+          await expect(s.clean("helper")).rejects.toThrow(RECORDS_UNREADABLE);
+          // One that cannot be used either changes nothing: the setup still has the first.
+          const taken = join(base, "taken");
+          mkdirSync(taken);
+          writeFileSync(join(taken, "notes.txt"), "mine");
+          expect((await s.said({ dir: taken }))[0]).toBe("dir");
+          expect(startedFolder(s.root, s.crs)).toBe(dir);
+          expect(await s.said({ dir: next })).toEqual(["made", next]);
+          expect(startedFolder(s.root, s.crs)).toBe(next);
+          expect(s.view().kept.map((k) => k.label)).toContain(dir);
+          chmodSync(dir, 0o755);
+          expect(readdirSync(dir, { recursive: true })).toEqual(before);
+          // The harness made elsewhere goes by itself, and the first folder still has its files.
+          expect((await s.clean("next")).removed.length).toBeGreaterThan(0);
+          expect([existsSync(next), readdirSync(dir, { recursive: true })]).toEqual([
+            false,
+            before,
+          ]);
+        }
+      },
+    );
+  }
+
+  test("a folder that can be read is kept: another one is refused", async () => {
+    const s = setup("readable");
+    const base = temp("readable-in");
+    const dir = join(base, "helper");
     await s.stopAt("registry-entry:created", { dir });
-    closeFolder(dir);
-    expect((await s.said())[1]).toContain(WAY_OUT(s.crs));
-    const done = await s.clean("helper");
-    expect(new Set(done.kept.map((k) => k.why))).toEqual(new Set(["it cannot be read now"]));
-    expect(await s.said({ dir: next })).toEqual(["made", next]);
+    expect((await s.said({ dir: join(base, "next") }))[1]).toStartWith(
+      "This setup already started in ",
+    );
+    expect(existsSync(join(base, "next"))).toBe(false);
   });
 
   test("with a file it did not make in the way, the message names the way out", async () => {
@@ -636,26 +688,27 @@ describe("a setup that stopped on its own folder", () => {
 });
 
 describe("a folder that cannot be read", () => {
-  for (const [what, place] of [
-    ["the harness's folder", "."],
-    ["one inside it", "eval"],
-    ["the one CrewHaus keeps its records in", ".crewhaus"],
+  for (const [what, place, mode] of [
+    ...SHUT.map(([how, bits]) => [`the harness's folder ${how}`, ".", bits] as const),
+    ["one inside it", "eval", 0o000],
+    ["the one CrewHaus keeps its records in", ".crewhaus", 0o000],
   ] as const) {
     asPerson(`${what}: the setup is listed, shown and cleaned up as far as it can be`, async () => {
       const s = setup("unreadable");
       const dir = join(temp("unreadable-in"), "helper");
       expect(await s.said({ dir })).toEqual(["made", dir]);
       mkdirSync(join(dir, ".crewhaus"), { recursive: true });
-      closeFolder(join(dir, place));
+      closeFolder(join(dir, place), mode);
       const { head } = readSession(s.root, s.crs);
       expect(sessionSummary(s.root, head, ME).id).toBe(s.crs);
       expect(s.view().id).toBe(s.crs);
       const plan = cleanupPlan(s.root, s.crs);
       const dry = await cleanup(s.root, s.crs, plan);
-      if (place === ".crewhaus") {
+      if (place !== "eval") {
         // Nobody can say that no build of it was activated, so nothing of it goes.
         expect([dry.blocked, dry.removed]).toEqual([true, []]);
         await expect(s.clean("helper")).rejects.toThrow(RECORDS_UNREADABLE);
+        chmodSync(join(dir, place), 0o755);
         expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
         return;
       }
