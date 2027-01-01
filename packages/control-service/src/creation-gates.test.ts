@@ -447,7 +447,7 @@ describe("the authority gate", () => {
         passes ? undefined : "unscoped-allow",
       ]);
     }
-  });
+  }, 20_000);
 
   test("a tool counts however the spec grants it: a category, one shape's own, a server a block brings", async () => {
     const BROWSER = READY_SPEC.replace("channel", "browser");

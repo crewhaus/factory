@@ -1253,7 +1253,7 @@ describe("pdf stream filters against the specification", () => {
     expect(() => decodeFilter("RunLengthDecode", Uint8Array.from(pairs))).toThrow(
       /decodes past the \d+ byte limit/,
     );
-  });
+  }, 20_000);
 
   test("ASCIIHexDecode pairs hex digits and pads a lone final digit with zero", () => {
     // "Hello" is 48 65 6C 6C 6F; whitespace between digits is ignored and

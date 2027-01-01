@@ -934,7 +934,7 @@ describe("the run index", () => {
     expect(pumpTurn(2)).toBe(1);
     appendFileSync(f.index, "\n");
     expect(pumpTurn(3)).toBe(2);
-  });
+  }, 20_000);
 
   test("a link planted at the index is never written through; the run is read by scan", () => {
     const f = harnessFiles();

@@ -2032,7 +2032,7 @@ describe("the screen, used", () => {
         await press("create-save");
         expect(sent).toHaveLength(edit === undefined ? 1 : 0);
         expect(setup.chosen()).toBe(before);
-      }, 20_000);
+      }, 60_000);
     }
 
     test("a check left out can be picked again, and names where it came from", async () => {

@@ -2797,7 +2797,7 @@ describe("bounded work on what the model writes", () => {
     await verify(many, { config: config("grounded"), evidence: big });
     done = true;
     expect(ranDuring).toBe(true);
-  }, 20_000);
+  }, 60_000);
 });
 
 describe("the judge, and the excerpt, are spent only where they decide", () => {

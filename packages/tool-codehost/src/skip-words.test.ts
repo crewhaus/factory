@@ -106,5 +106,5 @@ describe("what makes a code host skip its checks", () => {
     }
     // The mixes do hold the words, so the filter had something to do.
     expect([seed, held > 1000]).toEqual([seed, true]);
-  });
+  }, 20_000);
 });

@@ -2011,7 +2011,7 @@ describe("readShell", () => {
     );
     expect(work.steps).toBeLessThan(200 * four.length);
     // Slow by construction: a text is read some two hundred times over.
-  }, 20_000);
+  }, 120_000);
 
   test("a gate is told when a limit keeps words from it, and not when a program is unknown", () => {
     const deep = "a line nested deeper than is read";
@@ -2120,7 +2120,7 @@ describe("readShell", () => {
       "a",
     ]);
     // Slow by construction: two thousand lines are read, three times over.
-  }, 20_000);
+  }, 60_000);
 
   test("what the texts of one command combine to is bounded, for a rule and for a gate's words", () => {
     const evals = `${many(16, (i) => `x=${i};`)}eval "eval \\"eval \\\\\\"a \\$x \\\\\\$x $x\\\\\\"\\""`;

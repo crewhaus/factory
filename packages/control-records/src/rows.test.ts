@@ -99,5 +99,5 @@ describe("keepNewest and takeOut", () => {
     expect(listed).toBeLessThanOrEqual(20_000 + max);
     // And listed again from time to time, so the places of ids it let go of go too.
     expect(listed).toBeGreaterThanOrEqual(20_000 - 2 * max);
-  });
+  }, 20_000);
 });

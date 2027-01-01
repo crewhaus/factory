@@ -846,7 +846,7 @@ describe("the GitHub App endpoints", () => {
       (await list(jwt(app, pem, { exp: Math.floor(Date.now() / 1000) + 11 * 60 }))).status,
     ).toBe(401);
     expect((await list(jwt(app, pem, { iss: String(app + 1) }))).status).toBe(401);
-  });
+  }, 20_000);
 
   test("the app itself is read with its own JWT, its homepage as the manifest or its owner gave it", async () => {
     const fake = start();

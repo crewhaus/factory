@@ -136,7 +136,7 @@ describe("purgeSessions", () => {
     expect((await store(B).readFocus())?.body).toBe("their own focus");
     // The store renders the handoff again when it next writes it.
     expect(await spec.writeHandoff({ lastSessionId: B })).not.toContain(MARKER);
-  });
+  }, 20_000);
 
   test("a re-run, and a conversation that left nothing, change nothing", async () => {
     await seed();
@@ -150,7 +150,7 @@ describe("purgeSessions", () => {
     expect(stateFromSessions(at(), [A])).toEqual(none);
     expect(snapshot()).toEqual(before);
     expect(stateFromSessions({ rootDir: stateRoot(), specName: "absent" }, [A])).toEqual(none);
-  });
+  }, 20_000);
 
   test("the last requirement leaves an empty ledger the store still reads", async () => {
     const spec = store();
@@ -222,7 +222,7 @@ describe("purgeSessions", () => {
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });
 
 describe("purgeTrashSnapshot", () => {

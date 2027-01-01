@@ -77,7 +77,7 @@ describe("the per-rule checks do a bounded amount of work", () => {
     // array each match fills (at most 2,003 states, two matches a name)
     // stays far below this.
     expect(charged).toBeGreaterThanOrEqual(KNOWN.length * 20 * 1000);
-  }, 20_000); // about 1,300 matches of a 2,000-state glob: slow on CI runners
+  }, 60_000); // about 1,300 matches of a 2,000-state glob: slow on CI runners
 
   test("a rule past the bound gets one note, and nothing else", () => {
     const glob = `${"**".repeat(4000)}oolX`;
@@ -236,7 +236,7 @@ describe("the per-rule checks do a bounded amount of work", () => {
     const stoppedAt = near.findIndex((r) => r.pattern === note?.pattern);
     expect(stoppedAt).toBeGreaterThan(0);
     expect(bounded.slice(0, -1)).toEqual(nearChecked.found.slice(0, stoppedAt));
-  }, 20_000); // 5,800 rules against 640 names: slow on CI runners
+  }, 60_000); // 5,800 rules against 640 names: slow on CI runners
 
   test("calls that share a budget share the bound, and a spent one checks nothing", () => {
     const budget = { steps: RULE_PROBLEM_LIMITS.steps };

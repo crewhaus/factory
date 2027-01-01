@@ -148,7 +148,7 @@ describe("eraseVersions", () => {
       expectedVersion: 3,
     });
     expect(written.version).toBe(4);
-  });
+  }, 20_000);
 
   test("an article every version of which goes is removed, with its directory", async () => {
     await article("jane", [

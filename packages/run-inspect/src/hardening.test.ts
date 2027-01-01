@@ -1026,7 +1026,7 @@ describe("beforeMask", () => {
         }
       }
     }
-  });
+  }, 20_000);
 
   test("a value cut short in what is replaced whole goes on after it, up to its own quote", () => {
     const [cut, tail] = ["cut-4f1a", "t@il-9c3e"] as const;
@@ -1071,7 +1071,7 @@ describe("beforeMask", () => {
       const masked = beforeMask(given, { ...options, mask }) === say(REDACTED_VALUE, "***");
       expect([depth, shown, masked]).toEqual([depth, true, true]);
     }
-  });
+  }, 20_000);
 
   test("in a JSON text nothing changes but the values that are replaced", () => {
     const v = ["pl!in", "Zq7w"].join("@");

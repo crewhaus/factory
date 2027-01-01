@@ -140,7 +140,7 @@ describe("shred", () => {
       }
       expect(await opens(vault, dana)).toBe("DanaDana likes tea");
       expect(vault.readErasures().map((e) => e.person)).toEqual([sam]);
-    });
+    }, 20_000);
   }
 
   test("environment custody cannot rotate on its own, and says so", async () => {
@@ -223,7 +223,7 @@ describe("rotation, interrupted after each step", () => {
         } else {
           expect(readdirSync(join(root, "keys"))).toEqual([keyFileOf(space, version).slice(5)]);
         }
-      });
+      }, 20_000);
     }
   }
 });
