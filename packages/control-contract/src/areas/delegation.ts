@@ -57,6 +57,8 @@ export const LIVE_RULE_STATES = deepFreeze(["enabled", "revised", "resumed"] as 
 /** Why a rule stopped applying until an owner resumes it. */
 export const SUSPEND_REASONS = deepFreeze([
   "paused-by-member",
+  // A change it made is being rolled back.
+  "rollback-pending",
   "rolled-back",
   "rollback-failed",
   "owner-authority-changed",
@@ -85,6 +87,10 @@ export const DELEGATION_LOG_EVENTS = deepFreeze([
   "outcome-unknown",
   "watch-started",
   "kept",
+  // The rollback is under way and not finished: the watch stays open.
+  "rollback-pending",
+  // Its last step is being taken: from here on nobody keeps the change.
+  "rollback-merging",
   "rolled-back",
   "rollback-failed",
   "superseded-by-person",
@@ -688,7 +694,8 @@ export const DELEGATION_MODULE = {
         enabled: [...LIVE_ONWARD],
         revised: [...LIVE_ONWARD],
         resumed: [...LIVE_ONWARD],
-        suspended: ["resumed", "revoked", "expired", "exhausted"],
+        // To itself: a rollback that ends says how as the reason.
+        suspended: ["suspended", "resumed", "revoked", "expired", "exhausted"],
         revoked: [],
         expired: [],
         exhausted: [],

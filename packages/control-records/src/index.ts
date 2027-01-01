@@ -365,10 +365,13 @@ export {
   delegationRuleOf,
   delegationsLedger,
   isDelegationTerms,
+  endedWatches,
   openClaims,
+  pauseOfEnd,
   readDelegationLog,
   readDelegations,
   refusingGateOf,
+  rollbackPauseOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";

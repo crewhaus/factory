@@ -34,6 +34,7 @@ export {
   mergeRecordsOf,
   mergeRevisionOf,
   mergeViewOf,
+  mergesUntilOf,
   type WorkMergeFacts,
   raiseMergeDecisions,
 } from "./merges";

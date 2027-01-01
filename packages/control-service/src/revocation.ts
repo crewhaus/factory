@@ -9,6 +9,7 @@
  * | a queued run whose creator no longer holds `h.run.submit` there (through the token and the sign-in session it names, when it names them) | cancelled through the run's own claim, `reason: "authority-revoked"`; a run already claimed is reported `already-started`, or, when asked to, stopped |
  * | an accepted command nobody is carrying out, whose re-check now refuses it | `accepted → rejected`, `forbidden`, "the access it was submitted with was removed" |
  * | an approval the principal granted and nobody used, which they may no longer decide | superseded `decider-revoked`, and asked again |
+ * | a merge or a rollout the principal granted and nothing carried out yet, which they may no longer decide | superseded `decider-revoked`, and asked again at the same revision |
  * | a run the principal asked for or last resumed that is running, and that they may no longer run there (the same check, over the token and session they did it through) | listed `still-running`, or, when asked to, stopped; one that was to be stopped and was not is `not-stopped`, saying why |
  * | a standing rule the principal made | listed for review, never removed |
  *
@@ -39,8 +40,8 @@
  * everything, whatever changed since. A list of harnesses that cannot be read is not an
  * empty one: the pass throws, and holds its place the same way.
  *
- * The catch-up's full pass leaves the queued runs and the commands of somebody this Home's
- * records never held: another Home over the same harness let them in, and settles its own.
+ * The catch-up's full pass leaves the queued runs, the commands and the granted merges and
+ * rollouts of somebody this Home's records never held: another Home over the same harness let them in, and settles its own.
  *
  * A harness whose folder is not there is named as one that could not be looked at, and holds
  * nothing back: it may be gone for good. What waits there is asked about again once it is
@@ -64,6 +65,7 @@ import {
 } from "@crewhaus/access-control";
 import {
   type CommandReceipt,
+  type DecisionClass,
   OPERATIONS,
   type Qualifier,
   type ReceiptEffect,
@@ -73,10 +75,13 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import {
+  type ActionDecisionRow,
   type ApproverRead,
   type Ledger,
+  actionDecisionState,
   foldStanding,
   foldStates,
+  readActionDecisions,
   runsLedger,
 } from "@crewhaus/control-records";
 import { readHarnessEnvFiles, removeApiRunInput } from "@crewhaus/harness-supervisor";
@@ -89,7 +94,9 @@ import {
   foldReadOnly,
 } from "@crewhaus/session-store";
 import { ensureDirContained, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
+import { decisionClassOf } from "./agreement";
 import { type CommandsInternals, receiptOf, settledRow } from "./commands";
+import { reask } from "./delegations";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { homeAuthorizeActor } from "./queued-authority";
 import { isJobReceipt } from "./recover";
@@ -457,18 +464,22 @@ function unusedGrantsOf(dir: string): PendingApproval[] | { readonly reason: str
   );
 }
 
-/** Whether a decider may still decide a record by a harness's approvers, as read. */
+/** Whether a decider may still decide at a class, by a harness's approvers as read. */
 function mayStillDecide(
   read: ApproverRead | undefined,
-  record: PendingApproval,
+  decider: string | undefined,
+  needed: DecisionClass,
   now: number,
 ): boolean {
   if (read === undefined || read.state === "absent") return true;
   if (read.state !== "present") return true;
-  const decider = record.decidedByPrincipal;
   if (decider === undefined || !isId("prn", decider)) return true;
-  return memberMayDecide(read.projection, decider, record.requiredClass ?? "operator", now);
+  return memberMayDecide(read.projection, decider, needed, now);
 }
+
+/** Whether a merge or a rollout is granted, within its time, and not carried out. */
+const isUnusedGrant = (row: ActionDecisionRow, now: number): boolean =>
+  row.consumedAt === undefined && actionDecisionState(row, now) === "granted";
 
 function readWatermark(hangarRoot: string): number | undefined {
   const read = openForReadSync(hangarRoot, SWEPT_FILE, { maxBytes: 4096 });
@@ -542,6 +553,7 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
       readonly queued: (harness: RevocationHarness, row: RunRow) => Promise<void>;
       readonly command: (ledger: Ledger, receipt: CommandReceipt) => Promise<void>;
       readonly grant: (harness: RevocationHarness, record: PendingApproval) => Promise<void>;
+      readonly decision: (harness: RevocationHarness, row: ActionDecisionRow) => Promise<void>;
       readonly running: (harness: RevocationHarness, runId: string) => Promise<void>;
       readonly rule: (harness: RevocationHarness, rule: string) => void;
       /** `runs`: which of its running runs the change reaches could not be told. */
@@ -650,7 +662,20 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
       const approvers = approversOf(harness);
       for (const record of grants) {
         if (!reaches(reach, record.decidedByPrincipal)) continue;
-        if (!mayStillDecide(approvers, record, now)) await act.grant(harness, record);
+        const needed = record.requiredClass ?? "operator";
+        if (!mayStillDecide(approvers, record.decidedByPrincipal, needed, now)) {
+          await act.grant(harness, record);
+        }
+      }
+      const decisions = readActionDecisions(harness.dir);
+      if (decisions.state === "unreadable") left = true;
+      for (const row of decisions.state === "present" ? decisions.rows : []) {
+        const decider = row.decidedByPrincipal;
+        if (decider === undefined || !reaches(reach, decider) || leaves(decider)) continue;
+        if (!isUnusedGrant(row, now)) continue;
+        if (!mayStillDecide(approvers, decider, decisionClassOf(harness.dir, row), now)) {
+          await act.decision(harness, row);
+        }
       }
       if (reach.listed.size > 0) {
         const listing = deps.rules.list(harness.dir);
@@ -789,6 +814,21 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
           effects.push({ kind: "decision", ref: record.id, status: "failed" });
         }
       },
+      decision: async (harness, row) => {
+        const { id: ref } = row;
+        const now = deps.now();
+        const asked = await reask(harness.dir, row, "decider-revoked", row.subject.revision, now);
+        if (asked !== undefined) {
+          effects.push({ kind: "decision", ref, status: "done", observed: "asked again" });
+          return;
+        }
+        // Another writer moved it, or nothing could be written: one that still stands is come
+        // back to.
+        const after = readActionDecisions(harness.dir);
+        const rows = after.state === "present" ? after.rows : [];
+        if (after.state === "unreadable" || rows.some((r) => r.id === ref && isUnusedGrant(r, now)))
+          effects.push({ kind: "decision", ref, status: "failed" });
+      },
       running: async (harness, runId) => {
         if (options.stopRunning === true) return stop(harness, runId);
         const ref = runRefOf(harness.id, runId);
@@ -884,6 +924,9 @@ export function createRevocations(deps: RevocationsDeps): Revocations {
           counts.acceptedCommands += 1;
         },
         grant: async () => {
+          counts.unusedGrants += 1;
+        },
+        decision: async () => {
           counts.unusedGrants += 1;
         },
         running: async (harness, runId) => {

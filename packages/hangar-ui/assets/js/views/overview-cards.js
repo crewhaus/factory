@@ -91,6 +91,11 @@ export function operatingLimitsModel(delegations, budget, harness = "<harness>")
       lines.push({
         text: `${noun} delegated${until !== null ? ` until ${until}` : ""} (${uses} so far)`,
       });
+    } else if (rule.state === "suspended" && rule.suspendedReason === "rollback-pending") {
+      lines.push({
+        text: `Rule paused while a ${rule.action} is rolled back.`,
+        review: hrefHarness(harness, "setup", "delegations"),
+      });
     } else if (rule.state === "suspended" && rule.suspendedReason === "rolled-back") {
       lines.push({
         text: "Rule turned off after a rollback.",

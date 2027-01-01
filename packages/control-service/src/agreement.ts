@@ -3,7 +3,11 @@
  * record holds, copied there when the build was compiled. A saved spec is never lowered
  * here, so an edit allows nothing until a person activates it.
  */
-import { type OpenActionDecision, readDeployments } from "@crewhaus/control-records";
+import {
+  type ActionDecisionRow,
+  type OpenActionDecision,
+  readDeployments,
+} from "@crewhaus/control-records";
 import type { IrDecisionPolicy } from "@crewhaus/ir";
 import { levelFor } from "@crewhaus/permission-engine";
 import { agreementOfRecord } from "@crewhaus/permission-engine/authority";
@@ -68,4 +72,18 @@ export function shipDecisionClass(harnessDir: string): "maintainer" | "owner" {
   const active = activeAgreement(harnessDir);
   if (active.state !== "present") return "maintainer";
   return active.policy.raises?.ship === "owner" ? "owner" : "maintainer";
+}
+
+/**
+ * The class Home decides a decision at: a merge at the higher of its row's class and the one
+ * Home holds for the action itself (the agreement's ship class, maintainer at least), so a
+ * row's own class never lowers it; any other at its row's.
+ */
+export function decisionClassOf(
+  harnessDir: string,
+  row: Pick<ActionDecisionRow, "kind" | "requiredClass">,
+): DecisionClassName {
+  return row.kind === "merge"
+    ? higherClass(row.requiredClass, shipDecisionClass(harnessDir))
+    : row.requiredClass;
 }

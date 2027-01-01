@@ -143,6 +143,8 @@ export const ATTENTION_SENTENCES: Readonly<Record<string, (p: Params) => string>
         ? `, and ${gateWords(p["alsoGate"], p["alsoReason"], p["alsoBase"])}`
         : ""
     }.`,
+  "delegation-alert.rollback-pending": (p) =>
+    `The base's checks failed after the merge of pull request #${p["pr"] ?? "?"}. Its revert is open and merges once its checks pass.`,
   "delegation-alert.rolled-back": (p) =>
     `The base's checks failed after the merge of pull request #${p["pr"] ?? "?"}, so it was reverted. The merge rule is paused until its owner resumes it.`,
   "delegation-alert.rollback-failed": (p) =>

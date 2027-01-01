@@ -33,6 +33,7 @@ import { type DaemonCommandOptions, harnessIdOf, resolveHarness } from "./daemon
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import { jsonOut } from "./printable";
 import type { CliFamily } from "./verbs";
+import { approvedWords } from "./work-cmd";
 
 const COMMON = { harness: "value", json: "boolean" } as const;
 
@@ -133,6 +134,9 @@ function showLines(view: WorkspaceView): string[] {
     // Why a rule did not merge it, in the inbox's words, before a person does.
     ...(view.merge?.notMerged !== undefined
       ? [`  ${sentenceOf(mergeWhyText(view.merge.notMerged))}`]
+      : []),
+    ...(view.merge?.mergesUntil !== undefined
+      ? [`  ${approvedWords(view.merge.mergesUntil, Date.now())}`]
       : []),
   ];
   if (view.checks !== undefined) {

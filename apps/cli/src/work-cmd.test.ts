@@ -21,9 +21,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
 import {
+  casAppend,
+  decisionsLedger,
   readActionDecisions,
+  readConnectionBindings,
   readPage,
   runsLedger,
+  writeConnectionBindings,
   writeHarnessIdentity,
 } from "@crewhaus/control-records";
 import {
@@ -36,7 +40,7 @@ import type { ApiRunInput } from "@crewhaus/harness-supervisor";
 import { homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { NOT_ACTIVE_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
-import { plantHomeUrl } from "../../../packages/control-service/src/test-helpers";
+import { plantHomeUrl, plantProjection } from "../../../packages/control-service/src/test-helpers";
 // The package's own test set-up: a fake code host with a real git server half.
 import {
   type Bench,
@@ -48,6 +52,7 @@ import {
   TOKEN_VARIABLE,
   bench,
   bindActiveBuild,
+  connectApp,
   deployCeiling,
   plainGit,
 } from "../../../packages/tool-work/src/workspace/test-helpers";
@@ -305,6 +310,43 @@ describe("crewhaus work", () => {
     }
   }, 60_000); // a loopback host and real git children
 
+  test("an adoption through a bound connection with no credential names the setting, or why the build's can't be used", async () => {
+    const w = world();
+    const b: Bench = await bench(w.harness);
+    try {
+      const { hangarRoot } = await connectApp(b, "variable");
+      const read = readConnectionBindings(w.harness);
+      if (read.state !== "present") throw new Error(read.state);
+      const {
+        credentialRef: _ref,
+        apiOrigin: _origin,
+        ...binding
+      } = read.file.bindings["app"] as {
+        credentialRef?: unknown;
+        apiOrigin?: unknown;
+      };
+      const wrote = await writeConnectionBindings(
+        w.harness,
+        { set: "app", binding: binding as never },
+        { expectedRev: read.file.rev },
+      );
+      expect(wrote.ok).toBe(true);
+      const adopt = () =>
+        w.run(["adopt", "--from", `github-issue:${REPO}#1`], { CREWHAUS_HANGAR_ROOT: hangarRoot });
+      // No build wrote any bindings: its token is what is missing.
+      expect((await adopt()).lines[0]).toContain("set tool_config.codehost.token_env");
+      // Another build's file is there: that is why.
+      await bindActiveBuild(w.harness, b.bindings);
+      writeBindings(w.harness, { ...b.bindings, specHash: OTHER_SPEC_HASH });
+      const other = await adopt();
+      expect(other.exitCode).toBe(EXIT_FOR_ERROR.unavailable);
+      expect(other.lines[0]).toContain(NOT_ACTIVE_BINDINGS);
+      expect(b.fake.requests()).toEqual([]);
+    } finally {
+      await b.stop();
+    }
+  }, 60_000); // a loopback host and real git children
+
   test("every change refuses under an agent's tool, and writes nothing", async () => {
     const w = world();
     const wi = mintId("wi");
@@ -515,6 +557,65 @@ describe("crewhaus work publish", () => {
     ]);
   }, 60_000); // real git children and a loopback host
 
+  /** A published pull request with its merge decision raised. */
+  async function toMerge() {
+    const t = await delivering();
+    t.b.bindings = {
+      ...t.b.bindings,
+      repositories: [t.b.binding({ pullRequests: { draft: false } as never })],
+      specHash: SPEC_HASH,
+    };
+    writeBindings(t.harness, t.b.bindings);
+    await deployCeiling(t.harness, { ...MERGE_CEILING, heldOutChecks: [] });
+    const published = await t.b.publish(t.engine, t.wi);
+    if (!published.ok) throw new Error(published.message);
+    const head = (t.b.fake.pullOf(REPO, 1)?.["head"] as { sha: string }).sha;
+    t.b.fake.addCheckRun(REPO, head, { status: "completed", conclusion: "success" });
+    expect(await raiseMergeDecisions(t.harness)).toMatchObject({ raised: 1 });
+    const rows = () => {
+      const read = readActionDecisions(t.harness);
+      return read.state === "present" ? read.rows : [];
+    };
+    return { ...t, rows };
+  }
+
+  test("a merge the code host does not allow yet says until when it goes by itself", async () => {
+    const t = await toMerge();
+    t.b.fake.setMergeableState(REPO, 1, "blocked");
+    const out = await t.run(["merge", t.wi]);
+    expect(out.exitCode).toBe(EXIT_FOR_ERROR.conflict);
+    expect(out.lines[0]).toMatch(
+      /^work merge: Approved\. It merges by itself once the code host allows it, until .+, unless the harness is paused or disabled\. To stop it, close the pull request or pause the harness\.$/,
+    );
+    expect(t.rows().map((r) => r.state)).toEqual(["granted"]);
+  }, 60_000); // real git children and a loopback host
+
+  test("a merge the person may not decide, or whose approval is not valid any more, says which it is", async () => {
+    const t = await toMerge();
+    const [ana, owner] = [mintId("prn"), mintId("prn")];
+    const home = { accessRoot: t.hangarRoot };
+    const [row] = t.rows();
+    if (row === undefined) throw new Error("no decision");
+    await casAppend(decisionsLedger(t.harness), row.id, "pending", {
+      ...row,
+      state: "granted",
+      decision: "grant",
+      decidedAt: new Date().toISOString(),
+      decidedByPrincipal: ana,
+    } as never);
+    plantProjection(t.harness, owner, [{ principal: ana, decide: "maintainer" }], home);
+    const first = async () => (await t.run(["merge", t.wi])).lines[0];
+    expect(await first()).toBe(
+      "work merge: not merged: a maintainer or the owner of this harness may merge this",
+    );
+    expect(t.rows().map((r) => r.state)).toEqual(["granted"]);
+    plantProjection(t.harness, owner, [], home);
+    expect(await first()).toBe(
+      "work merge: not merged: whoever approved this may not decide it any more. It needs a new decision: a maintainer or the owner of this harness can merge it again",
+    );
+    expect(t.rows().map((r) => r.state)).toEqual(["superseded", "pending"]);
+  }, 60_000); // real git children and a loopback host
+
   test("a change no run judged is not published, and the next step is named", async () => {
     const t = await delivering();
     plainGit(join(t.harness, ".crewhaus/workspaces/app/wt", t.wi.slice(3, 13).toLowerCase()), [
@@ -598,7 +699,7 @@ describe("what work merge and work revert say", () => {
       effects: [{ kind: "work.revert", ref: `x/work/${wi}`, status: "failed", observed: "13" }],
     } as never);
     expect(line).toBe(
-      "work revert: revert pull request #13 was opened but couldn't merge; finish it on the code host",
+      "work revert: revert pull request #13 is open and not merged; once its checks pass, revert again or merge it on the code host",
     );
   });
 
@@ -614,9 +715,36 @@ describe("what work merge and work revert say", () => {
     expect(of("merge", "failed", "precondition_failed")).toContain(
       "the code host would not merge it",
     );
+    expect(of("merge", "failed", "precondition_failed")).toEndWith("It needs a new decision");
+    // An approval that is kept merges by itself for a while, and then waits for a person.
+    const until = Date.parse("2026-12-29T14:20:00.000Z");
+    const kept = (now: number) =>
+      mergeOutcomeLine(
+        "merge",
+        wi,
+        { state: "failed", outcome: { code: "precondition_failed", message: "refused" } } as never,
+        { mergesUntil: new Date(until).toISOString(), now },
+      );
+    const at = new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    expect(kept(until - 1)).toBe(
+      `work merge: Approved. It merges by itself once the code host allows it, until ${at}, unless the harness is paused or disabled. To stop it, close the pull request or pause the harness.`,
+    );
+    expect(kept(until)).toBe(
+      "work merge: Approved, but not merged in time. Merge it again when its checks have passed.",
+    );
     for (const state of ["unknown", "accepted", "running"]) {
       expect(of("merge", state)).toContain("has not confirmed it yet");
     }
+  });
+
+  test("a merge that is refused says why, where its effect does", () => {
+    const refused = { state: "failed", outcome: { code: "forbidden", message: "refused" } };
+    const said = (effects?: readonly unknown[]) =>
+      mergeOutcomeLine("merge", wi, { ...refused, ...(effects && { effects }) } as never);
+    expect(said([{ kind: "work.merge", status: "failed", note: "ask the owner" }])).toBe(
+      "work merge: not merged: ask the owner",
+    );
+    expect(said()).toContain("you may not do this on this harness");
   });
 
   test("a revert that conflicts and a pull request that is not merged are told apart", () => {

@@ -37,7 +37,9 @@ export type ControlPaths = {
   readonly digestKeyFile: string;
   /**
    * The key that names dedupe claims (a work source opened, a delivery applied), which hold
-   * no person's data: no erasure replaces it, so a claim made before one still holds after.
+   * no person's data, and a local person's vote on a protected deployment, by a digest of
+   * their user name. No erasure replaces it, so a claim or a vote made before one still holds
+   * after.
    */
   readonly dedupeKeyFile: string;
   readonly mutatingLeaseFile: string;

@@ -397,6 +397,9 @@ export const MERGE_COPY = Object.freeze({
   ready: "Ready to merge",
   needsDecision: "Needs your decision",
   readyDetail: "Its acceptance check passed for this exact commit.",
+  approved: (at) =>
+    `Approved. It merges by itself once the code host allows it, until ${at}, unless the harness is paused or disabled. To stop it, close the pull request or pause the harness.`,
+  approvedLate: "Approved, but not merged in time. Merge it again when its checks have passed.",
   merge: "Merge…",
   mergeAnyway: "Merge anyway…",
   revert: "Revert…",
@@ -405,11 +408,12 @@ export const MERGE_COPY = Object.freeze({
   reverted: "Reverted.",
   unconfirmed: "GitHub hasn't confirmed it yet. Home checks before anything is tried again.",
   changed: "The pull request changed after this was asked. The new commit gets its own decision.",
-  hostRefused: "GitHub wouldn't merge it: its branch rules or checks aren't met.",
+  hostRefused:
+    "GitHub wouldn't merge it: its branch rules or checks aren't met. It needs a new decision.",
   revertConflict: "This can't be undone cleanly from here. A person finishes it on GitHub.",
   revertNotMerged: "Not reverted: GitHub doesn't show this pull request merged into its base.",
   revertOpened: (pr) =>
-    `Revert pull request #${pr} was opened but couldn't merge. Finish it on GitHub.`,
+    `Revert pull request #${pr} is open and not merged. Once its checks pass, revert again or merge it on GitHub.`,
   notAllowed: "You may not do this here.",
   notMerged: (message) => `Not merged: ${message ?? "something went wrong."}`,
   notReverted: (message) => `Not reverted: ${message ?? "something went wrong."}`,
@@ -428,7 +432,7 @@ function pullUrlOf(itemPullUrl, pr) {
  * not confirmed yet, the pull request changed, GitHub refused, a revert pull request
  * left open, or the reason the act itself gave. `null` when it succeeded. Pure.
  */
-export function mergeAnswerWords(op, done, itemPullUrl = null) {
+export function mergeAnswerWords(op, done, itemPullUrl = null, now = Date.now()) {
   const revert = op === "work.revert";
   if (done?.ok !== true) {
     const message = typeof done?.error?.message === "string" ? done.error.message : undefined;
@@ -450,7 +454,13 @@ export function mergeAnswerWords(op, done, itemPullUrl = null) {
     };
   }
   const code = receipt?.outcome?.code;
-  if (code === "forbidden") return { text: MERGE_COPY.notAllowed };
+  // What the effect that was not carried out says, else the outcome's own sentence.
+  const undone = effects.find((e) => e?.kind === op && e?.status === "failed");
+  if (code === "forbidden") {
+    return typeof undone?.note === "string" && !revert
+      ? { text: MERGE_COPY.notMerged(undone.note) }
+      : { text: MERGE_COPY.notAllowed };
+  }
   if (code === "conflict") {
     if (!revert) return { text: MERGE_COPY.changed };
     // A revert that was tried names itself among the effects; without one there was no merge to undo.
@@ -458,10 +468,10 @@ export function mergeAnswerWords(op, done, itemPullUrl = null) {
     return { text: tried ? MERGE_COPY.revertConflict : MERGE_COPY.revertNotMerged };
   }
   if (code === "precondition_failed") {
-    return { text: revert ? MERGE_COPY.notReverted() : MERGE_COPY.hostRefused };
+    if (revert) return { text: MERGE_COPY.notReverted() };
+    // While its approval is kept, the answer says until when it merges by itself.
+    return { text: approvedWords(done.body?.mergesUntil, now) ?? MERGE_COPY.hostRefused };
   }
-  // What the effect that was not carried out says, else the outcome's own sentence.
-  const undone = effects.find((e) => e?.kind === op && e?.status === "failed");
   const why = [undone?.note, receipt?.outcome?.message].find((said) => typeof said === "string");
   return { text: revert ? MERGE_COPY.notReverted(why) : MERGE_COPY.notMerged(why) };
 }
@@ -472,6 +482,21 @@ export function mergeTwin(wi, hrn) {
 }
 export function revertTwin(wi, hrn) {
   return `crewhaus work revert ${wi} --harness ${hrn}`;
+}
+
+/** The time of day a merge goes by itself until, as a reader sees it; `null` once that is past. */
+function goesUntilWord(iso, now) {
+  const ms = Date.parse(String(iso ?? ""));
+  return now < ms
+    ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : null;
+}
+
+/** What an approved merge that waits for the code host does from here; `null` for any other. */
+function approvedWords(iso, now) {
+  if (!Number.isFinite(Date.parse(String(iso ?? "")))) return null;
+  const at = goesUntilWord(iso, now);
+  return at !== null ? MERGE_COPY.approved(at) : MERGE_COPY.approvedLate;
 }
 
 /** A time as a person reads it, in their own zone; `null` for one that is not a time. */
@@ -485,9 +510,10 @@ function whenWord(iso) {
 /**
  * What became of the item's pull request's merge, as words and the buttons it offers:
  * ready (with why a rule did not merge it yet), merged by a rule (and watched) or by a
- * person, reverted, or a revert that could not merge. `null` when there is none to show.
+ * person, being reverted, reverted, or a revert that could not merge. `null` when there is
+ * none to show.
  */
-export function mergeModel(workspace, item, can, hrn) {
+export function mergeModel(workspace, item, can, hrn, now = Date.now()) {
   const merge = workspace?.merge;
   if (merge === null || typeof merge !== "object") return null;
   const wi = String(item?.id ?? workspace?.work ?? "");
@@ -505,7 +531,7 @@ export function mergeModel(workspace, item, can, hrn) {
         twin: revertTwin(wi, hrn),
         confirm: {
           title: "Revert this merge",
-          lead: `This opens a pull request that undoes the merge, and merges it into ${base} once its checks pass.`,
+          lead: `This opens a pull request that undoes the merge, and merges it into ${base} if its checks have passed. If they haven't, revert again once they do.`,
           action: "Revert",
         },
       }
@@ -524,10 +550,19 @@ export function mergeModel(workspace, item, can, hrn) {
     const unchecked =
       checked || notMerged?.ran === true ? "" : "Home did not run its own checks on it. ";
     const commit = checked ? "at the commit that was checked" : "at exactly this commit";
+    // What a yes does when the code host does not allow the merge yet.
+    const approved = approvedWords(merge.mergesUntil, now);
+    const at = goesUntilWord(merge.mergesUntil, now);
+    const later =
+      approved === null
+        ? " If the code host doesn't allow it yet, it merges by itself once it does, for up to two hours, unless the harness is paused or disabled."
+        : at !== null
+          ? ` If the code host doesn't allow it yet, it merges by itself once it does, until ${at}, unless the harness is paused or disabled.`
+          : "";
     return {
       word: failed ? MERGE_COPY.needsDecision : MERGE_COPY.ready,
       tone: failed ? "warn" : "info",
-      detail: failed ? `Not merged automatically: ${why}.` : MERGE_COPY.readyDetail,
+      detail: failed ? `Not merged automatically: ${why}.` : (approved ?? MERGE_COPY.readyDetail),
       action: may
         ? {
             label: failed ? MERGE_COPY.mergeAnyway : MERGE_COPY.merge,
@@ -536,18 +571,28 @@ export function mergeModel(workspace, item, can, hrn) {
             confirm: notCovered
               ? {
                   title: "Merge this pull request yourself",
-                  lead: `The merge rule doesn't cover it: ${mergeReasonWords(notMerged)}. ${unchecked}Merging now merges it into ${base}, ${commit}.`,
+                  lead: `The merge rule doesn't cover it: ${mergeReasonWords(notMerged)}. ${unchecked}Merging now merges it into ${base}, ${commit}.${later}`,
                   action: "Merge anyway",
                 }
               : {
                   title: failed ? "Merge without a passing check" : "Merge this pull request",
                   lead: failed
-                    ? `A check did not pass: ${why}. ${unchecked}Merging now merges it into ${base} anyway, ${commit}.`
-                    : `This merges it into ${base}, at exactly this commit.`,
+                    ? `A check did not pass: ${why}. ${unchecked}Merging now merges it into ${base} anyway, ${commit}.${later}`
+                    : `This merges it into ${base}, at exactly this commit.${later}`,
                   action: failed ? "Merge anyway" : "Merge",
                 },
           }
         : null,
+      pullUrl,
+    };
+  }
+  // A rule's revert that waits for its own checks: open, and nothing here to press.
+  if (merge.state === "merged" && merge.watch === "rolling-back") {
+    return {
+      word: "Reverting",
+      tone: "warn",
+      detail: `The base's checks failed after the merge. Its revert${revertedPr !== null ? ` (PR #${revertedPr})` : ""} is open and merges once its checks pass.`,
+      action: null,
       pullUrl,
     };
   }

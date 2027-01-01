@@ -8,7 +8,7 @@ import { actionDecisionState, readActionDecisions } from "@crewhaus/control-reco
  * merged pull request this harness opened. Both act on the code host through the publish
  * engine's own credential; neither is an agent tool.
  */
-import { mergeItemOf } from "@crewhaus/control-service";
+import { mergeItemOf, mergesUntilOf } from "@crewhaus/control-service";
 import { namedFromInside } from "@crewhaus/harness-supervisor";
 import { noActiveBindings } from "@crewhaus/tool-work/workspace";
 import type { V1Handler } from "./context";
@@ -22,6 +22,12 @@ import { humanOnly, locate } from "./work-shared";
 function mergedOf(effects: readonly { kind: string; status: string; observed?: string }[] = []) {
   const done = effects.find((e) => e.kind === "work.merge" && e.status === "done");
   return done?.observed !== undefined ? { mergeSha: done.observed } : {};
+}
+
+/** Until when Home merges it by itself, while the merge waits for the code host and its approval is kept. */
+function waitsOf(dir: string, decision: string, now: number) {
+  const mergesUntil = mergesUntilOf(dir, decision, now);
+  return mergesUntil !== undefined ? { mergesUntil } : {};
 }
 
 /** Why an item has no pull request to act on: Home's bindings are another build's, or it has none. */
@@ -66,7 +72,11 @@ const merge: V1Handler = async (ctx) => {
     if (replay !== undefined) {
       return acceptedAnswer(
         replay,
-        { pr: item.pr, ...mergedOf(replay.receipt.effects as never) },
+        {
+          pr: item.pr,
+          ...mergedOf(replay.receipt.effects as never),
+          ...waitsOf(found.dir, row.id, now),
+        },
         found.dir,
       );
     }
@@ -113,7 +123,11 @@ const merge: V1Handler = async (ctx) => {
   const submitted = await submitCommand(ctx, command);
   return acceptedAnswer(
     submitted,
-    { pr: item.pr, ...mergedOf(submitted.receipt.effects as never) },
+    {
+      pr: item.pr,
+      ...mergedOf(submitted.receipt.effects as never),
+      ...waitsOf(found.dir, row.id, ctx.deps.now()),
+    },
     found.dir,
   );
 };

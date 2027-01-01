@@ -247,7 +247,7 @@ async function approve(
         return { settle: rejected("unavailable"), value: { reason: opened.reason } };
       }
       const vote = await recordQuorumVote(dir, opened.row.id, {
-        principal: await control.decisions.storedActorOf(dir, actor),
+        principal: await control.decisions.voterOf(dir, actor),
         display,
         choice,
         now,

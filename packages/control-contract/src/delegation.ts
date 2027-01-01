@@ -192,6 +192,7 @@ export const DELEGATION_LOG_REASONS = deepFreeze([
     "not-measured",
     "kept-by-member",
     "effect-failed",
+    "already-tried",
     "rule-revoked",
     "revision-changed",
     "paused",

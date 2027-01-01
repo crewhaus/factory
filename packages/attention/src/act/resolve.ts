@@ -234,7 +234,7 @@ function planQuorum(request: ResolveItemRequest, deps: ActDeps): ActPlan {
   return {
     ok: true,
     async run(cmd) {
-      const principal = await deps.decisions.storedActorOf(dir, actor);
+      const principal = await deps.decisions.voterOf(dir, actor);
       const answer = await recordQuorumVote(dir, dec, {
         principal,
         display: deps.displayOf?.(actor) ?? principal,

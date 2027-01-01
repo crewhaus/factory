@@ -154,7 +154,9 @@ export async function ensureDigestKey(
  * hold. A root with no key is left without one.
  *
  * First consumer: the person erasure, which rotates a harness's key and its session root's
- * approvals key, so a person's stored digests join nothing written after it.
+ * approvals key, so a person's stored digests join nothing written after it, except a local
+ * person's vote on a protected deployment, which is named under the dedupe key so that it is
+ * counted once.
  */
 export async function rotateDigestKey(
   root: string,

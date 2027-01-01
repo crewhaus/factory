@@ -110,6 +110,7 @@ export const workMergeView = z
       .passthrough()
       .optional(),
     decision: z.string().optional(),
+    mergesUntil: timestamp.optional(),
     base: z.string().optional(),
   })
   .passthrough();
@@ -151,6 +152,7 @@ export const workMergeAnswer = z
     receipt: commandReceipt,
     pr: z.number().int().positive().optional(),
     mergeSha: z.string().optional(),
+    mergesUntil: timestamp.optional(),
     problem: z.string().optional(),
   })
   .passthrough();

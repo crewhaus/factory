@@ -996,7 +996,7 @@ describe("the area module", () => {
   test("closed vocabularies and key sets", () => {
     expect([...RECEIPT_AUTHORITY_KINDS]).toEqual(["delegation", "assistant-rule"]);
     expect([...DELEGATION_ACTIONS]).toEqual(["merge", "rollout", "adopt", "assistant"]);
-    expect([...SUSPEND_REASONS]).toHaveLength(8);
+    expect([...SUSPEND_REASONS]).toHaveLength(9);
     expect([...GATE_REASONS]).toEqual([
       "checks_failed",
       "checks_missing",
@@ -1023,6 +1023,8 @@ describe("the area module", () => {
       "outcome-unknown",
       "watch-started",
       "kept",
+      "rollback-pending",
+      "rollback-merging",
       "rolled-back",
       "rollback-failed",
       "superseded-by-person",
@@ -1032,6 +1034,8 @@ describe("the area module", () => {
     expect(DELEGATION_LOG_KEYS).toContain("appliedBy");
     expect(DELEGATION_LOG_REASONS).toContain("rollback_unavailable");
     expect(DELEGATION_LOG_REASONS).toContain("not-dispatched");
+    expect(DELEGATION_LOG_REASONS).toContain("already-tried");
+    expect(SUSPEND_REASONS).toContain("rollback-pending");
     expect(DELEGATION_LOG_REASONS).toContain("decision-missing");
     expect(SYSTEM_SUPERSEDE_REASONS).toEqual(expect.arrayContaining(["rule-revoked", "paused"]));
     expect(DELEGATION_MODULE.commandKinds.map((k) => k.id).sort()).toEqual(

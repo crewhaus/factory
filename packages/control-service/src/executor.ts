@@ -282,6 +282,22 @@ export type DelegatedActionScope = {
 };
 
 /**
+ * A rollback under way, as the application log holds it: the pull request that undoes the
+ * action, the commit it was opened at, and when it is given up on (epoch ms).
+ */
+export type PendingRollback = {
+  readonly pr: number;
+  readonly headSha: string;
+  readonly until: number;
+};
+
+/**
+ * What a rollback under way reads as: done, ready for its last step, failed (a person takes it
+ * from here), or not settled yet, which is also the answer when it can't be read.
+ */
+export type RollbackState = "done" | "ready" | "failed" | "wait";
+
+/**
  * An action a delegation rule may cover: the decision kind it resolves, the gates it
  * requires (never droppable, never read from a rule's terms), how it narrows to a scope,
  * how it undoes itself and what it watches afterwards, and the two command kinds that act
@@ -325,6 +341,15 @@ export type DelegatedAction = {
   ): Promise<string | undefined>;
   /** What a watch's signals say on one read. A signal with no data is `unknown`. */
   signals(watch: Watch, ctx: DelegatedActionContext): Promise<SignalReading>;
+  /**
+   * What a rollback under way reads as now. An action without this one finishes its rollback in
+   * the command that starts it.
+   */
+  rollbackState?(
+    watch: Watch,
+    pending: PendingRollback,
+    ctx: DelegatedActionContext,
+  ): Promise<RollbackState>;
   /** The signals a watch reads. */
   readonly signalIds: readonly SignalId[];
   /**

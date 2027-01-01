@@ -484,6 +484,9 @@ describe("a pull request's merge", () => {
   const item = { id: WI, state: "open" };
   const can = { "h.run.submit": true };
   const merged = (merge: Record<string, unknown>) => workspace({ merge });
+  /** What a yes does when the code host does not allow the merge yet. */
+  const LATER =
+    " If the code host doesn't allow it yet, it merges by itself once it does, for up to two hours, unless the harness is paused or disabled.";
 
   test("ready: merged by a person from here, with the command that does it; why a rule did not, in words", () => {
     const ready = mergeModel(
@@ -503,7 +506,9 @@ describe("a pull request's merge", () => {
     expect(clean).toMatchObject({ word: "Ready to merge", action: { label: "Merge…" } });
     // No record says that Home's own checks ran on it, so nothing here says that it was checked.
     expect(clean?.detail).toBe("Its acceptance check passed for this exact commit.");
-    expect(clean?.action?.confirm?.lead).toBe("This merges it into main, at exactly this commit.");
+    expect(clean?.action?.confirm?.lead).toBe(
+      `This merges it into main, at exactly this commit.${LATER}`,
+    );
     expect(mergeModel(merged({ state: "ready" }), item, {}, HRN)?.action).toBeNull();
   });
 
@@ -525,12 +530,12 @@ describe("a pull request's merge", () => {
       const action = "Merge anyway";
       expect(dialog({ gate: "scope", reason })).toEqual({
         title,
-        lead: `The merge rule doesn't cover it: ${words}. Home did not run its own checks on it. Merging now merges it into main, at exactly this commit.`,
+        lead: `The merge rule doesn't cover it: ${words}. Home did not run its own checks on it. Merging now merges it into main, at exactly this commit.${LATER}`,
         action,
       });
       expect(dialog({ gate: "scope", reason, checked: true })).toEqual({
         title,
-        lead: `The merge rule doesn't cover it: ${words}. Merging now merges it into main, at the commit that was checked.`,
+        lead: `The merge rule doesn't cover it: ${words}. Merging now merges it into main, at the commit that was checked.${LATER}`,
         action,
       });
     }
@@ -544,11 +549,11 @@ describe("a pull request's merge", () => {
       expect(dialog(other)?.title).toBe("Merge without a passing check");
       expect(dialog(other)?.lead).toStartWith("A check did not pass: ");
       expect(dialog(other)?.lead).toEndWith(
-        ". Home did not run its own checks on it. Merging now merges it into main anyway, at exactly this commit.",
+        `. Home did not run its own checks on it. Merging now merges it into main anyway, at exactly this commit.${LATER}`,
       );
       const ran = dialog({ ...other, checked: true })?.lead;
       expect(ran).toEndWith(
-        ". Merging now merges it into main anyway, at the commit that was checked.",
+        `. Merging now merges it into main anyway, at the commit that was checked.${LATER}`,
       );
       expect(ran).not.toContain("did not run");
     }
@@ -565,7 +570,7 @@ describe("a pull request's merge", () => {
       },
     ]) {
       const lead = dialog(said)?.lead;
-      expect(lead).toEndWith("at exactly this commit.");
+      expect(lead).toEndWith(`at exactly this commit.${LATER}`);
       expect(lead).not.toContain("did not run");
       expect(lead).not.toContain("checked");
     }
@@ -578,7 +583,7 @@ describe("a pull request's merge", () => {
       }),
     ).toEqual({
       title: "Merge without a passing check",
-      lead: "A check did not pass: the held-out checks did not pass (checks failed), and the change is outside the rule's limits (it is too large). Merging now merges it into main anyway, at exactly this commit.",
+      lead: `A check did not pass: the held-out checks did not pass (checks failed), and the change is outside the rule's limits (it is too large). Merging now merges it into main anyway, at exactly this commit.${LATER}`,
       action: "Merge anyway",
     });
     expect(dialog({ gate: "scope", reason: "over_limit", earlierBase: true })?.lead).toStartWith(
@@ -629,6 +634,43 @@ describe("a pull request's merge", () => {
     expect(mergeModel(workspace(), item, can, HRN)).toBeNull();
   });
 
+  const clock = (ms: number) =>
+    new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  test("an approved merge says until when it goes by itself and how to stop it; then that it waits", () => {
+    const until = Date.parse("2026-12-29T14:20:00.000Z");
+    const merge = { state: "ready", mergesUntil: new Date(until).toISOString() };
+    const at = (now: number) => mergeModel(merged(merge), item, can, HRN, now);
+    const before = at(until - 1);
+    expect([before?.word, before?.detail]).toEqual([
+      "Ready to merge",
+      `Approved. It merges by itself once the code host allows it, until ${clock(until)}, unless the harness is paused or disabled. To stop it, close the pull request or pause the harness.`,
+    ]);
+    expect(before?.action?.confirm?.lead).toEndWith(
+      `If the code host doesn't allow it yet, it merges by itself once it does, until ${clock(until)}, unless the harness is paused or disabled.`,
+    );
+    const after = at(until);
+    expect(after?.detail).toBe(
+      "Approved, but not merged in time. Merge it again when its checks have passed.",
+    );
+    expect(after?.action?.op).toBe("work.merge");
+    expect(after?.action?.confirm?.lead).toEndWith("at exactly this commit.");
+  });
+
+  test("a rule's revert that waits for its checks reads as reverting, never as reverted", () => {
+    const model = mergeModel(
+      merged({ state: "merged", by: "rule", watch: "rolling-back", revertPr: 13 }),
+      item,
+      can,
+      HRN,
+    );
+    expect(model).toMatchObject({ word: "Reverting", tone: "warn", action: null });
+    expect(model?.detail).toBe(
+      "The base's checks failed after the merge. Its revert (PR #13) is open and merges once its checks pass.",
+    );
+    expect(JSON.stringify(model)).not.toContain("Reverted");
+  });
+
   test("a person's revert that already merged reads as reverted, with nothing left to press", () => {
     const model = mergeModel(
       merged({ state: "merged", by: "person", revertPr: 12 }),
@@ -658,7 +700,31 @@ describe("a pull request's merge", () => {
         "work.merge",
         answer({ state: "failed", outcome: { code: "precondition_failed" } }),
       )?.text,
-    ).toBe("GitHub wouldn't merge it: its branch rules or checks aren't met.");
+    ).toBe(
+      "GitHub wouldn't merge it: its branch rules or checks aren't met. It needs a new decision.",
+    );
+    // Refused: with its reason where the answer has one.
+    const refused = (effects?: readonly unknown[]) =>
+      mergeAnswerWords(
+        "work.merge",
+        answer({ state: "failed", outcome: { code: "forbidden" }, ...(effects && { effects }) }),
+      )?.text;
+    expect(refused()).toBe("You may not do this here.");
+    expect(
+      refused([{ kind: "work.merge", status: "failed", note: "only the owner may merge this" }]),
+    ).toBe("Not merged: only the owner may merge this");
+    // While its approval is kept, the answer says what follows, as the card does.
+    const until = Date.parse("2026-12-29T14:20:00.000Z");
+    const kept = {
+      ok: true,
+      body: {
+        receipt: { state: "failed", outcome: { code: "precondition_failed" } },
+        mergesUntil: new Date(until).toISOString(),
+      },
+    };
+    const said = (now: number) => mergeAnswerWords("work.merge", kept, null, now)?.text;
+    expect(said(until - 1)).toBe(MERGE_COPY.approved(clock(until)));
+    expect(said(until)).toBe(MERGE_COPY.approvedLate);
     const opened = mergeAnswerWords(
       "work.revert",
       answer({
@@ -669,7 +735,7 @@ describe("a pull request's merge", () => {
       "https://github.com/acme/app/pull/12",
     );
     expect(opened).toEqual({
-      text: "Revert pull request #13 was opened but couldn't merge. Finish it on GitHub.",
+      text: "Revert pull request #13 is open and not merged. Once its checks pass, revert again or merge it on GitHub.",
       href: "https://github.com/acme/app/pull/13",
     });
     // One that was not carried out, and whose approval is kept, says which file is closed.

@@ -16,7 +16,16 @@ import {
 import { dirname, join } from "node:path";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
 import * as records from "@crewhaus/control-records";
-import { append, publishClaim, runsLedger } from "@crewhaus/control-records";
+import {
+  type ActionDecisionRow,
+  append,
+  casAppend,
+  decisionsLedger,
+  openActionDecision,
+  publishClaim,
+  readActionDecisions,
+  runsLedger,
+} from "@crewhaus/control-records";
 import {
   type PendingApproval,
   allowSingleOwner,
@@ -26,6 +35,7 @@ import {
   hashApprovalInput,
 } from "@crewhaus/session-store";
 import { isCredentialKey } from "@crewhaus/spec-patch";
+import { reask } from "./delegations";
 import { commandsLedgerOf, workspaceCommandsLedger } from "./ledgers";
 import { expireQueuedRuns } from "./recovery";
 import { AUTHORITY_REVOKED } from "./refusal";
@@ -514,6 +524,229 @@ describe("the sweep", () => {
     },
   );
 
+  /** A merge decision granted by `by`, or left waiting; answers its id. */
+  async function mergeGrant(
+    h: Home,
+    by?: string,
+    more: Partial<ActionDecisionRow> = {},
+    kind: ActionDecisionRow["kind"] = "merge",
+  ) {
+    const opened = await openActionDecision(h.r.harness, {
+      kind,
+      subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: `sha256:${"a".repeat(64)}` },
+      requiredClass: "maintainer",
+      proposedBy: "sys:outcomes",
+      now: NOW - 60_000,
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    if (by !== undefined) {
+      const granted = await casAppend(decisionsLedger(h.r.harness), opened.row.id, "pending", {
+        ...opened.row,
+        state: "granted",
+        decision: "grant",
+        decidedAt: at(NOW - 30_000),
+        decidedByPrincipal: by,
+        ...more,
+      } as never);
+      expect(granted).toMatchObject({ ok: true, applied: true });
+    }
+    return opened.row.id;
+  }
+  const mergeRows = (h: Home) => {
+    const read = readActionDecisions(h.r.harness);
+    return read.state === "present" ? read.rows : [];
+  };
+  const askedAgain = (id: string) => ({
+    kind: "decision",
+    ref: id,
+    status: "done",
+    observed: "asked again",
+  });
+
+  test("a merge a removed or lowered member granted is asked again at its revision, once", async () => {
+    for (const [how, by] of [
+      ["removed", "catch-up"],
+      ["lowered", "catch-up"],
+      ["removed", "sweep"],
+    ]) {
+      const h = await home();
+      const ana = await member(h, "Ana", "maintainer");
+      const id = await mergeGrant(h, ana.principal);
+      const { revocations } = h.r.service;
+      // While they may still decide it, it stands.
+      expect((await revocations.catchUp()).swept).toBe(true);
+      expect(mergeRows(h).map((r) => r.state)).toEqual(["granted"]);
+      let changes = [] as Awaited<ReturnType<typeof removed>>;
+      if (how === "removed") changes = await removed(h, ana.principal);
+      else {
+        ok(
+          await h.access.grant(
+            { principal: h.owner },
+            { member: ana.principal, role: "operator", scope: `harness:${HRN}` },
+          ),
+        );
+        expect(await h.access.revoke({ principal: h.owner }, ana.grant.id)).toMatchObject({
+          ok: true,
+        });
+      }
+      const pass = async () =>
+        by === "sweep"
+          ? await revocations.sweep({ changes }, { actor: h.owner, receipt: revokingReceipt(h) })
+          : await revocations.catchUp();
+      const first = await pass();
+      expect(first).toMatchObject({ effects: [askedAgain(id)] });
+      const [old, fresh, ...more] = mergeRows(h);
+      expect(more).toEqual([]);
+      expect(old).toMatchObject({ state: "superseded", supersededReason: "decider-revoked" });
+      expect(old?.supersededBy).toBe(fresh?.id as string);
+      expect(fresh).toMatchObject({ state: "pending", subject: old?.subject as never });
+      // Made again, whole or not, it adds nothing.
+      await pass();
+      await revocations.sweep({ all: true }, { actor: h.owner });
+      expect(mergeRows(h).map((r) => r.state)).toEqual(["superseded", "pending"]);
+    }
+  });
+
+  test("a rollout a removed member granted is asked again at its revision", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    const id = await mergeGrant(h, ana.principal, {}, "rollout");
+    const changes = await removed(h, ana.principal);
+    const by = { actor: h.owner, receipt: revokingReceipt(h) };
+    const { effects } = await h.r.service.revocations.sweep({ changes }, by);
+    expect(effects).toEqual([askedAgain(id)]);
+    const [old, fresh, ...more] = mergeRows(h);
+    expect(more).toEqual([]);
+    expect(old).toMatchObject({ id, state: "superseded", supersededReason: "decider-revoked" });
+    expect(fresh).toMatchObject({
+      kind: "rollout",
+      state: "pending",
+      subject: old?.subject as never,
+    });
+  });
+
+  test("where the agreement leaves shipping to the owner, a maintainer's merge grant is asked again", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    const { grant } = ok(
+      await h.access.grant(
+        { principal: h.owner },
+        { member: ana.principal, role: "operator", scope: `harness:${HRN}` },
+      ),
+    );
+    const id = await mergeGrant(h, ana.principal);
+    const { revocations } = h.r.service;
+    expect(await revocations.catchUp()).toMatchObject({ effects: [] });
+    // The row asks for a maintainer, which she stays; the agreement in force asks for the owner.
+    const dep = {
+      id: mintId("dep"),
+      harness: HRN,
+      artifact: { digest: "d".repeat(64), shape: "cli", entry: "dist/agent.ts" },
+      policyRevision: `sha256:${"1".repeat(64)}`,
+      decisionPolicy: { ask: [], raises: { ship: "owner" } },
+    };
+    const deployments = records.deploymentsLedger(h.r.harness);
+    await casAppend(deployments, dep.id, null, { ...dep, state: "prepared" } as never);
+    const active = { ...dep, state: "active", activatedAt: at(NOW) };
+    await casAppend(deployments, dep.id, "prepared", active as never);
+    expect(await revocations.preview(grant.id, h.owner)).toMatchObject({ unusedGrants: 1 });
+    expect(mergeRows(h).map((r) => r.state)).toEqual(["granted"]);
+    ok(await h.access.revoke({ principal: h.owner }, grant.id));
+    expect(await revocations.catchUp()).toMatchObject({ effects: [askedAgain(id)] });
+    expect(mergeRows(h).map((r) => r.state)).toEqual(["superseded", "pending"]);
+  });
+
+  test("a merge grant whose maker may still decide, or that is used, over or a rule's, stands", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    const ben = await member(h, "Ben", "maintainer");
+    await mergeGrant(h, ben.principal);
+    await mergeGrant(h);
+    const used = await mergeGrant(h, ana.principal);
+    const row = mergeRows(h).find((r) => r.id === used) as ActionDecisionRow;
+    await casAppend(decisionsLedger(h.r.harness), used, "granted", {
+      ...row,
+      state: "consumed",
+      consumedAt: at(NOW - 20_000),
+    } as never);
+    await mergeGrant(h, ana.principal, { expiresAt: at(NOW - 1) });
+    await mergeGrant(h, undefined);
+    const byRule = await mergeGrant(h);
+    expect(
+      await h.r.service.decisions.resolveDelegated({
+        harnessDir: h.r.harness,
+        ref: byRule,
+        delegation: { rule: mintId("rule"), revision: 1 },
+        appliedBy: "sys:scheduler",
+      }),
+    ).toMatchObject({ outcome: "decided" });
+    // Somebody these records never held is another Home's to settle.
+    await mergeGrant(h, mintId("prn"));
+    const before = JSON.stringify(rowsOf(decisionsLedger(h.r.harness)));
+    const changes = await removed(h, ana.principal);
+    const by = { actor: h.owner, receipt: revokingReceipt(h) };
+    expect((await h.r.service.revocations.sweep({ changes }, by)).effects).toEqual([]);
+    expect(await h.r.service.revocations.catchUp()).toMatchObject({ swept: true, effects: [] });
+    expect(JSON.stringify(rowsOf(decisionsLedger(h.r.harness)))).toBe(before);
+  });
+
+  test("decisions that cannot be read leave their harness unknown, said once", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    await mergeGrant(h, ana.principal);
+    const changes = await removed(h, ana.principal);
+    const read = spyOn(records, "readActionDecisions").mockReturnValue({
+      state: "unreadable",
+      reason: "closed",
+    } as never);
+    spies.push(read);
+    const by = { actor: h.owner, receipt: revokingReceipt(h) };
+    expect((await h.r.service.revocations.sweep({ changes }, by)).effects).toEqual([
+      { kind: "harness", ref: HRN, status: "unknown" },
+    ]);
+  });
+
+  // Root writes a file whatever its mode says.
+  test.skipIf(process.getuid?.() === 0)(
+    "a merge grant stands while it can't be asked again, and the catch-up comes back to it",
+    async () => {
+      const h = await home();
+      const ana = await member(h, "Ana", "maintainer");
+      const id = await mergeGrant(h, ana.principal);
+      const { revocations } = h.r.service;
+      await revocations.catchUp();
+      await removed(h, ana.principal);
+      const file = join(h.r.harness, records.segmentRel(decisionsLedger(h.r.harness).records, 1));
+      chmodSync(file, 0o400);
+      const failed = { effects: [{ kind: "decision", ref: id, status: "failed" }] };
+      try {
+        expect(await revocations.catchUp()).toMatchObject(failed);
+        expect(await revocations.catchUp()).toMatchObject(failed);
+        expect(mergeRows(h).map((r) => r.state)).toEqual(["granted"]);
+      } finally {
+        chmodSync(file, 0o600);
+      }
+      expect(await revocations.catchUp()).toMatchObject({ effects: [askedAgain(id)] });
+      expect(mergeRows(h).map((r) => r.state)).toEqual(["superseded", "pending"]);
+      expect(await revocations.catchUp()).toEqual({ swept: false });
+    },
+  );
+
+  test("a merge spent before it could be asked again gets no second question", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    const id = await mergeGrant(h, ana.principal);
+    const [read] = mergeRows(h) as [ActionDecisionRow];
+    await casAppend(decisionsLedger(h.r.harness), id, "granted", {
+      ...read,
+      state: "consumed",
+      consumedAt: at(NOW),
+    } as never);
+    const { revision } = read.subject;
+    expect(await reask(h.r.harness, read, "decider-revoked", revision, NOW)).toBeUndefined();
+    expect(mergeRows(h).map((r) => r.state)).toEqual(["consumed"]);
+  });
+
   test("standing rules the principal made are listed for review, never removed", async () => {
     const h = await home();
     const ana = await member(h, "Ana");
@@ -991,6 +1224,33 @@ describe("a run that was to be stopped and was not says why", () => {
 });
 
 describe("the preview", () => {
+  test("counts a merge the member granted and nothing used, and writes nothing", async () => {
+    const h = await home();
+    const ana = await member(h, "Ana", "maintainer");
+    const opened = await openActionDecision(h.r.harness, {
+      kind: "merge",
+      subject: { ref: `${HRN}/work/${mintId("wi")}`, revision: `sha256:${"a".repeat(64)}` },
+      requiredClass: "maintainer",
+      proposedBy: "sys:outcomes",
+      now: NOW,
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    const ledger = decisionsLedger(h.r.harness);
+    await casAppend(ledger, opened.row.id, "pending", {
+      ...opened.row,
+      state: "granted",
+      decision: "grant",
+      decidedByPrincipal: ana.principal,
+    } as never);
+    const file = join(h.r.harness, records.segmentRel(ledger.records, 1));
+    const before = readFileSync(file, "utf8");
+    expect(await h.r.service.revocations.preview(ana.principal, h.owner)).toMatchObject({
+      unusedGrants: 1,
+      unknown: [],
+    });
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+
   test("counts what removing a member would settle, against the records it would leave, and writes nothing", async () => {
     const h = await home();
     const ana = await member(h, "Ana");
