@@ -354,6 +354,7 @@ export {
   type GithubPermissionKey,
   type GithubReplaceKeyRequest,
   type GithubStatus,
+  type GithubWebhookAddress,
   type GithubStatusQuery,
   type GithubUrlAnswer,
   PLUGIN_EVENT_FAMILIES,

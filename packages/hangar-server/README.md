@@ -613,6 +613,8 @@ permission:
 | `notifications` | 10 s | the rules people turned on are delivered, on the sinks they chose, one notice for each cause and each time a condition returns; a receiver slow to answer holds up only its own sink, and a removed member's saved preferences are deleted |
 | `standing-rules` | 10 s | a standing rule past its end is ended |
 | `claims` | 1 h | an idempotency key older than seven days can be used again |
+| `ingress-listener` | 5 s | the webhook listener is open exactly while the owner's settings name a public address, on the port they name |
+| `ingress-health` | 10 min | whether that address reaches this Home is on record: yes only when the question arrived at Home's own listener and its answer came back; no redirect is followed, ten seconds in all, at most 1 KiB of the answer is read, never unpacked, and none of it is kept |
 
 **Reads change nothing.** A `GET` never adopts, clears a runfile or
 delivers a notification: `/proc`, `/runs/:runId`, `/control/status` and
@@ -629,9 +631,18 @@ disabled, no live daemon, the kept restart window not full, the last exit
 not one a restart cannot fix), through the automatic start, which runs
 only the active build.
 
-**Receivers** (`ingress.ts`) answer on a second listener, `127.0.0.1` only,
-which binds when `ingress` is set and an area composes one; the console's
-listener answers 404 for `/hooks/*`. A delivery is verified, its delivery
+**Receivers** (`ingress.ts`) answer on a second listener, `127.0.0.1` only;
+the console's listener answers 404 for `/hooks/*`. The listener follows the
+`ingress` block of the owner's settings (`crewhaus hangar expose` writes and
+removes it): while Home runs it opens, moves and closes within a few seconds
+of a change, a request that comes sooner is held to the settings too, and a
+port another program holds is a warning Home tries again after. While an
+address is set, Home asks it for a nonce every ten minutes and keeps whether
+that question arrived at its own listener and was answered
+(`ingress-health.ts`); `github.status` and `crewhaus github status` say so,
+and why an address in the settings cannot be used. An app whose webhooks
+cannot arrive, because no address is set, or the last check failed or is over
+half an hour old, is checked every fifteen minutes instead. A delivery is verified, its delivery
 id claimed once, and its receipt and raw body recorded before it is
 acknowledged; the work runs after and settles the receipt. A delivery
 whose record cannot be written is answered 503, its receipt settles

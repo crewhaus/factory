@@ -177,16 +177,20 @@ beforeAll(async () => {
     }),
   ).toEqual({ ok: true });
   expect(
-    await appendTouchedRow(a.dir, {
-      at: "2026-12-01T00:00:00.000Z",
-      session: TOUCHED_SESSION,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "person",
-      purpose: "support",
-      domains: ["work"],
-      claims: 1,
-    }),
+    await appendTouchedRow(
+      a.dir,
+      {
+        at: "2026-12-01T00:00:00.000Z",
+        session: TOUCHED_SESSION,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "person",
+        purpose: "support",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(a.dir, ".crewhaus", "sessions") },
+    ),
   ).toBe(true);
   await passAll();
 }, 120_000);
@@ -376,16 +380,20 @@ describe("what a reader may not see", () => {
         peopleProjection: [`home/person/${mintId("psn")}`],
       }),
     ).toEqual({ ok: true });
-    const touched = await appendTouchedRow(h.dir, {
-      at: "2026-12-01T00:00:00.000Z",
-      session: noted,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "person",
-      purpose: "support",
-      domains: ["work"],
-      claims: 1,
-    });
+    const touched = await appendTouchedRow(
+      h.dir,
+      {
+        at: "2026-12-01T00:00:00.000Z",
+        session: noted,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "person",
+        purpose: "support",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+    );
     expect(touched).toBe(true);
     // The row alone makes the runs' rows old.
     const file = controlPaths(h.dir).peopleTouchedFile;

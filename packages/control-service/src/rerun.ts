@@ -31,7 +31,6 @@ import {
   RUN_MARK_REFS_MAX,
   type RunSensitivityMarks,
   controlPaths,
-  holdsPeopleRecords,
   positionsAtEnd,
   publishClaim,
   readClaim,
@@ -39,7 +38,9 @@ import {
   readRecordFile,
   runsLedger,
 } from "@crewhaus/control-records";
+import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
 import { foldSummary, loadRun } from "@crewhaus/run-inspect";
+import { harnessHoldsPeople } from "@crewhaus/session-store";
 import {
   type ModelRead,
   type RunLineage,
@@ -253,6 +254,11 @@ export function inheritedMarksOf(
   };
 }
 
+/** Whether the harness holds people records, or that can't be told. */
+function holdsPeople(harnessDir: string): boolean {
+  return harnessHoldsPeople(harnessDir, () => readHarnessEnvFiles(harnessDir).vars);
+}
+
 /** What a harness's runs say of their marks: from `runs`, else from the whole ledger. */
 function lineageToInherit(
   harnessDir: string,
@@ -261,7 +267,7 @@ function lineageToInherit(
 ): RunLineage {
   try {
     return runLineageOf(runs ?? wholeRunsRead(harnessDir, now), {
-      peopleHeld: holdsPeopleRecords(harnessDir),
+      peopleHeld: holdsPeople(harnessDir),
     });
   } catch {
     // Not read is not vouched for.
@@ -402,7 +408,7 @@ export function continuedRunOf(
     read !== undefined &&
     !read.stale &&
     read.state.marksSeen !== true &&
-    !holdsPeopleRecords(harnessDir)
+    !holdsPeople(harnessDir)
   ) {
     return {};
   }

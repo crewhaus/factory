@@ -246,6 +246,20 @@ export function dotenvHomeJobRefusal(input: DotenvInput): string | undefined {
   return `${saidOf(found)} Home sets that name for the commands it runs, so this command cannot tell whether ${REMOTE_SERVER_ENV} applies: ${removalOf(found)}, or pass --server <url>.`;
 }
 
+/** The variable a Cloudflare API token is read from. */
+export const CLOUDFLARE_TOKEN_ENV = "CLOUDFLARE_API_TOKEN";
+
+/**
+ * The refusal when a dotenv file in `cwd` defines the Cloudflare token, or `undefined`: the
+ * account a token is for decides where Home's public address leads, so only the shell names
+ * one. As with Home's directories, the rule is about the file. Pure apart from reading it.
+ */
+export function cloudflareTokenDotenvRefusal(input: DotenvInput): string | undefined {
+  const found = decidedByFile(input, [CLOUDFLARE_TOKEN_ENV]);
+  if (found === undefined) return undefined;
+  return `${saidOf(found)} The account it is for decides where Home's address leads, so it is read only from your shell: ${removalOf(found)} and run \`export ${CLOUDFLARE_TOKEN_ENV}=<token>\` instead.`;
+}
+
 /** The variables that send plain http through a proxy. Bun's `fetch` reads them. */
 export const HTTP_PROXY_VARIABLES: readonly string[] = ["HTTP_PROXY", "http_proxy"];
 

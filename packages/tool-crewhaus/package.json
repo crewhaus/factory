@@ -12,9 +12,11 @@
     "test": "bun test src"
   },
   "dependencies": {
+    "@crewhaus/control-records": "workspace:*",
     "@crewhaus/audit-log": "workspace:*",
     "@crewhaus/compiler": "workspace:*",
     "@crewhaus/errors": "workspace:*",
+    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/preflight": "workspace:*",
     "@crewhaus/spec": "workspace:*",
     "@crewhaus/target-cli": "workspace:*",

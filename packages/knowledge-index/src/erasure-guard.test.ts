@@ -1,7 +1,10 @@
 /**
  * One door. Each store's `./erasure` subpath deletes, and only this package's erasure module may
  * import one; the door itself is imported by the CLI's command, by Home's knowledge writes
- * (which show a dry run first) and by the person erasure alone.
+ * (which show a dry run first) and by the person erasure alone. Beside the door stand two
+ * functions that erase nothing of a harness: `leaveOutConversations`, which takes what some
+ * conversations saved out of a copy, and `unreadForConversations`, which says what of one could
+ * not be read. The command line's copies import those two names.
  * The person erasure (`@crewhaus/people-service/erasure`) drives the door for what a person's
  * conversations left, and removes the conversations themselves through session-store's
  * `purgeSessions`, which the door never runs: it is the one other importer of a store's purge.
@@ -95,12 +98,21 @@ describe("the one erasure door", () => {
         .sort(),
     ).toEqual([
       "apps/cli/src/knowledge-cmd.ts",
+      "apps/cli/src/state-backup.ts",
       "packages/hangar-server/src/v1/knowledge-writes.ts",
       "packages/people-service/src/erasure.ts",
     ]);
     expect(hits.filter((hit) => hit.to === PERSON).map((hit) => hit.file)).toEqual([
       "apps/cli/src/people-runtime.ts",
     ]);
+  });
+
+  test("what makes a copy ready takes the filter and its look from there, and nothing else", () => {
+    const text = readFileSync(join(REPO, "apps/cli/src/state-backup.ts"), "utf8");
+    const named = [...text.matchAll(/\{([^{}]*)\}\s*from\s*"([^"]+)"/g)]
+      .filter(([, , from]) => from === DOOR)
+      .map(([, names]) => names?.trim());
+    expect(named).toEqual(["leaveOutConversations, unreadForConversations"]);
   });
 
   test("no store's own code calls its purge", () => {

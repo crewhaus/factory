@@ -19,6 +19,7 @@
  */
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import { z } from "zod";
 import { type SafePath, ToolPermissionError, resolveSafe, toPosix } from "../paths";
 
@@ -190,6 +191,8 @@ export type JsonlFile = {
    * would claim a precision the difference does not have.
    */
   readonly malformed: number;
+  /** Whether a line of it says that a person's profile was used. */
+  readonly usedProfile: boolean;
 };
 
 export type JsonlDirectory = {
@@ -293,7 +296,12 @@ export function readJsonlDirectory(
     // mining and wrong for reporting: the count is recovered by comparing
     // against the non-blank line count, so a corrupt log is visible.
     const nonBlank = read.value.split("\n").filter((l) => l.trim() !== "").length;
-    files.push({ name, lines, malformed: Math.max(0, nonBlank - lines.length) });
+    files.push({
+      name,
+      lines,
+      malformed: Math.max(0, nonBlank - lines.length),
+      usedProfile: saysPeopleUse(read.value),
+    });
   }
   return {
     dir: shown,

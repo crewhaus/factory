@@ -270,6 +270,18 @@ export type GithubBoundView = {
   readonly verb: string | null;
 };
 
+/** The public address Home receives webhooks at, which Home asks every ten minutes. */
+export type GithubWebhookAddress = {
+  readonly url: string;
+  /** Null until the first check, and when its record cannot be read. */
+  readonly checkedAt: string | null;
+  /**
+   * Whether that check arrived at this Home's own listener and its answer came back. Null
+   * until the first check, and once the last one is over half an hour old.
+   */
+  readonly reached: boolean | null;
+};
+
 /** `github.status`: apps, installations and the harnesses they reach. Reads only. */
 export type GithubStatus = {
   readonly present: boolean;
@@ -285,6 +297,13 @@ export type GithubStatus = {
    */
   readonly boundNote?: string;
   readonly truncated: boolean;
+  /**
+   * Home's public address for webhooks and what its last check said; null while the owner's
+   * settings name none.
+   */
+  readonly address: GithubWebhookAddress | null;
+  /** Why Home cannot use what its owner's settings say of that address, when it cannot. */
+  readonly addressNote?: string;
   /** The flow the query named; null when Home holds no result of it for this caller. */
   readonly flow?: GithubFlowResult | null;
 };
@@ -344,6 +363,15 @@ export const INTEGRATIONS_MODULE = {
       cliTwin: { argv: ["plugins", "revoke", "{plugin}"] },
     },
     ...GITHUB_COMMAND_KINDS,
+    {
+      id: "home.ingress.set",
+      permission: "home.settings.manage",
+      // Set again after the owner changed it, it would undo what they set since.
+      idempotent: false,
+      effect: "external",
+      cliTwin: null,
+      noRowReason: "Home never writes the owner's settings; crewhaus hangar expose submits this.",
+    },
   ],
   permissions: [],
   // Whether a harness's build reaches GitHub through its installation's short-lived access.

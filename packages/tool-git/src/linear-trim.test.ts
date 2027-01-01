@@ -1,11 +1,10 @@
 /**
  * Trailing runs are stripped in one pass.
  *
- * `/\n+$/` and `/\t.*$/` try every start inside a run (of newlines, of tabs)
- * and, when the run is not at the end, rescan the rest of it from each before
- * giving the start up: quadratic in the run's length. A commit or tag message
- * kept verbatim holds whatever run of blank lines its author chose, and a
- * patch is whatever the model passed, so both strips are loops.
+ * `/\n+$/` tries every start inside a run of newlines and, when the run is not at
+ * the end, rescans the rest of it from each before giving the start up:
+ * quadratic in the run's length. A commit or tag message kept verbatim holds
+ * whatever run of blank lines its author chose, so the strip is a loop.
  *
  * Counted, not timed. While a call runs, every regular expression run over a
  * string holding a long run is refused on the spot and recorded, so a pattern
@@ -16,7 +15,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeTrailingTab, symlinksCreatedByPatch } from "./git-run";
 import { gitShow } from "./index";
 import { COMMIT_FORMAT, parseCommits, withoutTrailingNewlines } from "./lib/parse";
 
@@ -65,27 +63,12 @@ function allStrings(alphabet: ReadonlyArray<string>, max: number): string[] {
 }
 
 const NEWLINES = "\n".repeat(100_000);
-const TABS = "\t".repeat(100_000);
 
-describe("the strips return what the regex forms returned", () => {
+describe("the strip returns what the regex form returned", () => {
   test("withoutTrailingNewlines and /\\n+$/", () => {
     for (const text of [...allStrings(["\n", "\r", "a"], 5), "body\n", "é\n\n", "\u{1F600}\n"]) {
       expect(`${JSON.stringify(text)} -> ${JSON.stringify(withoutTrailingNewlines(text))}`).toBe(
         `${JSON.stringify(text)} -> ${JSON.stringify(text.replace(/\n+$/, ""))}`,
-      );
-    }
-  });
-
-  test("beforeTrailingTab and /\\t.*$/", () => {
-    for (const text of [
-      ...allStrings(["\t", "\r", "a", "\u2028"], 5),
-      ...allStrings(["\t", "\n", "\u2029", "b"], 4),
-      "b/link\t2026-01-01 00:00:00",
-      "b/a\tb\tc",
-      "é\t\u{1F600}",
-    ]) {
-      expect(`${JSON.stringify(text)} -> ${JSON.stringify(beforeTrailingTab(text))}`).toBe(
-        `${JSON.stringify(text)} -> ${JSON.stringify(text.replace(/\t.*$/, ""))}`,
       );
     }
   });
@@ -103,24 +86,6 @@ describe("no pattern runs over a long run", () => {
     const parsed = await regexRunsOver(NEWLINES, () => parseCommits(stdout));
     expect(parsed.runs).toEqual([]);
     expect((parsed.outcome as ReturnType<typeof parseCommits>)[0]?.body).toBe(`${NEWLINES}end`);
-  });
-
-  test("a +++ header with a run of tabs before a stray carriage return", async () => {
-    const field = `b/link${TABS}\rz\tq`;
-    expect((await regexRunsOver(TABS, () => field.replace(/\t.*$/, ""))).runs).toEqual([
-      `/\\t.*$/ over ${field.length} characters`,
-    ]);
-    const patch = [
-      "diff --git a/link b/link",
-      "new file mode 120000",
-      "--- /dev/null",
-      `+++ ${field}`,
-      "@@ -0,0 +1 @@",
-      "+target",
-    ].join("\n");
-    const found = await regexRunsOver(TABS, () => symlinksCreatedByPatch(patch, 1));
-    expect(found.runs).toEqual([]);
-    expect(found.outcome).toEqual([{ path: `link${TABS}\rz`, target: "target" }]);
   });
 });
 

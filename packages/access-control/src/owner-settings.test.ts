@@ -4,12 +4,14 @@
  * not right is warned about and ignored; a write changes one block and nothing else.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   SETTINGS_FILENAME,
   homeAddressOf,
   modelConnectionOf,
+  ownerSettingsProblem,
+  readIngressSettings,
   readModelConnection,
   readOwnerSettings,
   writeOwnerBlock,
@@ -165,7 +167,91 @@ describe("the ingress block", () => {
       writeFileSync(join(dir, SETTINGS_FILENAME), JSON.stringify({ ingress }));
       const bad = readOwnerSettings(dir);
       expect(bad.ok && bad.settings.ingress).toBeUndefined();
-      expect(bad.ok && bad.warnings.join("\n")).toContain("ingress");
+      expect(bad.ok && bad.warnings).toEqual([
+        `${join(dir, SETTINGS_FILENAME)}: ingress must name an https publicUrl and a port from 1 to 65535; it is ignored`,
+      ]);
+      expect(readIngressSettings(dir)).toEqual({
+        state: "invalid",
+        reason: "ingress must name an https publicUrl and a port from 1 to 65535",
+      });
+    }
+  });
+
+  test("read on its own: absent, set, and the tunnel's name when it is one", () => {
+    expect(readIngressSettings(tempDir())).toEqual({ state: "absent" });
+    expect(readIngressSettings(withSettings(OWNER))).toEqual({ state: "absent" });
+    const block = { publicUrl: "https://hooks.example.test", port: 4210 };
+    expect(readIngressSettings(withSettings({ ingress: block }))).toEqual({
+      state: "set",
+      ingress: block,
+    });
+    const named = withSettings({ ingress: { ...block, tunnel: "crewhaus-hooks" } });
+    expect(readIngressSettings(named)).toEqual({
+      state: "set",
+      ingress: { ...block, tunnel: "crewhaus-hooks" },
+    });
+    const read = readOwnerSettings(named);
+    expect(read.ok && read.settings.ingress).toEqual({ ...block, tunnel: "crewhaus-hooks" });
+    for (const tunnel of ["", "a b", "-x", "x".repeat(64), 7]) {
+      expect(readIngressSettings(withSettings({ ingress: { ...block, tunnel } }))).toEqual({
+        state: "set",
+        ingress: block,
+      });
+    }
+  });
+
+  test("it does not depend on the other blocks, and a file that is not settings is invalid", () => {
+    const ingress = { publicUrl: "https://hooks.example.test", port: 4210 };
+    const wrong = withSettings({ access: "yes", ingress });
+    expect(readOwnerSettings(wrong).ok).toBe(false);
+    expect(readIngressSettings(wrong)).toEqual({ state: "set", ingress });
+    const torn = tempDir();
+    writeFileSync(join(torn, SETTINGS_FILENAME), "{");
+    expect(readIngressSettings(torn).state).toBe("invalid");
+    expect(readIngressSettings(withSettings([ingress])).state).toBe("invalid");
+  });
+});
+
+describe("whether the settings file can be changed", () => {
+  const model = { provider: "anthropic", model: "m" };
+  const writeFails = (dir: string) => {
+    try {
+      writeOwnerBlock(dir, "model", model);
+    } catch (err) {
+      return (err as Error).message;
+    }
+    return undefined;
+  };
+
+  test("is answered as the write itself decides it, and the answer changes nothing", () => {
+    const missing = tempDir();
+    const good = withSettings(OWNER);
+    for (const dir of [missing, join(missing, "not-made-yet"), good]) {
+      expect(ownerSettingsProblem(dir)).toBeUndefined();
+    }
+    expect(existsSync(join(missing, SETTINGS_FILENAME))).toBe(false);
+    expect(writeFails(good)).toBeUndefined();
+
+    const folder = tempDir();
+    mkdirSync(join(folder, SETTINGS_FILENAME));
+    const torn = tempDir();
+    writeFileSync(join(torn, SETTINGS_FILENAME), "{");
+    const cases: Array<[string, string]> = [
+      [folder, "is not a regular file"],
+      [torn, "cannot be read as JSON"],
+      [withSettings([1]), "is not a JSON object"],
+    ];
+    if (process.platform !== "win32") {
+      for (const target of [join(good, SETTINGS_FILENAME), join(good, "nothing-there")]) {
+        const linked = tempDir();
+        symlinkSync(target, join(linked, SETTINGS_FILENAME));
+        cases.push([linked, "is a symbolic link"]);
+      }
+    }
+    for (const [dir, why] of cases) {
+      const said = ownerSettingsProblem(dir);
+      expect(said).toContain(why);
+      expect(writeFails(dir)).toBe(said as string);
     }
   });
 });

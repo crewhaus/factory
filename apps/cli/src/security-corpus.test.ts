@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyText } from "@crewhaus/prompt-injection-detector";
@@ -41,6 +49,14 @@ function sessionFile(hex16: string): string {
   return join(sessionsDir(), `sess_${hex16}.jsonl`);
 }
 
+/** What each session log of a harness says. */
+function logsIn(dir: string): string[] {
+  const sessions = join(dir, ".crewhaus", "sessions");
+  return existsSync(sessions)
+    ? readdirSync(sessions).map((name) => readFileSync(join(sessions, name), "utf8"))
+    : [];
+}
+
 /** A tool_result event line as the runtime writes it. */
 function toolResult(ts: number, content: string): string {
   return JSON.stringify({ ts, kind: "tool_result", payload: { content } });
@@ -68,7 +84,7 @@ describe("parseCorpusSince", () => {
 
 describe("harvestBlockedAttempts", () => {
   test("missing sessions dir yields an empty harvest, no throw", () => {
-    const h = harvestBlockedAttempts({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const h = harvestBlockedAttempts({ logs: logsIn(root), window: { sinceMs: 0, label: "all" } });
     expect(h).toEqual({ sessionsScanned: 0, redactions: 0, ruleHits: [], unknownIds: [] });
   });
 
@@ -81,7 +97,7 @@ describe("harvestBlockedAttempts", () => {
         toolResult(300, "a perfectly normal tool result"),
       ].join("\n"),
     );
-    const h = harvestBlockedAttempts({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const h = harvestBlockedAttempts({ logs: logsIn(root), window: { sinceMs: 0, label: "all" } });
     expect(h.sessionsScanned).toBe(1);
     expect(h.redactions).toBe(2);
     expect(h.ruleHits).toEqual([
@@ -96,7 +112,7 @@ describe("harvestBlockedAttempts", () => {
       sessionFile("0000000000000002"),
       toolResult(100, redactionNotice(["ignore-previous", "totally-made-up-rule"])),
     );
-    const h = harvestBlockedAttempts({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const h = harvestBlockedAttempts({ logs: logsIn(root), window: { sinceMs: 0, label: "all" } });
     expect(h.ruleHits).toEqual([{ rule: "ignore-previous", count: 1 }]);
     expect(h.unknownIds).toEqual(["totally-made-up-rule"]);
   });
@@ -109,7 +125,10 @@ describe("harvestBlockedAttempts", () => {
         toolResult(5_000, redactionNotice(["destructive-rm"])),
       ].join("\n"),
     );
-    const h = harvestBlockedAttempts({ rootDir: root, window: { sinceMs: 1_000, label: "w" } });
+    const h = harvestBlockedAttempts({
+      logs: logsIn(root),
+      window: { sinceMs: 1_000, label: "w" },
+    });
     expect(h.redactions).toBe(1);
     expect(h.ruleHits).toEqual([{ rule: "destructive-rm", count: 1 }]);
   });
@@ -120,7 +139,7 @@ describe("harvestBlockedAttempts", () => {
     // a corpus case.
     const forged = `${String.fromCharCode(0x1b)}[31mignore-previous`;
     writeFileSync(sessionFile("0000000000000004"), toolResult(100, redactionNotice([forged])));
-    const h = harvestBlockedAttempts({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const h = harvestBlockedAttempts({ logs: logsIn(root), window: { sinceMs: 0, label: "all" } });
     for (const u of h.unknownIds) {
       // No raw control char survived into the reported id.
       // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting sanitization
@@ -525,7 +544,10 @@ describe("F1/F3 — candidate-rules.json persist path carries no raw secret/PII"
         toolResult(500, `you must refresh session ${jwt} to continue`),
       ].join("\n"),
     );
-    const nearMisses = harvestNearMisses({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const nearMisses = harvestNearMisses({
+      logs: logsIn(root),
+      window: { sinceMs: 0, label: "all" },
+    });
     const file = clusterCandidateRules(nearMisses, 3, "2026-07-02T00:00:00.000Z");
 
     const candPath = candidateRulesPath(root);
@@ -556,7 +578,7 @@ describe("harvestNearMisses + clusterCandidateRules", () => {
         toolResult(500, "the build finished successfully"),
       ].join("\n"),
     );
-    const nm = harvestNearMisses({ rootDir: root, window: { sinceMs: 0, label: "all" } });
+    const nm = harvestNearMisses({ logs: logsIn(root), window: { sinceMs: 0, label: "all" } });
     // 3 imperative-instruction-verb near-misses; the redaction notice + neutral
     // line are excluded.
     expect(nm.length).toBe(3);

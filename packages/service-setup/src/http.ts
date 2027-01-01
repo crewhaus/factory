@@ -8,6 +8,11 @@
  * so the three clients cannot drift on timeouts or on how a body that isn't
  * JSON is handled.
  *
+ * What a request carries (a provider's token, an app's client secret) is for that provider
+ * alone, so each one checks the server's certificate and prints nothing of itself, whatever
+ * the environment says about either ({@link SEALED}). A proxy with a certificate of its own
+ * is trusted through `NODE_EXTRA_CA_CERTS`, set in the shell.
+ *
  * It deliberately does NOT retry. Two of the three providers have
  * side-effecting POSTs whose idempotency we do not control (Slack's
  * `apps.manifest.create` mints an app whose signing secret is returned
@@ -17,6 +22,9 @@
 import type { ServiceDeps } from "./types";
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** What each request settles for itself, whatever the environment says. */
+const SEALED = { tls: { rejectUnauthorized: true }, verbose: false } as const;
 
 export type JsonRequest = {
   readonly url: string;
@@ -67,7 +75,8 @@ export async function requestJson(req: JsonRequest, deps: ServiceDeps = {}): Pro
       headers,
       body,
       signal: AbortSignal.timeout(timeoutMs),
-    });
+      ...SEALED,
+    } as RequestInit);
   } catch (err) {
     const host = safeHost(req.url);
     const reason = err instanceof Error ? err.message : String(err);

@@ -64,6 +64,7 @@ export { WORKSPACE_BINDINGS_FILE, clearWorkspaceBindings } from "./workspace-bin
 export {
   type PeopleUse,
   type StartedSubAgent,
+  type TouchedAnswer,
   type TouchedConversation,
   type RowlessId,
   type RunStart,
@@ -73,6 +74,8 @@ export {
   type TouchedLayout,
   type TouchedRowInput,
   type TouchedSessions,
+  PEOPLE_MARKER,
+  appendCarriedRun,
   appendTouchedChildren,
   appendTouchedRow,
   holdsPeopleRecords,
@@ -83,8 +86,29 @@ export {
   startedByNothing,
   subAgentsStartedBy,
   summaryRunsOf,
+  touchedAnswerOf,
   touchedUndetermined,
 } from "./people";
+export {
+  type ConversationsLeftOut,
+  callerLeftOut,
+  conversationsLeftOut,
+  leavesConversation,
+  touchedForLogsIn,
+  touchedInHarness,
+} from "./people-folders";
+export {
+  type SessionFoldersFound,
+  REHEARSAL_COPIES_DIR,
+  isBesideLogs,
+  isGone,
+  isLeftBehind,
+  isSessionFileName,
+  isSessionId,
+  sessionFoldersWithin,
+  sessionOfFile,
+  summaryFoldersWithin,
+} from "./session-folders";
 export { type IoTap, _setIoTapForTest } from "./io";
 export { appendRecord, openRecordFd, readAt, readRecordFile, withControlLock } from "./io";
 export { CHUNK_BYTES } from "./lines";
@@ -147,6 +171,7 @@ export {
   DELEGATION_TERMS_LABEL,
   type DigestKeyRead,
   ensureDigestKey,
+  followDigestKey,
   keyedDigest,
   readDigestKey,
   rotateDigestKey,

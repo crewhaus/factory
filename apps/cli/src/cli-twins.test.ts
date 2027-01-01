@@ -226,8 +226,8 @@ describe("the checker", () => {
         pins++;
       }
     }
-    expect(Object.keys(REQUIRED).length).toBe(91);
-    expect(pins).toBe(141);
+    expect(Object.keys(REQUIRED).length).toBe(92);
+    expect(pins).toBe(142);
   });
 
   test("a requirement it is given is applied, and a key it is not given is not", () => {

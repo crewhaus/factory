@@ -20,14 +20,20 @@ export const DRIVE_PATH = /^[A-Za-z]:(?:[\\/]|$)/;
  * and held as the first name, which no `..` pops. The workspace root's own
  * Windows spelling is therefore the workspace root, which is left to the rules.
  * `drives: false` reads one as written, relative: a directory named `C:` on
- * POSIX, where `C:/../x` is `x`.
+ * POSIX, where `C:/../x` is `x`. `between` is what stands between two names:
+ * `/` alone where a `\` is part of one ({@link placeKey}).
  */
-export function floorKey(path: string, fold: boolean, drives = true): string {
+export function floorKey(
+  path: string,
+  fold: boolean,
+  drives = true,
+  between: RegExp | string = /[\\/]/,
+): string {
   const drive = drives && DRIVE_PATH.test(path);
   const absolute = drive || path.startsWith("/") || path.startsWith("\\");
   const names: string[] = drive ? [path.slice(0, 2).toLowerCase()] : [];
   const pinned = names.length;
-  for (const written of (drive ? path.slice(2) : path).split(/[\\/]/)) {
+  for (const written of (drive ? path.slice(2) : path).split(between)) {
     const name = fold ? foldedName(written) : written;
     if (name === "" || name === ".") continue;
     if (name === "..") {
@@ -42,18 +48,26 @@ export function floorKey(path: string, fold: boolean, drives = true): string {
 }
 
 /**
- * The key of a place `textLanding` gives. The place is final: it is absolute, has `/` between
- * its names and holds no `.` or `..`, so its names are folded and nothing else is read into
- * them. A name on POSIX may hold a `\`, and one that does is still one name. A root is compared
- * with such keys by this key too. A Windows drive or share has no such names, and its key is
- * its {@link floorKey}.
+ * The key of a place whose names stand between the `/` in it, as a place `textLanding` gives is
+ * spelled: a name on POSIX may hold a `\`, and one that does is still one name. A root is
+ * compared with such keys by this key too. A Windows drive or share has no such names, and its
+ * key is its {@link floorKey}.
  */
 export function placeKey(place: string, fold: boolean): string {
-  if (DRIVE_PATH.test(place) || place.startsWith("\\")) return floorKey(place, fold);
-  const names = place.split("/").filter((name) => name !== "");
-  const joined = (fold ? names.map(foldedName) : names).join("/");
-  if (place.startsWith("/")) return `/${joined}`.normalize("NFC");
-  return (joined === "" ? "." : joined).normalize("NFC");
+  const windows = DRIVE_PATH.test(place) || place.startsWith("\\");
+  return windows ? floorKey(place, fold) : floorKey(place, fold, true, "/");
+}
+
+/**
+ * The keys a root, or a path a tool declares, is compared by: nothing in a spelling says which
+ * system reads it. Its {@link floorKey}, where a `\` stands between two names, and its
+ * {@link placeKey}, where it is part of one. Without a `\` the two are the same.
+ */
+export function pathKeys(path: string, fold: boolean): ReadonlyArray<string> {
+  const key = floorKey(path, fold);
+  if (!path.includes("\\")) return [key];
+  const place = placeKey(path, fold);
+  return place === key ? [key] : [key, place];
 }
 
 /** Whether `path` is `root` or lies under it (both {@link floorKey}s, or both {@link placeKey}s). */

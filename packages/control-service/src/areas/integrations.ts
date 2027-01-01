@@ -1,10 +1,11 @@
 /**
- * The integrations area's running code for GitHub (#522): each Home's own
- * GitHub App, its installations and the one-hour leases harnesses use, for Home and the CLI
+ * The integrations area's running code: whether a change of Home's public address was made,
+ * and GitHub (#522): each Home's own GitHub App, its installations and the one-hour leases harnesses use, for Home and the CLI
  * alike. Every refusal the records can decide comes before the receipt; the effect runs once
  * the receipt is written. Text owners type (an organization's name, the confirm name) is
  * checked against a closed grammar and never reaches a model.
  */
+import { type IngressSettings, readIngressSettings } from "@crewhaus/access-control";
 import {
   type CommandReceipt,
   type GithubAppStartRequest,
@@ -51,8 +52,10 @@ import {
   wayBackOf,
 } from "@crewhaus/github-app";
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
-import type { AreaRuntime, Reconciler, RetireRevoker } from "../executor";
-import { outcomeOf } from "../refusal";
+import type { AreaRuntime, Executor, Reconciler, RetireRevoker } from "../executor";
+import { fingerprintOf } from "../idempotency";
+import { readLedgerKey } from "../ledgers";
+import { NEEDS_DECISION, outcomeOf } from "../refusal";
 import {
   type AccessRecords,
   type StandsSaid,
@@ -782,9 +785,51 @@ export const GITHUB_LEASES_REVOKER: RetireRevoker = {
   },
 };
 
+/** The command that opens, moves or closes Home's public address for webhooks. */
+export const INGRESS_SET_KIND = "home.ingress.set";
+/** The owner's block it writes, as its receipt names it. */
+export const INGRESS_SETTINGS_REF = "home/settings/ingress";
+
+/** What a change of Home's public address asks for: only what the owner's block then holds. */
+export function ingressSetBody(
+  ingress: IngressSettings | undefined,
+): Readonly<Record<string, unknown>> {
+  if (ingress === undefined) return { off: true };
+  const { publicUrl, tunnel, port } = ingress;
+  return { hostname: new URL(publicUrl).host, tunnel: tunnel ?? null, port };
+}
+
+/** Whether the owner's settings hold exactly what the command asked for. */
+async function ingressHeld(receipt: CommandReceipt, hangarRoot: string): Promise<boolean> {
+  const read = readIngressSettings(hangarRoot);
+  if (read.state === "invalid") return false;
+  const key = await readLedgerKey("workspace", hangarRoot);
+  if (key.state !== "present") return false;
+  // A receipt keeps a digest of what it asked for, so what is there now is digested the same way.
+  const now = await fingerprintOf(key.hmac, {
+    kind: INGRESS_SET_KIND,
+    target: INGRESS_SETTINGS_REF,
+    body: ingressSetBody(read.state === "set" ? read.ingress : undefined),
+  });
+  return now === receipt.fingerprint;
+}
+
+/** It is never written again from its receipt: the owner may have set another one since. */
+const onIngressSet: Executor = async ({ receipt, harnessDir }) =>
+  (await ingressHeld(receipt, harnessDir))
+    ? { state: "succeeded" }
+    : { state: "unknown", outcome: NEEDS_DECISION };
+
+const reconcileIngressSet: Reconciler = async (receipt, { hangarRoot, harnessDir }) => {
+  const root = hangarRoot ?? harnessDir;
+  return root !== undefined && (await ingressHeld(receipt, root)) ? "done" : "unknown";
+};
+
 export const INTEGRATIONS_RUNTIME: AreaRuntime = {
   area: "integrations",
+  executors: { [INGRESS_SET_KIND]: onIngressSet },
   reconcilers: {
+    [INGRESS_SET_KIND]: reconcileIngressSet,
     "github.installations.sync": onConnections,
     "github.disconnect": onDisconnect,
     "github.callback": onConnections,
@@ -798,6 +843,8 @@ export const INTEGRATIONS_RUNTIME: AreaRuntime = {
     "github.disconnect",
     "github.callback",
     "me.links.github.start",
+    INGRESS_SET_KIND,
   ],
+  workspace: [INGRESS_SET_KIND],
   retireRevokers: [GITHUB_LEASES_REVOKER],
 };

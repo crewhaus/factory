@@ -29,7 +29,7 @@ const HELPER = "packages/tool-safety/src/streams/run-to-end.ts";
 const EXEMPT: Readonly<Record<string, number>> = { [HELPER]: 2 };
 /** The starts whose output nobody reads. */
 const UNREAD: Readonly<Record<string, number>> = {
-  "apps/cli/src/people-cmd.ts": 1,
+  "apps/cli/src/hidden-input.ts": 1,
   "packages/sandbox/src/index.ts": 1,
   "packages/tool-safety/src/streams/spawn.ts": 1,
 };

@@ -27,6 +27,8 @@
  */
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
+import { conversationsLeftOut } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import { type SessionEvents, parseJsonlObjects } from "@crewhaus/harness-advice";
 import { isInside, workspaceRoot } from "../paths";
 import { APPROVALS_FILENAME } from "./approvals";
@@ -126,6 +128,10 @@ export type SessionsRead = {
   readonly truncatedFiles: readonly string[];
   /** Lines inside the mined window that did not parse, across all files. */
   readonly tornLines: number;
+  /** How many of the conversations chosen used a person's profile, or may have: none is mined. */
+  readonly conversationsLeftOut: number;
+  /** Which conversations used a person's profile could not be told, so none was mined. */
+  readonly conversationsUntold: boolean;
   /** True when the directory itself is not there. */
   readonly missingDir: boolean;
   /** Set when the directory exists but could not be listed. */
@@ -142,11 +148,16 @@ export type SessionsRead = {
  *
  * A log that is a symbolic link out of `root` (the workspace, by default) is
  * reported in `failures` and never opened.
+ *
+ * Nothing is mined from a conversation that used a person's profile, nor from one it started,
+ * and none at all when which ones those are can't be told. `folder` is the directory as the
+ * call names it, by which its harness is known.
  */
 export function readRecentSessions(
   dirReal: string,
   limit: number | "all",
   root: string = workspaceRoot(),
+  folder: string = dirReal,
 ): SessionsRead {
   let names: string[];
   try {
@@ -160,6 +171,8 @@ export function readRecentSessions(
         failures: [],
         truncatedFiles: [],
         tornLines: 0,
+        conversationsLeftOut: 0,
+        conversationsUntold: false,
         missingDir: true,
       };
     }
@@ -169,6 +182,8 @@ export function readRecentSessions(
       failures: [],
       truncatedFiles: [],
       tornLines: 0,
+      conversationsLeftOut: 0,
+      conversationsUntold: false,
       missingDir: false,
       unreadableDir: `the sessions directory could not be listed (${code ?? "an unidentified error"})`,
     };
@@ -206,7 +221,12 @@ export function readRecentSessions(
   const sessions: SessionEvents[] = [];
   const truncatedFiles: string[] = [];
   let tornLines = 0;
+  const people = conversationsLeftOut(folder, root, process.env, (name) => {
+    const located = locateLog(path.join(dirReal, name), rootReal);
+    return located.ok && saysPeopleUse(readTailCapped(located.real, MAX_SESSION_BYTES).text);
+  });
   for (const { file, real } of chosen) {
+    if (people.leaves(file)) continue;
     const read = readTailCapped(real, MAX_SESSION_BYTES);
     if (read.state.kind === "missing") {
       failures.push({ file, reason: "the log was removed between listing it and reading it" });
@@ -238,6 +258,8 @@ export function readRecentSessions(
     failures: failures.sort((a, b) => compareStrings(a.file, b.file)),
     truncatedFiles: truncatedFiles.sort(compareStrings),
     tornLines,
+    conversationsLeftOut: people.count(),
+    conversationsUntold: people.undetermined,
     missingDir: false,
   };
 }

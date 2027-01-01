@@ -955,6 +955,7 @@ function githubStates(harness: RouteHarness): ScreenState[] {
         },
       ],
       truncated: false,
+      address: null,
     };
     const at = (url: URL) => url.pathname === GITHUB_STATUS_PATH;
     return {

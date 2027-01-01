@@ -46,6 +46,8 @@ import {
   verify as verifyAuditChain,
 } from "@crewhaus/audit-log";
 import { type CompileWarning, compile, expandSpecToolCategories } from "@crewhaus/compiler";
+import { conversationsLeftOut } from "@crewhaus/control-records";
+import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type PreflightItem,
   collectSpecModels,
@@ -94,7 +96,14 @@ import {
   compareStrings,
   diffSpecViews,
 } from "./lib/spec-view";
-import { type SafePath, ToolPermissionError, renderPath, resolveSafe, toPosix } from "./paths";
+import {
+  type SafePath,
+  ToolPermissionError,
+  renderPath,
+  resolveSafe,
+  toPosix,
+  workspaceRoot,
+} from "./paths";
 
 /** Compact JSON — the reader is a model, and every byte is context. */
 const json = (value: unknown): string => JSON.stringify(value);
@@ -308,17 +317,31 @@ type LoadedEvents = {
   readonly malformedLines: number;
   readonly truncated: boolean;
   readonly skipped: string[];
+  /** What a result says of the conversations that were left out; empty when none was. */
+  readonly leftOut: {
+    readonly conversationsLeftOut?: number;
+    readonly conversationsUntold?: string;
+  };
 };
+
+const PEOPLE_UNTOLD =
+  "which conversations used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs), so nothing was read";
 
 /**
  * Read one session log, or every `*.jsonl` under the sessions directory, in
  * sorted filename order so the same directory always parses the same way.
+ *
+ * What the logs say reaches the caller, so a conversation that used a person's profile, or
+ * that one that did started, is left out and counted; when which ones did can't be told, every
+ * one is. `"numbers"` is for a tool that hands on ids, times and amounts and nothing else, and
+ * reads them all.
  */
 function loadSessionEvents(
   toolName: string,
   dirRel: string,
   sessionId: string | undefined,
   maxEvents: number,
+  handsOn: "words" | "numbers" = "words",
 ): Loaded<LoadedEvents> {
   const dir = resolveDir(toolName, dirRel);
   if (!dir.ok) return dir;
@@ -342,13 +365,35 @@ function loadSessionEvents(
   const skipped: string[] = [];
   let malformedLines = 0;
   let truncated = false;
+  // The last file read is kept: the one asked about is the one read next.
+  let last: { readonly name: string; readonly read: Loaded<string> } | undefined;
+  const readLog = (name: string): Loaded<string> => {
+    if (last?.name !== name) {
+      const rel = toPosix(path.join(dirRel, name));
+      last = { name, read: readContained(toolName, rel, MAX_LOG_BYTES) };
+    }
+    return last.read;
+  };
+  const people =
+    handsOn === "numbers"
+      ? undefined
+      : conversationsLeftOut(dirRel, workspaceRoot(), process.env, (name) => {
+          const read = readLog(name);
+          return read.ok && saysPeopleUse(read.value);
+        });
   for (const name of names) {
     if (events.length >= maxEvents) {
       truncated = true;
       break;
     }
-    const rel = toPosix(path.join(dirRel, name));
-    const read = readContained(toolName, rel, MAX_LOG_BYTES);
+    if (people?.leaves(name) === true) {
+      if (sessionId === undefined) continue;
+      const message = people.undetermined
+        ? PEOPLE_UNTOLD
+        : "that conversation used a person's profile, or one that did may have started it, so its log is not read here";
+      return { ok: false, message, code: "refused" };
+    }
+    const read = readLog(name);
     if (!read.ok) {
       if (sessionId !== undefined) return read;
       skipped.push(`${name}: ${read.message}`);
@@ -364,9 +409,21 @@ function loadSessionEvents(
     if (parsed.truncated) truncated = true;
     files.push(name);
   }
+  const conversations = people?.count() ?? 0;
+  const leftOut = {
+    ...(conversations > 0 ? { conversationsLeftOut: conversations } : {}),
+    ...(conversations > 0 && people?.undetermined ? { conversationsUntold: PEOPLE_UNTOLD } : {}),
+  };
   return {
     ok: true,
-    value: { events, files, malformedLines, truncated, skipped: skipped.sort(compareStrings) },
+    value: {
+      events,
+      files,
+      malformedLines,
+      truncated,
+      skipped: skipped.sort(compareStrings),
+      leftOut,
+    },
   };
 }
 
@@ -1284,6 +1341,7 @@ export const sessionSummarize: RegisteredTool = buildTool({
       malformedLines: loaded.value.malformedLines,
       truncated: loaded.value.truncated,
       ...(loaded.value.skipped.length > 0 ? { skipped: loaded.value.skipped } : {}),
+      ...loaded.value.leftOut,
       ...summarizeEvents(loaded.value.events),
     });
   },
@@ -1351,6 +1409,7 @@ export const traceQuery: RegisteredTool = buildTool({
       returned: slice.length,
       offset,
       truncated: loaded.value.truncated,
+      ...loaded.value.leftOut,
       events: slice.map((event) => {
         const payload = json(event.payload ?? null);
         return {
@@ -1380,6 +1439,7 @@ export const costSummarize: RegisteredTool = buildTool({
       input.dir ?? DEFAULT_SESSIONS_DIR,
       input.sessionId,
       input.maxEvents ?? DEFAULT_MAX_EVENTS,
+      "numbers",
     );
     if (!loaded.ok) return loaded.message;
     return json({

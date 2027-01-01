@@ -214,7 +214,10 @@ const LEDGER_TRUNCATED_LINE = "[ledger truncated]";
 const SPEC_NAME_REGEX = /^[a-zA-Z0-9_\-.]+$/;
 const SESSION_ID_REGEX = /^sess_[0-9a-f]{16}$/;
 const PLAN_ID_REGEX = /^plan-\d{4}$/;
-const GOAL_ID_REGEX = /^goal-\d{4}$/;
+/** @internal For this package's erasure, which tells the store's files from others. */
+export const GOAL_ID_REGEX = /^goal-\d{4}$/;
+/** @internal memory-service's Thredz goal mirror keeps its map beside goals.yaml, by this name. */
+export const THREDZ_GOAL_MAP_FILE = "thredz-goals.json";
 const REQ_ID_REGEX = /^REQ-\d{3,}$/;
 const STEP_LINE_REGEX = /^(\d+)\. \[(open|in_progress|claimed|proven)\] (.+)$/;
 const STEPS_HEADING = "## Steps";
@@ -1765,8 +1768,7 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
         "plans",
         "handoff.md",
         "sessions",
-        // memory-service's Thredz goal mirror keeps its map beside goals.yaml.
-        "thredz-goals.json",
+        THREDZ_GOAL_MAP_FILE,
         ".lock",
       ].map((name) => join(specDir, name));
     },

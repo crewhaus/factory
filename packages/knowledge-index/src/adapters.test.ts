@@ -342,7 +342,13 @@ describe("one golden per adapter", () => {
     const theirs = join(".crewhaus", "tenants", "acme", "sessions-index");
     const row = { at: NOW.toISOString(), session: SESS, run, grant: mintId("pgr"), rev: 1 };
     const why = { slot: "asker", purpose: "support", domains: ["work"], claims: 1 };
-    expect(await appendTouchedRow(dir, { ...row, ...why })).toBe(true);
+    expect(
+      await appendTouchedRow(
+        dir,
+        { ...row, ...why },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      ),
+    ).toBe(true);
     const left = [id(4), id(5), more(0), more(3)];
     expect(await listed()).toEqual(left);
     writeJson(dir, join(theirs, `${id(9)}.json`), customer);
@@ -362,6 +368,10 @@ describe("one golden per adapter", () => {
     expect(built.ok).toBe(true);
     const indexed = all.filter((each) => holding(home, each).length > 0);
     expect(indexed).toEqual([id(5), more(3)]);
+    // A log that can't say who ran in it leaves the others as they are.
+    const log = join(dir, ".crewhaus", "sessions", `${more(9)}.jsonl`);
+    writeFileSync(log, '{"kind":"run_stamp\n');
+    expect(await listed()).toEqual([id(5), more(3)]);
   });
 
   test("a customer's conversation keeps working memory of its own: it is not listed, and the list says so", async () => {
@@ -683,6 +693,32 @@ describe("history", () => {
     }
   });
 
+  test("a fact of a conversation that only its saved summary ties to one that used a profile is listed without its words", async () => {
+    const dir = tempDir();
+    await ensureDigestKey(dir);
+    const planted = marker("summary");
+    const [run, kid] = [mintRunId(), mintRunId()];
+    const provenance = { sessionId: OTHER_SESS };
+    await memories(dir).remember(`${planted} pays late`, [], { provenance });
+    /** Whether the row of each fact shows its words. */
+    const facts = async () => {
+      const { items } = await readItems({ ...reader(dir), limit: 50 });
+      return items
+        .filter(({ ref }) => ref.store === "facts")
+        .map((item) => JSON.stringify(item).includes(planted));
+    };
+    const why = { slot: "asker", purpose: "support", domains: ["work"], claims: 1 };
+    const row = { at: NOW.toISOString(), session: SESS, run, grant: mintId("pgr"), rev: 1 };
+    const places = { sessionRoot: join(dir, ".crewhaus", "sessions") };
+    expect(await appendTouchedRow(dir, { ...row, ...why }, places)).toBe(true);
+    expect(await facts()).toEqual([true]);
+    writeJson(dir, join(".crewhaus", "sessions-index", `${OTHER_SESS}.json`), {
+      sessionId: OTHER_SESS,
+      runs: [{ run: kid, parent: run }],
+    });
+    expect(await facts()).toEqual([false]);
+  });
+
   test("which conversations used a profile is read where the harness keeps its session logs", async () => {
     const start = (child: string) =>
       `${JSON.stringify({ kind: "sub_agent_start", payload: { childSessionId: child } })}\n`;
@@ -714,7 +750,9 @@ describe("history", () => {
       expect(answers(dir)).toEqual([[true, true, true], true]);
       chmodSync(usual, 0o700);
     }
-    // A folder outside the harness is not read: then any conversation may have used one.
+    // A folder outside the harness is not read: then any conversation may have used one. A
+    // harness whose files name one marks its usual folder too, and that one is asked; behind
+    // a link nothing is.
     const outside = tempDir();
     for (const how of ["linked", "named"] as const) {
       const far = tempDir();
@@ -723,7 +761,8 @@ describe("history", () => {
         symlinkSync(outside, join(far, ".crewhaus", "sessions"));
       } else write(far, ".env", `CREWHAUS_SESSION_DIR=${outside}\n`);
       write(outside, `${OTHER_SESS}.jsonl`, '{"kind":"people_projected","payload":{}}\n');
-      expect([how, answers(far)]).toEqual([how, [[false, false, false], false]]);
+      const untold = how === "linked";
+      expect([how, answers(far)]).toEqual([how, [[untold, untold, untold], untold]]);
       await touchedSession(far, SESS);
       expect([how, answers(far)]).toEqual([how, [[true, true, true], true]]);
     }

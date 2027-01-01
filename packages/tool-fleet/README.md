@@ -271,5 +271,7 @@ Every result is one JSON object carrying a `status`:
 - The registry-condition probe and the registry's own write are two separate operations; a file
   that becomes unparseable between them is not caught. The probe closes the window that matters —
   an operator running a tool against a registry that is *already* broken.
+- `HooksManage set` writes nothing for a conversation that used a person's profile or was
+  started by one that did, nor when that can't be told: the settings outlive it and are copied.
 - `HooksManage` preserves the settings file's mode when it rewrites it, and creates `.crewhaus`
   with mode `0700` when a harness has never been supervised.

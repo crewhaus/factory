@@ -112,6 +112,7 @@ const statusOf = (over = {}) => ({
   apps: [app()],
   bound: [],
   truncated: false,
+  address: null,
   ...over,
 });
 const EMPTY = statusOf({

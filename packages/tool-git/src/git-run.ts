@@ -400,6 +400,9 @@ export const GLOBAL_ARGS: readonly string[] = Object.freeze([
 /** The exit code of a run its signal ended: what a git stopped by SIGTERM reports. */
 export const STOPPED_EXIT = 143;
 
+/** Most of `git ls-files -u` that is kept: past it the unmerged paths are not all known. */
+const MAX_UNMERGED_CHARS = 16_000_000;
+
 /** Ceiling on how much of a run's stderr is kept. */
 const MAX_STDERR_CHARS = 8_000;
 
@@ -638,6 +641,9 @@ export type Repo = {
   readonly cwd: string;
   /** Absolute path of the repository's top level. */
   readonly root: string;
+  /** Its git directory, and the one it shares with its other working trees; real paths. */
+  readonly gitDir: string;
+  readonly commonDir: string;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   /**
@@ -700,6 +706,8 @@ export async function openRepo(
     value: {
       cwd,
       root,
+      gitDir: located.value.gitDir,
+      commonDir: located.value.commonDir,
       timeoutMs,
       neutralised,
       ...(signal !== undefined ? { signal } : {}),
@@ -1054,127 +1062,34 @@ export function conflictedPatchPaths(stderr: string): string[] {
 }
 
 /**
- * `field` cut at its first tab that has no line break after it: what
- * `field.replace(/\t.*$/, "")` returned (`.` stops at \n, \r, U+2028 and
- * U+2029), found with two scans instead. That pattern tries every tab and,
- * where a line break follows, rescans up to it before giving the start up,
- * so a run of tabs before a stray \r was quadratic in the run's length, and a
- * patch is whatever the model passed.
+ * The paths the index holds unmerged, from the repository's top; undefined when
+ * they could not all be listed. `opts.cwd` is that top. A real `git apply
+ * --3way` that merged with conflicts wrote its files and leaves new ones here,
+ * and one that failed leaves none, so the two are told apart by the index.
+ * What git prints says less: a name in it may hold a line break.
  */
-export function beforeTrailingTab(field: string): string {
-  let lastBreak = -1;
-  for (let i = field.length - 1; i >= 0; i--) {
-    const c = field.charCodeAt(i);
-    if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
-      lastBreak = i;
-      break;
-    }
-  }
-  const tab = field.indexOf("\t", lastBreak + 1);
-  return tab === -1 ? field : field.slice(0, tab);
+export async function unmergedPaths(
+  repo: Pick<Repo, "run">,
+  opts: Pick<RunOptions, "cwd" | "env">,
+): Promise<ReadonlySet<string> | undefined> {
+  const run = await repo.run(["ls-files", "-u", "-z"], {
+    ...opts,
+    readOnly: true,
+    maxOutputChars: MAX_UNMERGED_CHARS,
+  });
+  if (run.code !== 0 || run.truncated) return undefined;
+  // `mode object stage<TAB>path`, one record a stage.
+  const records = run.stdout.split("\0").filter((record) => record !== "");
+  return new Set(records.map((record) => record.slice(record.indexOf("\t") + 1)));
 }
 
-/** git's file mode for a symbolic link. */
-const SYMLINK_MODE = "120000";
-
-/**
- * A symbolic link a patch would create, or turn a file into: the path it
- * lands at (the post-image, `b/…` side) and the target it would point at (the
- * link's blob, i.e. the hunk's added text). Parsed from the patch, which git
- * writes in one shape; a deletion contributes none.
- */
-export type PatchSymlink = { readonly path: string; readonly target: string };
-
-/**
- * Every symbolic link a unified diff creates or changes a file into, with its
- * target. git stores a symlink's target AS the file's blob, so a `mode 120000`
- * file section's added lines are the target it would point at. Renames and
- * mode changes to a link are included; a `deleted file mode 120000` is not,
- * since it removes a link rather than making one.
- *
- * The path is the post-image side (`+++ b/…`, or `rename to …`) with `strip`
- * leading components dropped, as git drops them when it applies — so it is the
- * path relative to the repository's top level, ready to be contained: git reads
- * a name under a `diff --git` header from there, whatever directory it runs in.
- * Both paths and the target are un-C-quoted the way git quotes them.
- */
-export function symlinksCreatedByPatch(patchText: string, strip: number): PatchSymlink[] {
-  const dropComponents = (p: string, n: number): string | undefined => {
-    // git's `-p<n>` drops n leading components; too few means git skips the
-    // file, so it creates nothing to contain.
-    const parts = p.split("/");
-    if (parts.length <= n) return undefined;
-    return parts.slice(n).join("/");
-  };
-  const out: PatchSymlink[] = [];
-  const lines = patchText.split("\n");
-  let i = 0;
-  while (i < lines.length) {
-    if (!lines[i]?.startsWith("diff --git ")) {
-      i++;
-      continue;
-    }
-    // One file section: from this `diff --git` to the next (or the end).
-    let j = i + 1;
-    while (j < lines.length && !lines[j]?.startsWith("diff --git ")) j++;
-    const section = lines.slice(i, j);
-    i = j;
-
-    const isDeletion = section.some((l) => l.startsWith("deleted file mode "));
-    const becomesSymlink = section.some(
-      (l) => l === `new file mode ${SYMLINK_MODE}` || l === `new mode ${SYMLINK_MODE}`,
-    );
-    if (isDeletion || !becomesSymlink) continue;
-
-    // The post-image path: the `+++ ` header, or `rename to ` for a rename
-    // (a rename may carry no hunk, so its target text is then empty).
-    let rawPath: string | undefined;
-    for (const l of section) {
-      if (l.startsWith("+++ ")) {
-        const field = beforeTrailingTab(l.slice(4));
-        rawPath = field === "/dev/null" ? undefined : field;
-        break;
-      }
-    }
-    if (rawPath === undefined) {
-      const rename = section.find((l) => l.startsWith("rename to "));
-      if (rename !== undefined) rawPath = `b/${rename.slice("rename to ".length)}`;
-    }
-    if (rawPath === undefined) continue;
-    const stripped = dropComponents(unquoteGitPath(rawPath), strip);
-    if (stripped === undefined || stripped === "") continue;
-
-    // The target: the added lines of the section's hunks (a symlink blob is
-    // its target). Header lines that begin with `+` (`+++ `) are not content.
-    const added: string[] = [];
-    let inHunk = false;
-    for (const l of section) {
-      if (l.startsWith("@@")) {
-        inHunk = true;
-        continue;
-      }
-      if (!inHunk) continue;
-      if (l.startsWith("+")) added.push(l.slice(1));
-    }
-    out.push({ path: stripped, target: added.join("\n") });
-  }
-  return out;
-}
-
-/**
- * The paths a real `git apply --3way` WROTE with conflicts: git prints
- * `U <path>` for each only after writing the merged result (conflict markers
- * in the file, unmerged stages in the index), and exits 1. The "with
- * conflicts." line comes earlier, from the check phase, so on its own it
- * does not prove anything was written.
- */
-export function unmergedApplyPaths(stderr: string): string[] {
-  const out: string[] = [];
-  for (const raw of stderr.split("\n")) {
-    const line = raw.replace(/\r$/, "");
-    if (line.startsWith("U ") && line.length > 2) out.push(line.slice(2));
-  }
-  return out;
+/** The paths of `after` that `before` does not have; none when one of the two is not known. */
+export function newlyUnmerged(
+  before: ReadonlySet<string> | undefined,
+  after: ReadonlySet<string> | undefined,
+): string[] {
+  if (before === undefined || after === undefined) return [];
+  return [...after].filter((path) => !before.has(path));
 }
 
 /**

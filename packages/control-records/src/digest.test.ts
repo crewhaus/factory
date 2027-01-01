@@ -1,6 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { isStoredActor } from "@crewhaus/control-contract";
 import {
@@ -8,6 +17,7 @@ import {
   PERSONAL_ITEM_LABEL,
   RUN_SUBJECT_LABEL,
   ensureDigestKey,
+  followDigestKey,
   keyedDigest,
   personalItemDigest,
   readDigestKey,
@@ -352,5 +362,52 @@ describe("rotateDigestKey", () => {
     const bare = tempDir();
     expect(await rotateDigestKey(bare)).toEqual({ rotated: false });
     expect((await readDigestKey(bare)).state).toBe("absent");
+  });
+});
+
+describe("followDigestKey", () => {
+  const rel = (root: string) => controlPaths(root).digestKeyFile;
+
+  test("reads once for calls made at once, and only the first may make the key", async () => {
+    const root = tempDir();
+    const asked: boolean[] = [];
+    const key = followDigestKey({
+      root,
+      read: (first) => {
+        asked.push(first);
+        return first ? ensureDigestKey(root) : readDigestKey(root);
+      },
+    });
+    const [one, two] = await Promise.all([key(), key()]);
+    expect(one).toBeDefined();
+    expect(two).toBeDefined();
+    const again = await key();
+    expect(await key()).toBe(again as CryptoKey);
+    expect(asked[0]).toBe(true);
+    expect(asked.slice(1).every((first) => !first)).toBe(true);
+    // Gone later, it is not made again.
+    const reads = asked.length;
+    rmSync(join(root, rel(root)));
+    expect([await key(), await key(), asked.length]).toEqual([undefined, undefined, reads]);
+    expect(existsSync(join(root, rel(root)))).toBe(false);
+  });
+
+  test("a file that is no key gives none, and is read again only once it changed", async () => {
+    const root = tempDir();
+    await ensureDigestKey(root);
+    let reads = 0;
+    const key = followDigestKey({
+      root,
+      read: () => {
+        reads += 1;
+        return readDigestKey(root);
+      },
+    });
+    const good = readFileSync(join(root, rel(root)), "utf8");
+    writeFileSync(join(root, rel(root)), "not a key");
+    expect([await key(), await key(), reads]).toEqual([undefined, undefined, 1]);
+    writeFileSync(join(root, rel(root)), good);
+    expect(await key()).toBeDefined();
+    expect(reads).toBe(2);
   });
 });

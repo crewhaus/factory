@@ -34,7 +34,12 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ProviderAdapter, ProviderRequest } from "@crewhaus/adapter-anthropic";
 import { mintId } from "@crewhaus/control-contract";
-import { appendTouchedRow } from "@crewhaus/control-records";
+import {
+  PEOPLE_MARKER,
+  appendTouchedRow,
+  controlPaths,
+  readTouchedSessions,
+} from "@crewhaus/control-records";
 import { type FailureReport, toFailureReport } from "@crewhaus/errors";
 import type { Logger } from "@crewhaus/logging";
 import { clearAdapterCache, resolveModel } from "@crewhaus/model-router";
@@ -179,17 +184,21 @@ function seamOver(
     project: async () => [projection(grant, processing)],
     fence: processing,
     markTouched: ({ session, run, projection: p }) =>
-      appendTouchedRow(h.dir, {
-        at: new Date().toISOString(),
-        session,
-        ...(run !== undefined ? { run } : {}),
-        grant: p.grant,
-        rev: p.rev,
-        slot: p.slot,
-        purpose: p.purpose,
-        domains: p.domains,
-        claims: p.items.length,
-      }),
+      appendTouchedRow(
+        h.dir,
+        {
+          at: new Date().toISOString(),
+          session,
+          ...(run !== undefined ? { run } : {}),
+          grant: p.grant,
+          rev: p.rev,
+          slot: p.slot,
+          purpose: p.purpose,
+          domains: p.domains,
+          claims: p.items.length,
+        },
+        { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+      ),
     ...over,
   };
 }
@@ -799,6 +808,85 @@ describe("a resumed conversation that used notes", () => {
     await refused(h, session);
   });
 
+  /** The rows of `touched.jsonl`. */
+  const rowsOf = (h: Harness) =>
+    readFileSync(h.touched, "utf8")
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+  test("a run that carries it on is on record as its own before a model is asked, ledger or not", async () => {
+    const h = harness();
+    const session = await touchedIn(h);
+    const before = rowsOf(h);
+    const ledger = process.env["CREWHAUS_RUN_LEDGER"];
+    process.env["CREWHAUS_RUN_LEDGER"] = "0";
+    try {
+      let asked: readonly Record<string, unknown>[] = [];
+      const adapter = scripted([]);
+      const done = await talk(h, {
+        resume: { sessionId: session },
+        _adapter: {
+          ...adapter,
+          stream: (req) => {
+            asked = rowsOf(h);
+            return adapter.stream(req);
+          },
+        },
+      });
+      expect(done.failure).toBeUndefined();
+      const run = done.runContext.runId;
+      const { grant, rev, slot, purpose, domains } = projection();
+      const carried = {
+        v: 1,
+        at: expect.any(String),
+        session,
+        run,
+        ...{ grant, rev, slot, purpose, domains },
+        claims: 0,
+        carried: true,
+      };
+      expect(asked).toEqual([...before, carried]);
+      expect(rowsOf(h)).toEqual(asked as Record<string, unknown>[]);
+      // It is one of the conversation's runs once the log is gone, under its grant too.
+      rmSync(join(h.sessions, `${session}.jsonl`));
+      expect(readTouchedSessions(h.dir, { grants: [GRANT] }).runs).toContain(run);
+    } finally {
+      if (ledger === undefined) Reflect.deleteProperty(process.env, "CREWHAUS_RUN_LEDGER");
+      else process.env["CREWHAUS_RUN_LEDGER"] = ledger;
+    }
+  });
+
+  test("a run that can't be put on record is refused before a model is asked, and says so", async () => {
+    const h = harness();
+    const session = await touchedIn(h);
+    const lock = join(h.dir, controlPaths(h.dir).lockFile);
+    rmSync(lock, { force: true });
+    mkdirSync(lock);
+    const adapter = scripted([]);
+    const log = join(h.sessions, `${session}.jsonl`);
+    const before = readFileSync(log, "utf8");
+    const done = await talk(h, { resume: { sessionId: session }, _adapter: adapter });
+    const said = JSON.stringify(done.failure);
+    expect(said).toContain("could not be recorded");
+    expect(said).toContain("touched.jsonl");
+    expect(adapter.requests).toEqual([]);
+    expect(readFileSync(log, "utf8")).toBe(before);
+  });
+
+  test("a conversation that used no notes, or one that can't be told and names no use, writes no row", async () => {
+    const h = harness();
+    const plain = (await talk(h, { _adapter: scripted([]) })).session;
+    await touchedIn(h);
+    const before = readFileSync(h.touched, "utf8");
+    const again = () => talk(h, { resume: { sessionId: plain }, _adapter: scripted([]) });
+    expect((await again()).failure).toBeUndefined();
+    expect(readFileSync(h.touched, "utf8")).toBe(before);
+    writeFileSync(h.touched, `${before}not a row\n`);
+    await again();
+    expect(readFileSync(h.touched, "utf8")).toBe(`${before}not a row\n`);
+  });
+
   test("under a grant that lists the provider the call is made, and holds no notes", async () => {
     const h = harness();
     const session = await touchedIn(h, GRANT, LISTED);
@@ -1148,6 +1236,7 @@ describe("a resumed conversation that used no notes", () => {
     const copy = places(join(TMP, `copy-${session}`));
     cpSync(h.dir, copy.dir, { recursive: true });
     rmSync(join(copy.touched, ".."), { recursive: true });
+    rmSync(join(copy.sessions, PEOPLE_MARKER));
     const here = await resumed(h, session);
     expect(here.failure).toBeUndefined();
     expect(here.sent).toHaveLength(1);

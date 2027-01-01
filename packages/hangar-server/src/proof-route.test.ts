@@ -583,16 +583,20 @@ describe("the proofs of a conversation that is withheld", () => {
   };
   const touch = async (dir: string, session: string) =>
     expect(
-      await appendTouchedRow(dir, {
-        at,
-        session,
-        grant: mintId("pgr"),
-        rev: 1,
-        slot: "asker",
-        purpose: "communication",
-        domains: ["work"],
-        claims: 1,
-      }),
+      await appendTouchedRow(
+        dir,
+        {
+          at,
+          session,
+          grant: mintId("pgr"),
+          rev: 1,
+          slot: "asker",
+          purpose: "communication",
+          domains: ["work"],
+          claims: 1,
+        },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      ),
     ).toBe(true);
 
   test("are refused by name, left out of the fleet's answer, and served once released", async () => {

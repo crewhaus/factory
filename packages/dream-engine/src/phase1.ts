@@ -48,7 +48,11 @@ import {
   resolveEvidence,
 } from "@crewhaus/continuity-store";
 import type { MemoryEntry, MemoryStore } from "@crewhaus/memory-store";
-import { SESSIONS_INDEX_DIRNAME, summarizeSessionIntoIndex } from "@crewhaus/session-store";
+import {
+  SESSIONS_INDEX_DIRNAME,
+  summarizeSessionIntoIndex,
+  touchedForSummaries,
+} from "@crewhaus/session-store";
 import type { WikiStore } from "@crewhaus/wiki-store";
 
 /** Facts older than this and still live are flagged stale (design §6.2's
@@ -178,6 +182,8 @@ export async function runDreamPhase1(opts: DreamPhase1Options): Promise<DreamPha
       throw err;
     }
     const leftOut: string[] = [];
+    // Asked once for all of them, when the first one needs it.
+    let touched: ReturnType<typeof touchedForSummaries> | undefined;
     for (const entry of entries.sort()) {
       const match = entry.match(SESSION_LOG_REGEX);
       const id = match?.[1];
@@ -188,7 +194,14 @@ export async function runDreamPhase1(opts: DreamPhase1Options): Promise<DreamPha
         if (existsSync(indexPath) && statSync(indexPath).mtimeMs >= statSync(logPath).mtimeMs) {
           continue; // already folded in and up to date
         }
-        if (summarizeSessionIntoIndex(id, logPath, indexDir, now) !== undefined) {
+        touched ??= touchedForSummaries(indexDir, sessionRootDir);
+        if (touched.undetermined) {
+          findings.push(
+            `(step "sessions-index" wrote no summary: which conversations used a person's profile could not be read whole)`,
+          );
+          break;
+        }
+        if (summarizeSessionIntoIndex(id, logPath, indexDir, now, { touched }) !== undefined) {
           sessionsIndexed += 1;
         }
       } catch (err) {

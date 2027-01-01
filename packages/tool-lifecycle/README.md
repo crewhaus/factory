@@ -124,12 +124,16 @@ reported applied, with a follow-up naming the files to delete by hand.
 - a `.crewhaus` that exists but is **not a directory** — an entry that could
   not be identified is not an absent one, and the archive step would move it
   anyway;
+- a harness that holds people records: what an archive keeps of a person is a
+  person's decision, so the answer names `crewhaus retire`;
 - a state tree over `maxStateFiles` / `maxStateBytes` (50,000 files / 512 MiB by
   default), because the fingerprint is the slow part and an unbounded one is
   not a budget;
 - a real run without `acceptUnverified`, see below.
 
-**`StoreMigrate`**
+**`StoreMigrate`** leaves the session of a conversation that used a person's
+profile at the source and counts it (`conversationsLeftOut`); when which ones
+did cannot be read, every session stays. It refuses:
 
 - a destination overlapping a live store (the library's own refusal);
 - a destination holding a `store-migration.json` from a *different* source —
@@ -188,6 +192,11 @@ reported applied, with a follow-up naming the files to delete by hand.
   shared store is untrusted by this tool's own description, so a link planted at
   `memories.jsonl` would otherwise have appended the harness's memories to
   whatever it pointed at.
+
+From a harness that holds people records a push shares no fact captured in a
+conversation. It counts them (`peopleLeftOut`) and names
+`crewhaus knowledge sync --push`, which leaves out only those of conversations
+that used a profile.
 
 ## What this build does not do
 

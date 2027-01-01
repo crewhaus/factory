@@ -211,17 +211,21 @@ function seamOver(h: Harness): PeopleSeam {
     ],
     fence: { mode: "this-computer" },
     markTouched: ({ session, run, projection: p }) =>
-      appendTouchedRow(h.dir, {
-        at: new Date().toISOString(),
-        session,
-        ...(run !== undefined ? { run } : {}),
-        grant: p.grant,
-        rev: p.rev,
-        slot: p.slot,
-        purpose: p.purpose,
-        domains: p.domains,
-        claims: p.items.length,
-      }),
+      appendTouchedRow(
+        h.dir,
+        {
+          at: new Date().toISOString(),
+          session,
+          ...(run !== undefined ? { run } : {}),
+          grant: p.grant,
+          rev: p.rev,
+          slot: p.slot,
+          purpose: p.purpose,
+          domains: p.domains,
+          claims: p.items.length,
+        },
+        { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+      ),
   };
 }
 

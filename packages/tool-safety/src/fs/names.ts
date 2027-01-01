@@ -20,10 +20,10 @@ const NOT_ASCII = /[\u0080-\uFFFF]/;
  * root is found under the spellings that open it, including a name that does
  * not exist yet (there is no stored spelling to read): the full case fold APFS
  * uses (`ſ` is `s`, `ß` is `ss`, `ﬁ` is `fi`), done letter by letter with the
- * marks taken off and put in order, then Unicode normal form C, without the
- * code points nobody sees (left out last: marks on two sides of one keep their
- * order), the stream Windows reads after a `:` or the dots and spaces it trims
- * from a name's end. A name that is only dots and
+ * marks taken off and put in order; then the code points nobody sees are left
+ * out, and what is left is composed (Unicode normal form C). The stream Windows
+ * reads after a `:` and the dots and spaces it trims from a name's end are left
+ * out before any of this. A name that is only dots and
  * spaces is kept as written, and so is one that would fold to nothing, `.` or
  * `..`: it is a name, and a path must not climb out of a root through it. Names
  * spelled alike fold alike, so comparing this way holds all that comparing the

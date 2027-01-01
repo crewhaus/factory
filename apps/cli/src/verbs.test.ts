@@ -272,12 +272,12 @@ describe("every flag list answers --help", () => {
     // show, history and extend; workspace is list and show; repo is nine and project seven;
     // notify is status, test and
     // digest; people gained grant, grants, revoke and manifest; github is six; create is
-    // fifteen; rehearse is run, list and show.
+    // fifteen; hangar gained expose; rehearse is run, list and show.
     expect(asked).toBe(
       2 *
         (13 +
           1 +
-          7 +
+          8 +
           2 +
           5 +
           8 +
@@ -300,7 +300,7 @@ describe("every flag list answers --help", () => {
           15 +
           3),
     );
-  }, 30_000); // twenty-four modules' imports and 340 calls; slow on a loaded runner
+  }, 30_000); // twenty-four modules' imports and 342 calls; slow on a loaded runner
 });
 
 describe("family parsers take their flags from CLI_FAMILY", () => {

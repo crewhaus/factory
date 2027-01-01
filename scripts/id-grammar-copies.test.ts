@@ -20,7 +20,6 @@ const KNOWN_COPIES: Readonly<Record<string, number>> = {
   "apps/cli/src/memory-cli.ts": 1,
   "apps/cli/src/provability-cli.ts": 2,
   "apps/cli/src/runs.ts": 1,
-  "apps/cli/src/security-corpus.ts": 1,
   "apps/cli/src/security-digest.ts": 1,
   "apps/cli/src/session-logs.ts": 1,
   "apps/cli/src/sessions-tail.ts": 1,

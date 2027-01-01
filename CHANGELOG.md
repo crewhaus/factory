@@ -219,9 +219,10 @@ these on: they reach every harness that uses what each one names.
   paths, each string that reads as a path, an object's keys and the path a `file:`
   URL names included, is compared where it lands: from the working directory, or
   from the home directory when it starts with `~/`, with every link along it
-  followed. Input too large or too deeply nested to check whole is refused. `Bash`
-  and `RunCommand` remain outside what the floor can see. Recompile a daemon to pick
-  this up.
+  followed. Input too large or too deeply nested to check whole is refused. Each
+  name in a path is read as the system reads it: on macOS and Linux a `\` is part of
+  a name. `Bash` and `RunCommand` remain outside what the floor can see. Recompile a
+  daemon to pick this up.
 
 - **`crewhaus eval`, `crewhaus optimize` and `crewhaus serve` keep a spec's
   records out of an agent's reach wherever the spec lives.** When the CLI's eval
@@ -757,17 +758,43 @@ these on: they reach every harness that uses what each one names.
   lists them as `runTokensLeftOut`.
 
 - **Backups, retired harnesses and shared knowledge leave out profile data.**
-  `crewhaus state backup`, `crewhaus retire` and the `HarnessRetire` tool leave
-  every file under `.crewhaus/run/control/people/`, and every file and approval
-  request of a conversation that used a person's profile, out of the archive and
-  out of the state a retire keeps. `crewhaus state backup` and `crewhaus retire` keep them
+  `crewhaus state backup` and `crewhaus retire` leave every file under
+  `.crewhaus/run/control/people/`, and every file and approval request of a
+  conversation that used a person's profile, out of the archive and out of the
+  state a retire keeps. `crewhaus state backup` and `crewhaus retire` keep them
   only with `--include-people`, and erasing that person then names that backup
-  or archive; `HarnessRetire` always leaves them out, so no tool input keeps
-  people data in an archive. `knowledge sync --push` never shares a fact
+  or archive; `HarnessRetire` refuses a harness that holds people records and
+  names `crewhaus retire`. `knowledge sync --push` never shares a fact
   captured in such a conversation. A session log can hold two content-free
   kinds, `people_projected` and `people_withheld`, which replay and `--resume`
   skip; a conversation with a `people_projected` line is one that used a
   profile. A harness that has never used a profile sees no change.
+
+- **Default copies leave out what a conversation that used a profile saved.** A
+  default `crewhaus state backup` and the archive `crewhaus retire` keeps leave
+  out what such a conversation saved: facts, wiki versions, a conversation's own
+  working state, trash snapshots, the words a work item quotes from it, ratings,
+  review entries, run inputs, spilled tool results and the incidents that name
+  it, and with one there, the output captured from the harness's runs and what
+  its rehearsals showed. `--include-people` keeps them. What was left out is
+  counted. A conversation whose log is gone is known by its saved summary, and
+  while who started one can't be read, a copy leaves out what names any
+  conversation, and a retire refuses. A file that can't be copied at all stops a
+  backup. What a filter can't read in the copy is left out, counted and named, and
+  so is each file that no filter reads and that is not known to be free of such
+  words, among them what `KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost`
+  and `CheckpointSave` wrote.
+  Locks and what an operating system leaves beside the stores' files and the
+  session logs are left out without being named. Where a backup names something,
+  `crewhaus retire` refuses before it changes anything, a dry run too, and says
+  what to look at. `DatasetPut`, `SpecPin`, `HooksManage`, `RouteControl`'s
+  freeze and `ExperimentLedger` write nothing for such a conversation, since a
+  copy keeps their places. `crewhaus retention export` and `StoreMigrate` leave
+  these conversations' sessions where they are and count them. The live state is
+  never changed. A harness that never used a profile sees no change in its
+  copies. Whether one did is asked of its session folder too, so in Home a
+  harness whose usual `.crewhaus/sessions` leads outside it can't be told, and
+  its conversations are withheld there.
 
 - **A run's trace can carry a content-free `people_context` event.** A
   conversation a person let a harness use their profile notes in publishes one
@@ -1513,17 +1540,26 @@ these on: they reach every harness that uses what each one names.
   changes.** `TempDir` refuses the workspace itself, with and without `clear`,
   and refuses to clear one of the run's own places or a directory that holds one,
   in every permission mode. `MovePath` and `RemovePath` ask about the entry itself,
-  a link there too. `GitApplyPatch` works out link by link where each new link it
-  reads from the patch leads, together with the others, and refuses the patch for
-  one of these that leads outside the workspace or into a place the run keeps, or
-  whose target cannot be looked up: a loop of links, or a way through a name that
-  some disks hold as one with another name of the patch (`readme.md` beside
-  `README.md`), or where one of the two names is not plain ASCII or has a `~`
-  before a digit, unless the disk holds both already. It refuses a patch whose
-  links take too long to follow. `StateImport` writes one of two names that the
-  disk holds as one file, or that its document holds twice, and lists the other
-  under `refused`; under `sameIfFolded` a dry run names pairs that differ only in
-  letter case or in how an accent is written.
+  a link there too. `GitApplyPatch` asks git itself which symbolic links a patch
+  makes, changes or moves, and refuses the patch for one of these that leads
+  outside the workspace or into a place the run keeps, or whose target cannot be
+  looked up: a loop of links, or a way through a name the patch takes away, a link
+  it changes or a file or directory it puts a link in place of. A patch that names a
+  path beyond a symbolic link (one the patch itself takes away counts too), or a
+  name that is not UTF-8 or is longer than any path, is refused in every mode. A
+  patch that has to do with a symbolic link (it makes, changes or takes away one, or
+  names one that is there) is also refused when one name in it lies below another: to
+  replace a directory by a link, or a link by a directory, takes two patches. Such a
+  patch is tried in a private temporary folder first, so it is refused too when it
+  names one entry of the disk in two spellings (`readme.md` beside `README.md`;
+  where that folder is on another disk, also two names that may be one on some
+  disk), when it leaves a link and a directory it goes through has a `.gitattributes`
+  that is a link itself, when it names too many files or too large ones to copy
+  there, and when its links take too long to follow. Any other patch gets git's own
+  answer. `StateImport` writes one of two names that the disk holds as one file, or
+  that its document holds twice, and lists the other under `refused`; under
+  `sameIfFolded` a dry run names pairs that differ only in letter case or in how an
+  accent is written.
 
 - **An env file is read only when it is a regular file of at most 1 MiB.** This
   covers the shared files `manager.envFiles` names and a harness's own `.env`
@@ -1609,14 +1645,19 @@ these on: they reach every harness that uses what each one names.
     `inbox`, `people`, `repo` and `work`; `plugins grant` and `revoke`;
     `harness adopt`, `fork`, `remove` and `relocate`; `retire`; `daemon pause`,
     `resume`, `disable` and `enable`; `hangar`, `hangar serve`, `open`, `qr`,
-    `rotate-token`, `install` and `uninstall`; `login` and `logout`; `runs create`,
-    `cancel` and `retry`; `changes decline` and `withdraw`; `project discover` and
-    `exclude`, and connecting or disconnecting a usage file; `review next` and
-    `resolve`; `rate` and `feedback` with `--adjudicate`; and `knowledge reindex`.
+    `rotate-token`, `expose`, `install` and `uninstall`; `login` and `logout`;
+    `runs create`, `cancel` and `retry`; `changes decline` and `withdraw`;
+    `project discover` and `exclude`, and connecting or disconnecting a usage file;
+    `review next` and `resolve`; `rate` and `feedback` with `--adjudicate`; and
+    `knowledge reindex`.
     Help, the lists, `hangar serve --smoke`, and the dry runs of `retire`,
     `people export` and `people erase` still answer.
   - Running past a pause: there `--ignore-pause` counts for nothing, so a run, an
     eval or `daemon submit` on a paused harness exits 39.
+
+- **`crewhaus services setup` checks the server's certificate on every request,
+  whatever the environment says**, and prints nothing of what it sends. For a
+  proxy with its own certificate, export `NODE_EXTRA_CA_CERTS`.
 
 ## [0.8.3] - 2026-11-15
 

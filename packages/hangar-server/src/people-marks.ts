@@ -47,7 +47,6 @@ import {
 } from "@crewhaus/control-contract";
 import {
   type RunStarters,
-  holdsPeopleRecords,
   type readTouchedSessions,
   runStartersIn,
   startedByNothing,
@@ -85,10 +84,12 @@ import {
   type SessionListing,
   type SessionRow,
   type TouchedWhy,
+  holdsPeople,
   peopleWithheldMessage,
   reachableSessionRoot,
   sessionLogRootsOf,
   touchedKept,
+  touchedKeptBeforePlacing,
   touchedOf,
 } from "./sessions";
 import { lineageOfRead, runsReadOf } from "./v1/runs";
@@ -407,6 +408,9 @@ function marksFrom(
     return !undetermined && touched.size === 0 && named.size === 0;
   };
   const sessionTouched = (session: string) => touchedKept(records(), { session }, caller);
+  /** The same for {@link conversationAt} and {@link runAt}, which place it themselves. */
+  const sessionToPlace = (session: string) =>
+    touchedKeptBeforePlacing(records(), { session }, caller);
 
   /** The conversations a run's kept records name. */
   const sessionsNamed = (run: string): string[] => {
@@ -426,23 +430,31 @@ function marksFrom(
   /** What a run's kept records say it came from. */
   const linksOf = (run: string) => own(runs, run)?.links ?? own(goneLinks, run);
 
-  const runsTouched = new Map<string, TouchedWhy | undefined>();
   /**
-   * Whether a run, a conversation of it, or a run that started it is touched. The records
-   * name every run there was when they were read; a run that started since is found by its
-   * conversation and by the runs it came from.
+   * Whether a run, a conversation of it as `ofSession` decides, or a run that started it is
+   * touched. The records name every run there was when they were read; a run that started since
+   * is found by its conversation and by the runs it came from.
    */
-  const runTouched = (run: string): TouchedWhy | undefined => {
+  const runBy = (
+    asked: Map<string, TouchedWhy | undefined>,
+    ofSession: (session: string) => TouchedWhy | undefined,
+    run: string,
+  ): TouchedWhy | undefined => {
     if (noneTouched()) return undefined;
-    return decided(runsTouched, run, (at) => {
+    return decided(asked, run, (at) => {
       let why: TouchedWhy | undefined = touchedKept(records(), { run: at }, caller);
-      for (const session of sessionsNamed(at)) why ??= sessionTouched(session);
+      for (const session of sessionsNamed(at)) why ??= ofSession(session);
       const links = linksOf(at);
       // Its rows named more runs than are kept: one of the others may be touched.
       if (links?.over === true) why ??= "undetermined";
       return { why, from: why === undefined ? (links?.parents ?? []) : [] };
     });
   };
+  const runsTouched = new Map<string, TouchedWhy | undefined>();
+  const runTouched = (run: string) => runBy(runsTouched, sessionTouched, run);
+  const runsToPlace = new Map<string, TouchedWhy | undefined>();
+  /** The same for a run whose conversation is being placed. */
+  const runToPlace = (run: string) => runBy(runsToPlace, sessionToPlace, run);
 
   let logRoots: { readonly roots: readonly string[]; readonly whole: boolean } | undefined;
   /**
@@ -704,7 +716,7 @@ function marksFrom(
     return bySession.get(session) ?? [];
   };
 
-  const mayMissRuns = mayMissRunsOf(read, { peopleHeld: holdsPeopleRecords(dir) });
+  const mayMissRuns = mayMissRunsOf(read, { peopleHeld: holdsPeople(dir) });
   let keeps: boolean | undefined;
   const keepsSomething = (): boolean => {
     keeps ??=
@@ -728,14 +740,23 @@ function marksFrom(
   };
 
   const rowsAsked = new Map<string, PeopleWhy | undefined>();
-  /** Why a conversation is withheld, by the rows and the touched records. */
-  const byRows = (id: string): PeopleWhy | undefined => {
+  /** Why a conversation that is being placed is withheld, by the rows and the touched records. */
+  const rowsToPlace = (id: string): PeopleWhy | undefined => {
     if (!rowsAsked.has(id)) {
       const named = runsOfSession(id);
       const marked = named.every(listed) ? undefined : "mark";
-      rowsAsked.set(id, marked ?? sessionTouched(id) ?? firstOf(named.map(touched)));
+      rowsAsked.set(id, marked ?? sessionToPlace(id) ?? firstOf(named.map(runToPlace)));
     }
     return rowsAsked.get(id);
+  };
+  const rowsKept = new Map<string, PeopleWhy | undefined>();
+  /** The same for a reader that places none: one the records can't place is withheld. */
+  const byRows = (id: string): PeopleWhy | undefined => {
+    if (!rowsKept.has(id)) {
+      const kept = rowsToPlace(id) ?? sessionTouched(id);
+      rowsKept.set(id, kept ?? firstOf(runsOfSession(id).map(touched)));
+    }
+    return rowsKept.get(id);
   };
 
   let ownSessions: { readonly root: string | undefined } | undefined;
@@ -784,7 +805,7 @@ function marksFrom(
    * that nothing else started it.
    */
   const conversationAt = (id: string): LookedAt<PeopleWhy> => {
-    const why = mayMissRuns && !transcriptThere(id) ? "mark" : byRows(id);
+    const why = mayMissRuns && !transcriptThere(id) ? "mark" : rowsToPlace(id);
     if (why !== undefined) return { why, from: [] };
     const { runsIn, unread, truncated } = starters();
     const whole = unread === 0 && !truncated;
@@ -807,7 +828,7 @@ function marksFrom(
     const ran = [...(stamp?.sessions ?? []), ...(ranIn.get(run) ?? []), ...sessionsNamed(run)];
     const by = startsOf(run);
     if (known(run)) {
-      const kept = why(run);
+      const kept = listed(run) ? runToPlace(run) : "mark";
       if (kept !== undefined) return { why: kept, from: [] };
       const cameFrom = [...by, ...(linksOf(run)?.parents ?? [])];
       const found = cameFrom.filter((each) => SESSION_ID_RE.test(each) || told(each));
@@ -815,7 +836,8 @@ function marksFrom(
     }
     const from = [...ran, ...by];
     const kept = touchedKept(records(), { run }, caller);
-    if (kept !== undefined) return { why: kept, from: [] };
+    // The records name a run for what started it too, and that may say more: a mark comes first.
+    if (kept !== undefined) return { why: kept, from: by };
     if (by.length === 0 && stamp?.first === true) {
       return { why: listed(run) ? undefined : "mark", from };
     }

@@ -431,6 +431,23 @@ describe("runDreamPhase1 — a conversation that used a person's profile is neve
     expect(existsSync(join(tmp, "sessions-index", `${touched}.json`))).toBe(false);
     expect(existsSync(join(tmp, "sessions-index", `${SESS_A}.json`))).toBe(true);
   });
+
+  test("when which ones did can't be told none is, and it says so once", async () => {
+    const stores = await seedFixture();
+    const people = join(tmp, "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    writeFileSync(join(people, "touched.jsonl"), "not a row\n");
+    const report = await runDreamPhase1({
+      specName: "bot",
+      crewhausDir: tmp,
+      ...stores,
+      now: fixedNow,
+    });
+    expect(report.counts.sessionsIndexed).toBe(0);
+    expect(report.findings.filter((finding) => finding.includes("wrote no summary"))).toEqual([
+      `(step "sessions-index" wrote no summary: which conversations used a person's profile could not be read whole)`,
+    ]);
+  });
 });
 
 describe("runDreamPhase1 — a conversation whose log was let go of and begun again", () => {
