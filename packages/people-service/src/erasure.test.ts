@@ -644,6 +644,22 @@ describe("an erasure that cannot reach a harness", () => {
     await expectErased(s);
   }, 30_000);
 
+  test("a log that can't say who ran in it stops the run, and the dry run names the harness", async () => {
+    const s = await fleet();
+    const log = join(s.sessions, `${PLAIN}.jsonl`);
+    const whole = readFileSync(log, "utf8");
+    writeFileSync(log, `{"kind":"run_stamp\n${whole}`);
+    const line = { code: "unread-harness", hrn: s.A } as const;
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual(line);
+    expect(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" })).toEqual(
+      expect.objectContaining({ ok: false, reason: "unreadable" }),
+    );
+    expect(s.vault.row(s.sam)?.state).toBe("active");
+    writeFileSync(log, whole);
+    expect(ok(await s.admin.planErasure(s.sam)).residue).not.toContainEqual(line);
+  }, 30_000);
+
   test("a session root linked out of the harness is never acted through", async () => {
     const s = await fleet();
     // A's session root is a link to another harness's.

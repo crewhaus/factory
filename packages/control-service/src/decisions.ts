@@ -19,8 +19,9 @@
  *
  * A `dec_` of kind `change-adoption` asks whether a checked change may be adopted. A
  * member whose class reaches the decision's `requiredClass` grants or denies it (the
- * owner reaches every class; a harness with no approver projection is single-owner),
- * and a service principal never decides one, whatever its class. The first decision
+ * owner reaches every class). On a harness with no approver projection anyone here decides
+ * at the maintainer's class, and Home's owner alone at the owner's, as Home's access records
+ * name them. A service principal never decides one, whatever its class. The first decision
  * wins; nothing is applied on a grant: adopting is the change's own command.
  *
  * A `dec_` of kind `merge` or `rollout` asks whether a `ship`-class action may run. A
@@ -117,6 +118,7 @@ import {
   mayManage as mayManageOn,
   resolveToolApproval,
 } from "./approval-resolve";
+import { homeOwnership, readHomeRecords } from "./decide-class";
 import { isServiceActor } from "./deployments";
 import { applyDueBeforeAct, dueBeforeAct } from "./fallbacks";
 import {
@@ -618,18 +620,25 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     hooks?.ruleCommand !== undefined ? hooks.ruleCommand(run) : run(undefined);
 
   /**
-   * Whether this actor may decide a change-adoption decision of `requiredClass`: never a
-   * service principal; every local user on a harness with no approver projection; else
-   * a member whose class reaches it, now.
+   * Whether this actor may decide a change adoption, a merge or a rollout of
+   * `requiredClass`: never a service principal; with an approver projection, a member whose
+   * class reaches it, now. With none, everyone at a maintainer's class; at the owner's, only
+   * who Home's own records say owns it ({@link homeOwnership}), and never a caller nobody
+   * vouches for.
    */
   const mayDecideAdoption = (
     harnessDir: string,
     who: ApprovalPrincipal,
+    actor: DecisionActor,
     requiredClass: ChangeAdoptionRow["requiredClass"] | ActionDecisionRow["requiredClass"],
   ): boolean => {
     if (who.service === true) return false;
     const read = approvers(harnessDir);
-    if (read.state === "absent") return true;
+    if (read.state === "absent") {
+      if (requiredClass !== "owner") return true;
+      if (actor.kind === "anonymous") return false;
+      return homeOwnership(readHomeRecords(deps.hangarRoot), who.principal) === "owner";
+    }
     if (read.state !== "present" || who.principal === undefined) return false;
     return memberMayDecide(read.projection, who.principal, requiredClass, deps.now());
   };
@@ -656,7 +665,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
         reason: "a service credential never decides whether a change is adopted; a person does",
       };
     }
-    if (!mayDecideAdoption(harnessDir, who, row.requiredClass)) {
+    if (!mayDecideAdoption(harnessDir, who, request.actor, row.requiredClass)) {
       return {
         outcome: "forbidden",
         record: null,
@@ -720,7 +729,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       row.kind === "merge"
         ? higherClass(row.requiredClass, shipDecisionClass(harnessDir))
         : row.requiredClass;
-    if (!mayDecideAdoption(harnessDir, who, required)) {
+    if (!mayDecideAdoption(harnessDir, who, request.actor, required)) {
       return {
         outcome: "forbidden",
         record: null,

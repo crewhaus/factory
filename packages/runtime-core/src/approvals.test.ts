@@ -394,6 +394,127 @@ describe("G11 — pending-approval parking (headless ask, ask_mode: pause)", () 
     expect(await store.get("danger", hashApprovalInput("danger", { x: 9 }))).toBeNull();
   });
 
+  test("a call under a grant that a stop meets at its gate does not run, says only that, and leaves the grant unspent", async () => {
+    const approved = { x: 11 };
+    const gated = (onCall?: (input: unknown) => void) =>
+      buildTool({
+        name: "danger",
+        description: "a justification-gated tool that must be approved",
+        inputSchema: z.object({ x: z.number() }).strict(),
+        requireJustification: true,
+        execute: async (i) => {
+          onCall?.(i);
+          return `did ${i.x}`;
+        },
+      });
+    const calls = (x: number) =>
+      scriptedAdapter([[use("tu_1", "danger", { x, justification: "why" })], [text("done")]])
+        .adapter;
+    const allows: JustificationJudge = async () => ({ allow: true, reason: "ok", judgeModel: "j" });
+    const first = await runSingleTurn({
+      _adapter: calls(approved.x),
+      tools: [gated()],
+      approvals: { store },
+      justificationJudge: allows,
+    });
+    const asked = first.events.find((e) => e.kind === "approval_requested");
+    if (asked?.kind !== "approval_requested") throw new Error("expected a park");
+    await store.resolve(asked.approvalId, "grant", "tester");
+    const sessionId = await parkedSession(asked.approvalId);
+
+    // The model words the call anew, so the approved input would run in its place. The run
+    // ends while the call waits for its judge.
+    const executed: unknown[] = [];
+    const ending = new AbortController();
+    const sessionRootDir = mkdtempSync(join(root, "stopped-"));
+    await runChatLoop({
+      model: "test-model",
+      instructions: "approvals test",
+      runContext: createRunContext({ sessionId, abortSignal: ending.signal }),
+      sessionRootDir,
+      singleTurn: true,
+      seedMessages: [{ role: "user", content: "go" }],
+      permissionMode: "default",
+      _adapter: calls(12),
+      tools: [gated((i) => executed.push(i))],
+      approvals: { store },
+      justificationJudge: async (...asks) => {
+        ending.abort();
+        return allows(...asks);
+      },
+    }).catch(() => {});
+    expect(executed).toEqual([]);
+    const results = readSessionLines(sessionRootDir).filter((l) => l.kind === "tool_result");
+    expect(results.map((l) => l.payload?.["content"])).toEqual(["not run: the turn was stopped"]);
+
+    // The grant is still there for the next run.
+    const next = await runSingleTurn({
+      _adapter: calls(approved.x),
+      tools: [gated((i) => executed.push(i))],
+      approvals: { store },
+      justificationJudge: allows,
+      _sessionId: sessionId,
+    });
+    expect(next.result).toBe("done");
+    expect(executed).toEqual([approved]);
+  });
+
+  test.each([
+    ["is spent", "not run: the turn was stopped (its approval is already used)"],
+    ["is refused", "not run: the turn was stopped"],
+  ])(
+    "a call that a stop meets while its approval %s does not run, and is not asked for again",
+    async (how, said) => {
+      const executed: unknown[] = [];
+      const calls = () => scriptedAdapter([[use("tu_1", "danger", { x: 12 })], [text("done")]]);
+      const tools = [dangerTool((i) => executed.push(i))];
+      const first = await runSingleTurn({
+        _adapter: calls().adapter,
+        tools,
+        approvals: { store },
+      });
+      const asked = first.events.find((e) => e.kind === "approval_requested");
+      if (asked?.kind !== "approval_requested") throw new Error("expected a park");
+      await store.resolve(asked.approvalId, "grant", "tester");
+      const sessionId = await parkedSession(asked.approvalId);
+
+      const ending = new AbortController();
+      const sessionRootDir = mkdtempSync(join(root, "stopped-"));
+      const events: TraceEvent[] = [];
+      const runContext = createRunContext({ sessionId, abortSignal: ending.signal });
+      runContext.eventBus.subscribe((ev) => void events.push(ev));
+      const stopping: PendingApprovalStore = {
+        ...store,
+        consume: async (...asks) => {
+          const record = await store.get("danger", hashApprovalInput("danger", { x: 12 }));
+          const answer =
+            how === "is spent" || record === null
+              ? await store.consume(...asks)
+              : ({ outcome: "refused", reason: "expired", record } as const);
+          ending.abort();
+          return answer;
+        },
+      };
+      await runChatLoop({
+        model: "test-model",
+        instructions: "approvals test",
+        runContext,
+        sessionRootDir,
+        singleTurn: true,
+        seedMessages: [{ role: "user", content: "go" }],
+        permissionMode: "default",
+        _adapter: calls().adapter,
+        tools,
+        approvals: { store: stopping },
+      });
+      expect(ending.signal.aborted).toBe(true);
+      expect(executed).toEqual([]);
+      const results = readSessionLines(sessionRootDir).filter((l) => l.kind === "tool_result");
+      expect(results.map((l) => l.payload)).toMatchObject([{ content: said, isError: true }]);
+      expect(events.filter((e) => e.kind === "approval_requested")).toEqual([]);
+    },
+  );
+
   test("resume after a deny denies the tool with a note (no park, run continues)", async () => {
     const first = await runSingleTurn({
       _adapter: scriptedAdapter([[use("tu_1", "danger", { x: 9 })], [text("done")]]).adapter,

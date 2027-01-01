@@ -13,10 +13,8 @@
  * receipt is written to Home's workspace ledger before the vault changes. A note's words
  * and a profile's name are typed or piped in, never put on the command line.
  */
-import { spawnSync } from "node:child_process";
 import { fstatSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import {
   type LocalIdentity,
   ensureAccessSetUp,
@@ -64,7 +62,9 @@ import {
   openVault,
 } from "@crewhaus/people/vault";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { resolveHangarRoot } from "./hangar-cmd";
+import { hideTypedInput, stdinReader } from "./hidden-input";
 import { buildProductionKnowledgeRedactor } from "./knowledge-redactor";
 import {
   erasurePortsFor,
@@ -72,6 +72,7 @@ import {
   harnessDataPathFor,
   peopleRuntime,
 } from "./people-runtime";
+import { printableLines } from "./printable";
 import type { CliFamily } from "./verbs";
 
 export type PeopleCommandResult = {
@@ -355,23 +356,6 @@ type Session = {
   readonly loadRedactor: () => Promise<void>;
 };
 
-function stdinReader(): { read: () => Promise<string | undefined>; close: () => void } {
-  let lines: AsyncIterator<string> | undefined;
-  let close = (): void => undefined;
-  return {
-    read: async () => {
-      if (lines === undefined) {
-        const rl = createInterface({ input: process.stdin, terminal: false });
-        close = () => rl.close();
-        lines = rl[Symbol.asyncIterator]();
-      }
-      const next = await lines.next();
-      return next.done === true ? undefined : next.value;
-    },
-    close: () => close(),
-  };
-}
-
 /** Whether a descriptor is a regular file; `undefined` when it cannot be told. */
 export function isRegularFileFd(fd: number): boolean | undefined {
   try {
@@ -379,28 +363,6 @@ export function isRegularFileFd(fd: number): boolean | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** `stty -echo` on the controlling terminal, undone by the returned function or on Ctrl-C. */
-function hideTypedInput(): (() => void) | undefined {
-  if (process.platform === "win32") return undefined;
-  const stty = (setting: string): boolean => {
-    try {
-      return spawnSync("stty", [setting], { stdio: ["inherit", "ignore", "ignore"] }).status === 0;
-    } catch {
-      return false;
-    }
-  };
-  if (!stty("-echo")) return undefined;
-  const onInterrupt = (): void => {
-    stty("echo");
-    process.exit(130);
-  };
-  process.once("SIGINT", onInterrupt);
-  return () => {
-    process.removeListener("SIGINT", onInterrupt);
-    stty("echo");
-  };
 }
 
 function sessionFor(opts: PeopleCommandOptions, line: () => Promise<string | undefined>): Session {
@@ -445,7 +407,7 @@ function sessionFor(opts: PeopleCommandOptions, line: () => Promise<string | und
     isTTY: opts.isTTY ?? process.stdin.isTTY === true,
     stdinIsFile: "stdinIsFile" in opts ? opts.stdinIsFile : isRegularFileFd(0),
     hideInput: opts.hideInput ?? hideTypedInput,
-    prompt: opts.prompt ?? ((text) => void process.stderr.write(text)),
+    prompt: opts.prompt ?? ((text) => void process.stderr.write(printableLines(text))),
     line,
     vault: () => {
       if (vault !== undefined) return vault;
@@ -496,6 +458,7 @@ function controlFor(session: Session): ReturnType<typeof wireControl> {
   const control = wireControl(
     {
       hangarRoot: session.hangarRoot,
+      ...homeAddress(session.hangarRoot),
       identity: session.identity,
       now: session.now,
       probe: withOwnStartTime(createProcessOps()),

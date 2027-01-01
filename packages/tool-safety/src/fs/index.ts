@@ -94,6 +94,7 @@ export {
   physicalPlace,
   placeOnDisk,
   placesOverlap,
+  readLinkText,
   relativeToPlace,
   resolveAmong,
   resolveContained,

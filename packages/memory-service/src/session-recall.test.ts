@@ -301,6 +301,19 @@ describe("a conversation that used private profile notes is not recalled", () =>
     expect(await recalled(indexDir, 1)).toEqual([PLAIN]);
   });
 
+  test("a log that can't say who ran in it leaves the others as they are", async () => {
+    const indexDir = harness(true);
+    const sessions = join(indexDir, "..", "sessions");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, "sess_00000000000000e1.jsonl"), '{"kind":"run_stamp\n');
+    expect(await recalled(indexDir, 20)).toEqual(Object.keys(plain).sort());
+    // Its own summary, from a release that wrote down no runs, is not recalled.
+    writeFileSync(join(sessions, "sess_00000000000000b7.jsonl"), '{"kind":"run_stamp\n');
+    const b7 = summary({ sessionId: "sess_00000000000000b7", outcome: "export" });
+    writeFileSync(join(indexDir, "sess_00000000000000b7.json"), JSON.stringify(b7));
+    expect(await recalled(indexDir, 20)).toEqual([PLAIN, B6].sort());
+  });
+
   test("beside one that can't be read, nor is one started by a run that none names", async () => {
     const indexDir = harness(true);
     const damaged = Object.keys(kept).filter((id) => /(b4|d[34])$/.test(id));

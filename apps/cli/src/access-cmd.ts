@@ -71,6 +71,7 @@ import { systemClock } from "@crewhaus/harness-supervisor";
 import { formatApprovalAge } from "./approvals-cli";
 import { directControl } from "./daemon-cmd";
 import { defaultIsPidAlive, readHangarLock, resolveHangarRoot } from "./hangar-cmd";
+import { printable } from "./printable";
 import { cliRunHome } from "./runs-cmd";
 import type { CliFamily } from "./verbs";
 
@@ -1269,13 +1270,15 @@ export async function terminalConfirm(
   const { createInterface } = await import("node:readline");
   const input = streams.input ?? process.stdin;
   const output = streams.output ?? process.stdout;
-  for (const line of shown) output.write(`${line}\n`);
+  for (const line of shown) output.write(`${printable(line)}\n`);
   const rl = createInterface({ input, output });
   try {
     return await new Promise<boolean>((resolve) => {
       rl.once("close", () => resolve(false));
       rl.once("SIGINT", () => resolve(false));
-      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+      rl.question(printable(`${question} [y/N] `), (answer) =>
+        resolve(/^y(es)?$/i.test(answer.trim())),
+      );
     });
   } finally {
     rl.close();

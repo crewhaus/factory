@@ -35,7 +35,7 @@ import {
 } from "./types";
 
 /** The landing file of an older knowledge sync, beside the spec files. */
-const LEGACY_SHARED_FILE = "shared.jsonl";
+export const LEGACY_SHARED_FILE = "shared.jsonl";
 /** What is refused to an item nobody marked. */
 export const NOT_PERSONAL = "This isn't marked as personal data. Forget or archive it instead.";
 

@@ -47,6 +47,7 @@ import {
 import { cliAuthorizeActor } from "./control-authority";
 import { agentToolRefusal } from "./create-job";
 import { type FromHere, fromHere } from "./from-here";
+import { homeAddress } from "./github-access";
 import { shellQuote } from "./schedule-generate";
 import { cliVersion } from "./version";
 
@@ -368,6 +369,7 @@ export async function runDeployCommand(
   const control = wireControl(
     {
       hangarRoot: resolveHangarRoot(env),
+      ...homeAddress(resolveHangarRoot(env), options.cwd),
       supervisorFor: () => undefined,
       drainRequest: () => async () => undefined,
       identity: currentLocalIdentity(),

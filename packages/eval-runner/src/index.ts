@@ -487,6 +487,13 @@ const logger = createLogger({ bindings: { module: "eval-runner" } });
 export const JUDGE_CALIBRATION_RELPATH = join(".crewhaus", "judge-calibration.json");
 
 /**
+ * The key of the calibration that every spec with none of its own is judged by. A
+ * calibration of a spec whose name cannot be read is filed under it. A spec may carry this
+ * name too.
+ */
+export const FALLBACK_CALIBRATION_KEY = "default";
+
+/**
  * 0.6.0 §6.2 — the key a calibration entry is filed under inside a spec's
  * `byPair` map: the AGENT ARM the samples were served by and the JUDGE MODEL
  * that graded them. One writer (`judge calibrate --by-model`) and one reader
@@ -1905,7 +1912,7 @@ function loadJudgeCalibration(
     string,
     { minScore?: unknown; byPair?: unknown } | undefined
   >;
-  const specKey = record[specName] !== undefined ? specName : "default";
+  const specKey = record[specName] !== undefined ? specName : FALLBACK_CALIBRATION_KEY;
   const entry = record[specKey];
   if (entry === undefined) return undefined;
   // 0.6.0 §6.2 — the per-(arm, judge) cuts `judge calibrate --by-model`

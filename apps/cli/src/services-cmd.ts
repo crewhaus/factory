@@ -46,6 +46,7 @@ import {
   slackScopes,
   startResponder,
 } from "@crewhaus/service-setup";
+import { printableLines } from "./printable";
 
 /** Thrown on a malformed `--services` value; the dispatch arm calls `die()`. */
 export class InvalidServicesFlagError extends Error {
@@ -285,7 +286,8 @@ export function terminalIo(ask?: (q: string, secret: boolean) => Promise<string>
       ? {}
       : {
           prompt: (q: string, o: { secret: boolean }) =>
-            ask(q, o.secret).then((v) => (v === "" ? undefined : v)),
+            // A step's question may hold line breaks of its own.
+            ask(printableLines(q), o.secret).then((v) => (v === "" ? undefined : v)),
         }),
   };
   return io;

@@ -1,7 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { WORKSPACE_BINDINGS_FILE } from "@crewhaus/control-records";
 import { EXIT_CODES } from "@crewhaus/errors";
 import { buildReport } from "@crewhaus/preflight";
 import type { GateDecision, GateOptions } from "./gate";
@@ -996,6 +1009,98 @@ describe("a start that cannot launch", () => {
     expect(h.ops.children).toHaveLength(1);
     expect(h.supervisor.snapshot().state).toBe("stopped");
   });
+});
+
+describe("the repository bindings a start clears", () => {
+  /** A supervisor, the place its harness's bindings go, and what stood there at each spawn. */
+  function planting(target: string) {
+    const atSpawn: boolean[] = [];
+    let file = "";
+    const there = () => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+    const h = setup(target, {
+      wrapOps: (ops) => ({
+        ...ops,
+        spawn: (request) => {
+          atSpawn.push(there());
+          return ops.spawn(request);
+        },
+      }),
+    });
+    file = join(h.dir, WORKSPACE_BINDINGS_FILE);
+    mkdirSync(dirname(file), { recursive: true });
+    return { h, file, atSpawn };
+  }
+
+  test("a file that is there is gone when the harness is spawned", async () => {
+    for (const target of ["channel", "cli"]) {
+      const { h, file, atSpawn } = planting(target);
+      writeFileSync(file, '{"v":1,"repositories":[]}\n');
+      expect((await h.supervisor.start()).ok).toBe(true);
+      expect([target, atSpawn]).toEqual([target, [false]]);
+    }
+  });
+
+  test("a link there is gone too, and the file it points at keeps its bytes", async () => {
+    const { h, file, atSpawn } = planting("channel");
+    const outside = join(h.dir, "kept.json");
+    writeFileSync(outside, '{"kept":true}\n');
+    try {
+      symlinkSync(outside, file);
+    } catch (err) {
+      // Windows makes a link only for an account that may.
+      if ((err as NodeJS.ErrnoException).code === "EPERM") return;
+      throw err;
+    }
+    expect((await h.supervisor.start()).ok).toBe(true);
+    expect(atSpawn).toEqual([false]);
+    expect(readFileSync(outside, "utf8")).toBe('{"kept":true}\n');
+  });
+
+  test("while they can't be cleared the start is refused, and nothing is made for the run", async () => {
+    const { h, file, atSpawn } = planting("channel");
+    mkdirSync(file);
+    const refused = await h.supervisor.start();
+    expect(refused).toMatchObject({ ok: false, reason: "plan-failed", stage: "plan" });
+    const said = refused.ok || refused.reason !== "plan-failed" ? "" : refused.error.message;
+    expect(said).toContain(".crewhaus/run/control/work/bindings.json can't be cleared");
+    expect(said).toContain("Remove it, then start again.");
+    expect(said).not.toContain(h.dir);
+    expect(atSpawn).toEqual([]);
+    expect(h.supervisor.snapshot()).toMatchObject({ state: "stopped" });
+    expect(h.supervisor.snapshot().runId).toBeUndefined();
+    expect(readRunfile(h.dir)).toBeUndefined();
+    expect(readRunLedger(h.dir)).toEqual([]);
+    const logs = join(runDir(h.dir), "logs");
+    expect(existsSync(logs) ? readdirSync(logs) : []).toEqual([]);
+    rmSync(file, { recursive: true });
+    expect((await h.supervisor.start()).ok).toBe(true);
+    expect(atSpawn).toEqual([false]);
+  });
+
+  // Root opens every folder, and Windows has no such modes.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "while their folder is closed the start is refused, and opened again they are cleared",
+    async () => {
+      for (const mode of [0o000, 0o600]) {
+        const { h, file, atSpawn } = planting("channel");
+        writeFileSync(file, '{"v":1,"repositories":[]}\n');
+        chmodSync(dirname(file), mode);
+        const refused = await h.supervisor.start();
+        chmodSync(dirname(file), 0o700);
+        expect([mode, refused]).toMatchObject([
+          mode,
+          { ok: false, reason: "plan-failed", stage: "plan" },
+        ]);
+        const said = refused.ok || refused.reason !== "plan-failed" ? "" : refused.error.message;
+        expect(said).toContain(".crewhaus/run/control/work/bindings.json can't be cleared");
+        expect(said).not.toContain(h.dir);
+        expect(atSpawn).toEqual([]);
+        expect(h.supervisor.snapshot()).toMatchObject({ state: "stopped" });
+        expect((await h.supervisor.start()).ok).toBe(true);
+        expect(atSpawn).toEqual([false]);
+      }
+    },
+  );
 });
 
 describe("a run whose records can't be written", () => {

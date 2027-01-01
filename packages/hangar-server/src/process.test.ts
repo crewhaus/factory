@@ -274,7 +274,9 @@ describe("process control", () => {
       for (const row of rows) expect(append(ledger, row).ok).toBe(true);
       const use = { at, session, run: touched, grant: mintId("pgr"), rev: 1, slot: "asker" };
       const written = { ...use, purpose: "work", domains: [], claims: 0 };
-      expect(await appendTouchedRow(dir, written)).toBe(true);
+      expect(
+        await appendTouchedRow(dir, written, { sessionRoot: join(dir, ".crewhaus", "sessions") }),
+      ).toBe(true);
       const failed = { kind: "run_failed", runId: touched, detail: CANARY };
       t.ops?.last()?.writeLog(`it stopped\n${JSON.stringify(failed)}\n`);
       t.ops?.last()?.exit(1, null);
@@ -310,7 +312,11 @@ describe("process control", () => {
         const use = async (): Promise<void> => {
           const used = { at, session, run, grant: mintId("pgr"), rev: 1, slot: "asker" };
           const written = { ...used, purpose: "work", domains: [], claims: 0 };
-          expect(await appendTouchedRow(dir, written)).toBe(true);
+          expect(
+            await appendTouchedRow(dir, written, {
+              sessionRoot: join(dir, ".crewhaus", "sessions"),
+            }),
+          ).toBe(true);
         };
         if (touched === "yes") await use();
         const failed = { kind: "run_failed", runId: run, detail: `${CANARY} ${TOKEN}` };
@@ -368,7 +374,11 @@ describe("process control", () => {
         if (touched) {
           const used = { at, session, run, grant: mintId("pgr"), rev: 1, slot: "asker" };
           const written = { ...used, purpose: "work", domains: [], claims: 0 };
-          expect(await appendTouchedRow(dir, written)).toBe(true);
+          expect(
+            await appendTouchedRow(dir, written, {
+              sessionRoot: join(dir, ".crewhaus", "sessions"),
+            }),
+          ).toBe(true);
         }
         const line = { kind: "turn_end", runId: run, sessionId: session };
         t.ops?.last()?.writeLog(`${JSON.stringify(line)}\n`);

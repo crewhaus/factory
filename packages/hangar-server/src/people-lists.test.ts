@@ -120,7 +120,9 @@ async function touch(dir: string, session: string, run?: string): Promise<void> 
   const why = { slot: "asker", purpose: "communication", domains: ["work"], claims: 1 };
   const by = run !== undefined ? { run } : {};
   const use = { at: AT, session, ...by, grant: mintId("pgr"), rev: 1, ...why };
-  expect(await appendTouchedRow(dir, use)).toBe(true);
+  expect(
+    await appendTouchedRow(dir, use, { sessionRoot: join(dir, ".crewhaus", "sessions") }),
+  ).toBe(true);
 }
 
 const said = logLine("user_message", { content: "hello" }, AT);
@@ -1486,6 +1488,61 @@ test("a list says so when whether a row it kept back used notes couldn't be told
   // One with no access to the content is told that, and no more.
   expect((await said3(neither)).slice(1)).toEqual(sure.slice(1));
 }, 60_000);
+
+test("a run and a file of a conversation that can't be placed are withheld, and a plain one's are served", async () => {
+  const h = await home.harness("lists-untold");
+  const [lost, plain, bare] = [mintRunId(), mintRunId(), mintRunId()];
+  const [LOST, OTHER] = [sess(6), sess(7)];
+  const stamp = (run: string) => logLine("run_stamp", { run }, AT);
+  talk(h.dir, TOUCHED, [said]);
+  talk(h.dir, LOST, [stamp(lost), said]);
+  talk(h.dir, OTHER, [stamp(plain), said]);
+  row(h.dir, lost, { session: LOST });
+  row(h.dir, plain, { session: OTHER });
+  // A run that names no conversation.
+  row(h.dir, bare);
+  await touch(h.dir, TOUCHED);
+  const pagesOf = (run: string, session?: string): string[] => [
+    `/api/v1/runs/${run}/inspect`,
+    `/api/v1/runs/${run}/timeline`,
+    `/api/v1/runs/${run}/raw`,
+    `/api/v1/runs/${run}/export`,
+    ...(session !== undefined ? [rawOf(h, `sessions/${session}.jsonl`)] : []),
+  ];
+  const { content } = await readersOf(h);
+  const answers = async (paths: readonly string[]) => {
+    const out: number[] = [];
+    for (const path of paths) out.push((await content(path)).status);
+    return out;
+  };
+  const [served, kept] = [Array(5).fill(200), Array(5).fill(403)];
+  const whole = readFileSync(join(h.dir, ".crewhaus", "sessions", `${LOST}.jsonl`), "utf8");
+  expect(await answers(pagesOf(lost, LOST))).toEqual(served);
+  put(h.dir, `sessions/${LOST}.jsonl`, `{"kind":"run_stamp\n${jsonl([said])}`);
+  expect(await answers(pagesOf(lost, LOST))).toEqual(kept);
+  expect(await answers(pagesOf(bare))).toEqual(kept.slice(1));
+  expect(await answers(pagesOf(plain, OTHER))).toEqual(served);
+  put(h.dir, `sessions/${LOST}.jsonl`, whole);
+  expect(await answers(pagesOf(lost, LOST))).toEqual(served);
+  expect(await answers(pagesOf(bare))).toEqual(served.slice(1));
+}, 60_000);
+
+test("only the people check places a conversation itself", () => {
+  const asks = readdirSync(import.meta.dir, { recursive: true, encoding: "utf8" })
+    .filter((rel) => rel.endsWith(".ts") && !rel.endsWith(".test.ts"))
+    .map((rel) => [rel.split("\\").join("/"), readFileSync(join(import.meta.dir, rel), "utf8")]);
+  expect(asks.length).toBeGreaterThan(100);
+  const naming = (word: string) =>
+    asks.flatMap(([rel, text]) => ((text as string).includes(word) ? [rel] : [])).sort();
+  expect(naming("touchedKeptBeforePlacing")).toEqual(["people-marks.ts", "sessions.ts"]);
+  // Who else asks what the records say of a conversation goes through `touchedKept`.
+  expect(naming("touchedKept(")).toEqual([
+    "inspect.ts",
+    "people-marks.ts",
+    "sessions.ts",
+    "v1/runs.ts",
+  ]);
+});
 
 test("an answer that has something else to note says both", async () => {
   const dir = scratch();

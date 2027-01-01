@@ -1,6 +1,6 @@
 /**
  * Loopback fakes of the services a harness talks to: a model provider, Slack,
- * GitHub, Thredz and SMTP. Test-only and never published. A dependency-free
+ * GitHub, Cloudflare, Thredz and SMTP. Test-only and never published. A dependency-free
  * leaf, so any package's tests can start a fake with no cycle.
  */
 export {
@@ -31,6 +31,13 @@ export {
   fakeGitHub,
   writeFiles,
 } from "./github";
+export {
+  type FakeCloudflare,
+  type FakeCloudflareOptions,
+  type FakeDnsRecord,
+  type FakeTunnel,
+  fakeCloudflare,
+} from "./cloudflare";
 export {
   type FakeThredz,
   type FakeThredzArticle,

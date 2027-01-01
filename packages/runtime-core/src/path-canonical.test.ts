@@ -3,7 +3,7 @@
  * reads it (permission-integration#1). The end-to-end cases, through
  * runChatLoop, are in `permission-subject.test.ts`.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -20,6 +20,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as os from "node:os";
 import { homedir, hostname, tmpdir } from "node:os";
 import * as path from "node:path";
 import {
@@ -2137,6 +2138,37 @@ describe("where a text from a tool that declares no paths lands", () => {
       expect(lands(`${share}/up/hangar/x`, share)).toEqual(inBase("hangar/x"));
       const [first] = root.split("/").filter((name) => name !== "");
       expect(lands(`//${first}2/up/x`, share)).toEqual([`/${first}2/up/x`]);
+    });
+  });
+
+  test("and so is a share on the computer the home directory lies on", () => {
+    const share = `/${base}/hangar`;
+    const homes = spyOn(os, "homedir").mockReturnValue(share);
+    // This system takes one of the two `/` off; Windows keeps the share.
+    const { resolve } = path;
+    const kept = spyOn(path, "resolve").mockImplementation((...names) =>
+      names[0]?.startsWith("//") ? names[0] : resolve(...names),
+    );
+    try {
+      onPlatform("win32", () => {
+        expect(lands(`/${root}/up/hangar/x`)).toEqual(inBase("hangar/x"));
+      });
+    } finally {
+      kept.mockRestore();
+      homes.mockRestore();
+    }
+  });
+
+  test("a share that is a whole drive is that drive too, whatever name its computer has", () => {
+    onPlatform("win32", () => {
+      // Read with this system's names, `C:` is a name in the workspace.
+      symlinkSync(base, path.join(root, "C:"));
+      expect(lands("//other/C$/hangar/x")).toEqual(["/other/C$/hangar/x", ...inBase("hangar/x")]);
+      expect(lands("\\\\other\\C$/hangar/x")).toContain(path.join(base, "hangar", "x"));
+      expect(lands("//?/UNC/other/C$/hangar/x")).toContain(path.join(base, "hangar", "x"));
+      for (const text of ["//other/C$x/hangar/x", "//other/docs/C$/hangar/x"]) {
+        expect(lands(text)).toEqual([path.normalize(text)]);
+      }
     });
   });
 

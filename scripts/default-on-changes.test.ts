@@ -44,6 +44,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -220,7 +221,13 @@ import {
 } from "../packages/preflight/src/index";
 import { openScoreboard } from "../packages/routing-store/src/index";
 import { createRunContext, tagContent } from "../packages/run-context/src/index";
+import {
+  QUESTION_ROWS,
+  approvalQuestion,
+  approves,
+} from "../packages/runtime-core/src/approval-question";
 import { requiredClassFor } from "../packages/runtime-core/src/decision-binding";
+import { createCliOutput } from "../packages/runtime-core/src/spinner";
 import {
   MEMORY_FLOOR_TARGETS,
   credentialFileRoots,
@@ -228,6 +235,7 @@ import {
   runtimeStateRoots,
   storeFileRoots,
 } from "../packages/runtime-core/src/state-roots";
+import { verifyToken } from "../packages/service-setup/src/index";
 import {
   allowSingleOwner,
   createPendingApprovalStore,
@@ -2064,14 +2072,26 @@ describe("the release notes name what a tool asks about the entry it changes", (
       if (!(await apply(link("round", "round"))).applied) {
         expect(bullet).toContain("or whose target cannot be looked up: a loop of links");
       }
-      if (!(await apply(link("y", ".") + link("l", "Y/target"))).applied) {
-        expect(bullet).toContain("some disks hold as one with another name of the patch");
+      symlinkSync(".", join(ws, "aside"));
+      const patch = "--- /dev/null\n+++ b/aside/x\n@@ -0,0 +1 @@\n+x\n";
+      let refused = 0;
+      for (const mode of [{}, { index: true }, { threeWay: true }]) {
+        const out = JSON.parse(String(await gitApplyPatch.execute({ patch, ...mode })));
+        if (!out.applied) refused += 1;
+      }
+      if (refused === 3) {
+        expect(bullet).toContain("beyond a symbolic link");
+        expect(bullet).toContain("refused in every mode");
+      }
+      const both = link("put", "src") + patch.replace("aside/x", "put/x");
+      if (!(await apply(both)).applied) {
+        expect(bullet).toContain("when one name in it lies below another");
       }
     } finally {
       process.chdir(cwd);
       rmSync(ws, { recursive: true, force: true });
     }
-    // It starts git some fifteen times.
+    // It starts git some forty times.
   }, 20_000);
 });
 
@@ -3432,7 +3452,7 @@ describe("the release notes name what guarded spec writes change for every harne
     const run = functionBody(read("apps/cli/src/index.ts"), "async function runRun(");
     const disclose = run.indexOf("discloseSurfaceChange(absSpec, yamlText);");
     expect(disclose).toBeGreaterThan(-1);
-    expect(run.indexOf("runRunCli(args, ir, specPath)")).toBeGreaterThan(disclose);
+    expect(run.indexOf("runRunCli(args, ir, specPath, specHash)")).toBeGreaterThan(disclose);
     expect(run.indexOf("runRunBrowser(args, ir, ")).toBeGreaterThan(disclose);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-disclose-")));
     try {
@@ -4478,7 +4498,9 @@ describe("the release notes name what the decision service changes for every har
     const commonAt = serve.indexOf("const commonOptions = {");
     expect(commonAt).toBeGreaterThan(-1);
     expect(callOf(serve, commonAt)).toMatch(/\n {4}specDir,\n {4}specFile,\n/);
-    expect(cli).toContain("await buildServeRuntime(args, cliIr, runSpecDirOf(absSpec), absSpec);");
+    expect(cli).toMatch(
+      /await buildServeRuntime\(\s*args,\s*cliIr,\s*runSpecDirOf\(absSpec\),\s*absSpec,\s*specRevision\(yamlText\),?\s*\);/,
+    );
     // `crewhaus changes check` names the real directory of the spec the change targets.
     const quality = readFileSync(join(ROOT, "apps", "cli", "src", "quality-runners.ts"), "utf8");
     const qualityAt = quality.indexOf("runEvalCore({");
@@ -4678,13 +4700,21 @@ describe("the release notes name what permission suggestions and state backups l
     expect(retire.split('join(plan.archiveDir, "crewhaus-state")')).toHaveLength(2);
     // `crewhaus retire` runs its steps in `retire-cmd.ts`, which `runRetire` calls.
     const cli = readFileSync(join(ROOT, "apps", "cli", "src", "retire-cmd.ts"), "utf8");
-    expect(
-      cli.split('removeRunTokens(join(plan.archiveDir, "crewhaus-state"))').slice(1),
-    ).toHaveLength(1);
-    expect(
-      cli.split('peopleLines(join(plan.archiveDir, "crewhaus-state"), o.includePeople)').slice(1),
-    ).toHaveLength(1);
-    expect(cli.split("removePeopleArtifacts(stateDir)").slice(1)).toHaveLength(1);
+    expect(cli.split('const archived = join(plan.archiveDir, "crewhaus-state");')).toHaveLength(2);
+    expect(cli.split("removeRunTokens(archived)")).toHaveLength(2);
+    // What goes is what the live state said before it moved: the archive is asked nothing.
+    expect(cli.split("peopleLines(archived, leftOut)")).toHaveLength(2);
+    expect(cli.split("leaveOutOfArchive(stateDir, found)")).toHaveLength(2);
+    expect(cli.split("await askForArchive(o.harnessDir, env)")).toHaveLength(3);
+    const copies = readFileSync(join(ROOT, "apps", "cli", "src", "state-backup.ts"), "utf8");
+    const steps = [
+      'leaveOutConversations(archived, found, { unreadPart: "refuse" })',
+      'leaveOutConversationLines(archived, found, { unreadPart: "refuse" })',
+      "removePeopleArtifacts(archived, found)",
+    ].map((call) => [copies.split(call).length, copies.indexOf(call)] as const);
+    expect(steps.map(([times]) => times)).toEqual([2, 2, 2]);
+    const order = steps.map(([, at]) => at);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
 
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-retire-")));
     try {
@@ -4740,11 +4770,12 @@ describe("the release notes name what permission suggestions and state backups l
     expect(verifyAt).toBeGreaterThan(-1);
     expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(verifyAt);
     // Only from the archived state where the tool finds it.
-    const guardAt = tool.indexOf("result.removedState && isDirectory(archivedStateDir)");
+    const guardAt = tool.indexOf("result.removedState && isOwnDirectory(archivedStateDir)");
     expect(guardAt).toBeGreaterThan(verifyAt);
     expect(tool.indexOf("removeRunTokens(archivedStateDir)")).toBeGreaterThan(guardAt);
-    expect(tool.split("removePeopleArtifacts(archivedStateDir)")).toHaveLength(2);
-    expect(tool.indexOf("removePeopleArtifacts(archivedStateDir)")).toBeGreaterThan(guardAt);
+    // A harness that holds people records is a person's to retire: asked before the plan is
+    // shown, and again right before the state moves.
+    expect(tool.split("stateHoldsPeople(realpathSync(stateDir))")).toHaveLength(3);
     const imports = tool.slice(0, tool.indexOf('} from "@crewhaus/harness-lifecycle";'));
     expect(imports.slice(imports.lastIndexOf("import {"))).toContain("RUN_TOKEN_FILES,");
 
@@ -4798,7 +4829,7 @@ describe("the release notes name where profile data is left out by default", () 
       const facts = await readHarnessFactStates(dir);
       expect(facts.live.map((f) => f.text)).toEqual(["an ordinary fact"]);
       expect(facts.peopleLeftOut).toBe(1);
-      // The state a retire keeps (both retire paths call this on it).
+      // The state a retire keeps.
       expect(removePeopleArtifacts(stateDir)).toEqual(["run/control/people/touched.jsonl"]);
       expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
     } finally {
@@ -4812,6 +4843,81 @@ describe("the release notes name where profile data is left out by default", () 
       "`crewhaus retire`",
       "`HarnessRetire`",
       "`knowledge sync --push`",
+    ]) {
+      expect(bullet).toContain(word);
+    }
+  });
+
+  test("a default backup and a retired archive leave out what a conversation that used one saved", async () => {
+    const { createStateBackup, leaveOutConversationLines, leaveOutConversations } = await import(
+      "../apps/cli/src/state-backup"
+    );
+    const { createMemoryStore } = await import("../packages/memory-store/src/index");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-saved-")));
+    try {
+      const stateDir = join(dir, ".crewhaus");
+      const [used, plain] = ["sess_00000000000000a1", "sess_00000000000000b2"];
+      const run = "run_00000000000000a1";
+      const put = (rel: string, text: string): void => {
+        mkdirSync(dirname(join(stateDir, rel)), { recursive: true });
+        writeFileSync(join(stateDir, rel), text);
+      };
+      put(
+        "run/control/people/touched.jsonl",
+        `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: used, run })}\n`,
+      );
+      const rating = (sessionId: string) => `${JSON.stringify({ sessionId, turnNumber: 1 })}\n`;
+      put("feedback/web.jsonl", rating(used as string) + rating(plain as string));
+      put(`run/control/inputs/${run}.txt`, "what was asked\n");
+      const facts = createMemoryStore({ specName: "bot", rootDir: join(stateDir, "memories") });
+      for (const sessionId of [used, plain] as string[]) {
+        await facts.remember(`said in ${sessionId}`, [], { provenance: { sessionId } });
+      }
+      const left = { facts: 1, ratings: 1 };
+      // The backup, by its file list, its bytes and its counts.
+      const outFile = join(dir, "b.tar.gz");
+      const backup = await createStateBackup({ stateDir, outFile, crewhausVersion: "test" });
+      expect(backup.conversationsLeftOut).toMatchObject(left);
+      expect(backup.peopleLeftOut).toContain(`run/control/inputs/${run}.txt`);
+      const tar = Bun.spawn(["tar", "-xzOf", outFile], { stdout: "pipe" });
+      const packed = await new Response(tar.stdout).text();
+      expect(await tar.exited).toBe(0);
+      expect(packed).toContain(`said in ${plain}`);
+      expect(packed).not.toContain(used as string);
+      // A copied state, as a retire filters the one it keeps.
+      const copy = join(dir, "crewhaus-state");
+      cpSync(stateDir, copy, { recursive: true });
+      const touched = { sessions: new Set([used as string]), undetermined: false };
+      expect({
+        ...(await leaveOutConversations(copy, touched)),
+        ...leaveOutConversationLines(copy, touched),
+      }).toMatchObject(left);
+      expect(readFileSync(join(copy, "feedback", "web.jsonl"), "utf8")).toBe(
+        rating(plain as string),
+      );
+      expect(readFileSync(join(copy, "memories", "bot.jsonl"), "utf8")).not.toContain(
+        used as string,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const bullet = bulletFor("what a conversation that used a profile saved").replace(/\s+/g, " ");
+    for (const word of [
+      "`crewhaus state backup`",
+      "the archive `crewhaus retire` keeps",
+      "facts, wiki versions, a conversation's own working state",
+      "ratings, review entries, run inputs",
+      "`KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost` and `CheckpointSave` wrote",
+      "the incidents that name it",
+      "the output captured",
+      "`--include-people` keeps them",
+      "Where a backup names something, `crewhaus retire` refuses before it changes anything",
+      "Locks and what an operating system leaves beside the stores' files and the session logs are left out",
+      "`DatasetPut`, `SpecPin`, `HooksManage`, `RouteControl`'s freeze and `ExperimentLedger` write nothing",
+      "`crewhaus retention export`",
+      "`StoreMigrate`",
+      "A harness that never used a profile sees no change in its copies",
+      "leads outside it can't be told",
     ]) {
       expect(bullet).toContain(word);
     }
@@ -6520,14 +6626,14 @@ describe("the release notes name the spec edits Home refuses for a hidden value'
       "return await commitHomeChange(ctx, file, {",
     );
     const preview = bodyOf("export async function previewHomeEdits(", "\n}\n");
-    expect(commit).toContain("placeholderRefusal(before, yamlText)");
-    expect(preview.split("placeholderPreview(before, edits, preview)")).toHaveLength(3);
+    expect(commit).toContain("placeholderRefusal(before, yamlText, ");
+    expect(preview.split("placeholderPreview(before, edits, preview, ")).toHaveLength(3);
     const bullet = bulletFor(
       "Home refuses a spec edit that would write a hidden value's placeholder.",
     );
     expect(bullet).toContain("`[redacted]`");
     expect(bullet).toContain("`«NAME»`");
-    expect(bullet).toContain("does not already hold at that place");
+    expect(bullet.replace(/\s+/g, " ")).toContain("that the file does not already hold.");
     expect(bullet).toContain("whether or not the name is one of the harness's secrets");
     expect(bullet).not.toContain("placeholder for one of the harness's secrets");
     expect(bullet).toContain("`edit_rejected`");
@@ -8661,6 +8767,26 @@ describe("the release notes name the agreement's default-on changes", () => {
         inside: "allow",
         landsOutside: "ask",
       });
+      // A `\` is part of a name on macOS and Linux, so this is one file in Hangar's directory.
+      if (process.platform !== "win32") {
+        const named = evaluateWithReason(
+          {
+            toolName: "Write",
+            input: { path: `${hangar}/x\\..\\..\\y` },
+            operativeValues: canonicalWorkspacePath(`${hangar}/x\\..\\..\\y`, ws),
+            readOnly: false,
+            destructive: true,
+          },
+          "auto",
+          {
+            ...emptyRuleSet,
+            yaml: [{ type: "alwaysAllow", pattern: "Write", source: "yaml" }],
+          },
+          { protectedRoots: roots, workspaceRoots: [ws] },
+        );
+        expect(named.decision).toBe("deny");
+        expect(named.reason).toContain("no rule can allow that");
+      }
       // A tool that declares no paths: each string it carries is compared where it lands, from
       // the working directory and from the home directory, with every link along it followed.
       const { textLandingReader } = await import("../packages/runtime-core/src/path-canonical");
@@ -8717,6 +8843,9 @@ describe("the release notes name the agreement's default-on changes", () => {
       "From a tool that declares no paths, each string that reads as a path, an object's keys and the path a `file:` URL names included, is compared where it lands: from the working directory, or from the home directory when it starts with `~/`, with every link along it followed.",
     );
     expect(floor).toContain("Input too large or too deeply nested to check whole is refused.");
+    expect(floor).toContain(
+      "Each name in a path is read as the system reads it: on macOS and Linux a `\\` is part of a name.",
+    );
   });
 
   test("a paused daemon re-drives only the parked call a person granted, and the bullet says so", () => {
@@ -9160,16 +9289,20 @@ describe("the release notes name where a run's people mark decides what Home ser
         );
         return id;
       });
-      const written = await appendTouchedRow(dir, {
-        at,
-        session: noted,
-        grant: mintId("pgr"),
-        rev: 1,
-        slot: "asker",
-        purpose: "communication",
-        domains: ["work"],
-        claims: 1,
-      });
+      const written = await appendTouchedRow(
+        dir,
+        {
+          at,
+          session: noted,
+          grant: mintId("pgr"),
+          rev: 1,
+          slot: "asker",
+          purpose: "communication",
+          domains: ["work"],
+          claims: 1,
+        },
+        { sessionRoot: join(dir, ".crewhaus", "sessions") },
+      );
       expect(written).toBe(true);
       const deps = { hangarRoot: root, now: () => Date.parse(at) };
       const access = systemAccess("default-on");
@@ -10409,6 +10542,85 @@ describe("the release notes say incident and budget notices go when the number r
   });
 });
 
+describe("the release notes say a question in the terminal shows the whole call", () => {
+  test("a call of up to a hundred rows is approved with y, a longer one only with yes, and a bullet says so", () => {
+    const ask = (msg: string) => approvalQuestion({ toolName: "Send", input: { msg } });
+    const whole = ask(`${"x".repeat(300)}\u202e the end`);
+    expect(whole.shown).toContain("\\u202e the end");
+    expect([approves(whole, "y"), approves(whole, "yes")]).toEqual([true, true]);
+    const part = ask("x".repeat((QUESTION_ROWS + 1) * 80));
+    expect(part.shown).toMatch(/This is not all of it: \d+ characters are not shown\./);
+    expect([approves(part, "y"), approves(part, "yes")]).toEqual([false, true]);
+    expect(QUESTION_ROWS).toBe(100);
+    const msg = `${"x".repeat((QUESTION_ROWS + 1) * 80)} the end`;
+    const declared = approvalQuestion({
+      toolName: "Send",
+      input: { msg },
+      operativeArgs: [{ field: "msg", kind: "text" }],
+    });
+    expect(declared.shown).toContain(msg);
+    expect(ask(msg).shown).not.toContain("the end");
+    const printed: string[] = [];
+    const out = createCliOutput({ enabled: false, write: (s) => void printed.push(s) });
+    out.spinner.hold(); // as while a question is open
+    out.write("what the agent writes");
+    expect(printed).toEqual([]);
+    out.spinner.release();
+    expect(printed).toEqual(["what the agent writes"]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A question in the terminal shows the whole call"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "with control and invisible characters as escapes",
+      "A call longer than a hundred rows says how much is not shown",
+      "runs only after the whole word `yes`",
+      "the fields a tool declares for permission rules (a command, a path) are shown whole, however long they are",
+      "What the agent writes meanwhile appears after the answer",
+      "Compile an interactive harness again",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+
+  test("a stop reaches a tool that is working, and a sub-agent", async () => {
+    const { createAbortTree } = await import("../packages/abort-controller/src/index");
+    const { projectParentHandle } = await import("../packages/agent-context-isolation/src/index");
+    const turn = createAbortTree();
+    // A call hands its tool the signal alone, and a sub-agent it starts the same one.
+    const atWork = (() => turn.child().signal)();
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+    }
+    const handle = projectParentHandle({ abortSignal: atWork } as Parameters<
+      typeof projectParentHandle
+    >[0]);
+    turn.abort();
+    expect([atWork.aborted, handle.abortSignal?.aborted]).toEqual([true, true]);
+
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("A stop reaches what is running"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "by Ctrl-C in the terminal, by its time limit (`limits.turn_timeout_ms`), by the run's (`limits.deadline_ms`)",
+      "with streaming on, by a model call's (`limits.model_call_timeout_ms`)",
+      "a tool that is working is told to stop, and so is a sub-agent, and no further call of that turn runs",
+      "A sub-agent that was stopped is reported to the agent as an error",
+      "An open question in the terminal counts as answered no, and a second Ctrl-C ends the run",
+      "Compile a harness again",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
 describe("the names CrewHaus reserves for itself are never written by the .env tools", () => {
   test("a set of each is refused in upper and lower case, and the bullet names both tools", async () => {
     const { parseEnvDoc, planUpsert } = await import("../packages/tool-secrets/src/lib/envfile");
@@ -10445,6 +10657,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
     const { runChangesCommand } = await import("../apps/cli/src/changes-cmd");
     const { runRunsCommand } = await import("../apps/cli/src/runs-cmd");
     const { startRefusal } = await import("../apps/cli/src/verb-starters");
+    const { calibrationApplyRefusal } = await import("../apps/cli/src/judge-calibrate");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-api-run-")));
     const dir = join(root, "h");
     try {
@@ -10453,6 +10666,19 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         join(dir, "crewhaus.yaml"),
         "name: demo\ntarget: cli\nagent: {model: claude-opus-4-7, instructions: Help.}\nbudget:\n  usd: 5\n  period: {every: month, usd: 1}\n",
       );
+      // A protected criterion, which a judge calibration could move.
+      mkdirSync(join(dir, "eval"));
+      writeFileSync(
+        join(dir, "eval", "graders.yaml"),
+        "graders:\n  - {name: exact, type: exact_match}\ncriteria:\n  - {id: tone, measured_by: [exact], protected: true}\n",
+      );
+      // Two harnesses that protect nothing, with a checks file and a baseline nobody can read.
+      const unread = ["checks", "baseline"].map((name) => join(root, name));
+      const [unreadChecks = "", unreadBaseline = ""] = unread;
+      mkdirSync(join(unreadChecks, "eval"), { recursive: true });
+      symlinkSync(join(dir, "crewhaus.yaml"), join(unreadChecks, "eval", "graders.yaml"));
+      mkdirSync(join(unreadBaseline, ".crewhaus", "evals"), { recursive: true });
+      writeFileSync(join(unreadBaseline, ".crewhaus", "evals", "baselines.json"), "{");
       const base = {
         harnessDir: dir,
         target: "cli",
@@ -10479,6 +10705,12 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         async (env: Record<string, string>) => ({
           exitCode: (await startRefusal(argv, env))?.exitCode ?? 0,
         });
+      const calibrate = (harnessDir: string) => async (env: Record<string, string>) => ({
+        exitCode:
+          calibrationApplyRefusal({ harnessDir, specName: "demo", env }) === undefined
+            ? 0
+            : EXIT_FOR_ERROR.forbidden,
+      });
       const moves: Record<
         string,
         (env: Record<string, string>) => Promise<{ readonly exitCode: number }>
@@ -10505,9 +10737,13 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
         retire: dispatch("retire", "crewhaus.yaml"),
         hangar: dispatch("hangar"),
         "hangar serve": dispatch("hangar", "serve", "--no-open"),
+        "hangar expose": dispatch("hangar", "expose", "--off"),
         "review next": dispatch("review", "next"),
         "rate --adjudicate": dispatch("rate", "--session", "s", "--thumbs", "up", "--adjudicate"),
         "feedback --adjudicate": dispatch("feedback", "--session", "s", "--adjudicate"),
+        "judge calibrate --apply": calibrate(dir),
+        "judge calibrate --apply, the checks file unreadable": calibrate(unreadChecks),
+        "judge calibrate --apply, a baseline unreadable": calibrate(unreadBaseline),
         "runs resume --decision": (env) =>
           runRunsCommand(
             ["resume", "grun_0123456789abcdef", "--decision", "approve", "--harness", dir],
@@ -10583,6 +10819,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "there `--ignore-pause` counts for nothing, so a run, an eval or `daemon submit` on a paused harness exits 39",
       "`budget extend`, `deploy approve`, `work merge` and `revert`",
       "`runs resume --decision`",
+      "applying a judge calibration while a criterion is protected, or while the checks file or a baseline can't be read",
       "adopting, rolling back or live-checking a change",
       "setting Home's model",
       "removing a harness a setup made",
@@ -10594,7 +10831,7 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       "`harness adopt`, `fork`, `remove` and `relocate`",
       "`retire`",
       "`daemon pause`, `resume`, `disable` and `enable`",
-      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `install` and `uninstall`",
+      "`hangar`, `hangar serve`, `open`, `qr`, `rotate-token`, `expose`, `install` and `uninstall`",
       "`login` and `logout`",
       "`runs create`, `cancel` and `retry`",
       "`changes decline` and `withdraw`",
@@ -10606,4 +10843,30 @@ describe("a run the API or `crewhaus runs` starts acts for nobody Home decided",
       expect(bullet).toContain(named);
     }
   }, 20_000); // drives several commands, each through its own control service
+});
+
+describe("the release notes say what a request of `services setup` settles for itself", () => {
+  test("each one checks the certificate and prints nothing, and the list says so", async () => {
+    const sent: RequestInit[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sent.push(init);
+      return Response.json({ success: true, result: { status: "active" } });
+    }) as unknown as typeof fetch;
+    await verifyToken({ apiToken: ["not", "a", "token"].join("-") }, { fetchImpl });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ tls: { rejectUnauthorized: true }, verbose: false });
+    const bullet = (
+      defaultOnBullets(changelog, LATER_HEADINGS).find((b) =>
+        b.includes("`crewhaus services setup` checks"),
+      ) ?? ""
+    ).replace(/\s+/g, " ");
+    for (const named of [
+      "the server's certificate on every request",
+      "whatever the environment says",
+      "prints nothing of what it sends",
+      "export `NODE_EXTRA_CA_CERTS`",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
 });

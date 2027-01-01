@@ -91,6 +91,11 @@ front, which is what `maxBytes` does — a size cap standing in for a deadline
 this package cannot impose, and worth knowing before you point it at an
 enormous log.
 
+**Private conversations.** `SessionSummarize` and `TraceQuery` leave out a
+conversation that used a person's profile, and one that it started, and count
+them (`conversationsLeftOut`). When which ones they are can't be told, they read
+none and say so. `CostSummarize` hands on numbers and adds them all up.
+
 **Honest limits.** A permission report that overstates its reach is worse than
 none, so each tool says what it cannot see. `PermissionAudit` matches the
 tool-name half of a pattern and reports `Bash(git *)` as *conditional* cover

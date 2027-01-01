@@ -15,6 +15,7 @@ import {
   commentOnPull,
   commitChecks,
   mergePull,
+  pullCommits,
   pullFiles,
   withPullsCall,
 } from "./pulls";
@@ -30,6 +31,8 @@ const bodies: Record<string, unknown>[] = [];
 const requests: string[] = [];
 let mergeable = true;
 let fileCount = 0;
+let commitCount = 0;
+let unreadCommit: number | undefined;
 
 /**
  * What a commit's two check lists hold. `total` is the `total_count` sent (`null` sends
@@ -107,6 +110,14 @@ beforeAll(() => {
           })),
         );
       }
+      if (req.method === "GET" && url.pathname === `${base}/pulls/12/commits`) {
+        const rows = Array.from({ length: commitCount }, (_, i) =>
+          i === unreadCommit
+            ? { sha: `c${i}` }
+            : { sha: `c${i}`, commit: { message: `Commit ${i}` } },
+        );
+        return Response.json(pageOf(url, rows));
+      }
       if (req.method === "GET" && url.pathname === `${base}/commits/${HEAD}/check-runs`) {
         return listed(url, lists.runs.length > 100, {
           ...totalOf(lists.runs, lists.runsTotal),
@@ -144,6 +155,8 @@ beforeEach(() => {
   requests.length = 0;
   mergeable = true;
   fileCount = 0;
+  commitCount = 0;
+  unreadCommit = undefined;
   lists = firstChecks();
   afterFirstPage = undefined;
 });
@@ -161,14 +174,52 @@ function call<T>(fn: Parameters<typeof withPullsCall<T>>[1]): Promise<T> {
 }
 
 describe("merging", () => {
-  test("a merge sends the exact head and the method, and answers the merge commit", async () => {
-    const answer = await call((c) => mergePull(c, REPO, 12, { sha: HEAD, method: "squash" }));
-    expect(answer).toEqual({ ok: true, merged: true, sha: MERGED });
-    expect(bodies).toEqual([{ sha: HEAD, merge_method: "squash" }]);
+  const SAID = { title: "Fix the dates (#12)", message: "Merged from Home." } as const;
+
+  test("a merge sends the exact head, the method and the caller's text, and answers the merge commit", async () => {
+    for (const method of ["squash", "merge"] as const) {
+      bodies.length = 0;
+      const answer = await call((c) => mergePull(c, REPO, 12, { sha: HEAD, method, ...SAID }));
+      expect(answer).toEqual({ ok: true, merged: true, sha: MERGED });
+      expect(bodies).toEqual([
+        {
+          sha: HEAD,
+          merge_method: method,
+          commit_title: SAID.title,
+          commit_message: SAID.message,
+        },
+      ]);
+    }
+  });
+
+  test("a rebase makes no commit of its own, and sends no text", async () => {
+    const answer = await call((c) => mergePull(c, REPO, 12, { sha: HEAD, method: "rebase" }));
+    expect(answer).toMatchObject({ ok: true, sha: MERGED });
+    expect(bodies).toEqual([{ sha: HEAD, merge_method: "rebase" }]);
+  });
+
+  test("an empty text, and one that tells the host to skip its checks, are refused before any request", async () => {
+    const word = `[${"skip ci"}]`;
+    const trailer = `${["skip", "checks"].join("-")}: true`;
+    for (const [said, why] of [
+      [{ ...SAID, title: `Fix ${word}` }, "skip its checks"],
+      [{ ...SAID, message: `Merged. ${word}` }, "skip its checks"],
+      [{ ...SAID, message: `Merged.\n\n\n${trailer}` }, "skip its checks"],
+      [{ ...SAID, message: " \n" }, "needs a title and a message"],
+      [{ ...SAID, title: "" }, "needs a title and a message"],
+    ] as const) {
+      const answer = await call((c) =>
+        mergePull(c, REPO, 12, { sha: HEAD, method: "squash", ...said }),
+      );
+      expect(answer).toEqual({ ok: false, status: 0, message: expect.stringContaining(why) });
+    }
+    expect(requests).toEqual([]);
   });
 
   test("a head that moved is a 409 the caller never retries with another SHA", async () => {
-    const answer = await call((c) => mergePull(c, REPO, 12, { sha: MOVED, method: "merge" }));
+    const answer = await call((c) =>
+      mergePull(c, REPO, 12, { sha: MOVED, method: "merge", ...SAID }),
+    );
     expect(answer).toEqual({ ok: false, refused: "head-moved", status: 409 });
     expect(requests.filter((r) => r.startsWith("PUT"))).toHaveLength(1);
   });
@@ -180,7 +231,9 @@ describe("merging", () => {
   });
 
   test("a head that is not a full SHA is refused before any request", async () => {
-    const answer = await call((c) => mergePull(c, REPO, 12, { sha: "main", method: "merge" }));
+    const answer = await call((c) =>
+      mergePull(c, REPO, 12, { sha: "main", method: "merge", ...SAID }),
+    );
     expect(answer.ok).toBe(false);
     expect(requests).toEqual([]);
   });
@@ -195,6 +248,31 @@ describe("what a merge is decided on", () => {
     expect(answer.complete).toBe(true);
     expect(answer.files[149]).toEqual({ path: "src/f149.ts", additions: 2, deletions: 1 });
     expect(requests.filter((r) => r.includes("/files"))).toHaveLength(2);
+  });
+
+  test("the pull request's commits, page by page; at the most a host lists they are not complete", async () => {
+    commitCount = 101;
+    const all = await call((c) => pullCommits(c, REPO, 12));
+    if (!all.ok) throw new Error(all.message);
+    expect(all.complete).toBe(true);
+    expect(all.commits).toHaveLength(101);
+    expect(all.commits[100]).toEqual({ sha: "c100", message: "Commit 100" });
+    expect(requests.filter((r) => r.includes("/pulls/12/commits"))).toHaveLength(2);
+    commitCount = 249;
+    expect(await call((c) => pullCommits(c, REPO, 12))).toMatchObject({ ok: true, complete: true });
+    commitCount = 250;
+    expect(await call((c) => pullCommits(c, REPO, 12))).toMatchObject({
+      ok: true,
+      complete: false,
+    });
+  });
+
+  test("a commit that can't be read leaves the list incomplete", async () => {
+    commitCount = 3;
+    unreadCommit = 1;
+    const answer = await call((c) => pullCommits(c, REPO, 12));
+    expect(answer).toMatchObject({ ok: true, complete: false });
+    expect(answer.ok && answer.commits.map((c) => c.sha)).toEqual(["c0", "c2"]);
   });
 
   test("a skipped run reads SKIPPED, a queued one PENDING, a status by its state", async () => {

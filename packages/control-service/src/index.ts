@@ -42,9 +42,12 @@ export { type AuthorityRead, readAuthority } from "./authority-read";
 export {
   type ChangeDecideClass,
   type DecideAtClassInput,
+  type HomeRecordsRead,
+  homeOwnership,
   homeRootOf,
   isChangeDecideClass,
   mayDecideAtClass,
+  readHomeRecords,
 } from "./decide-class";
 export {
   type AppliedFallback,
@@ -546,8 +549,11 @@ export {
   type GithubCommandHome,
   type GithubCommands,
   type GithubPage,
+  INGRESS_SETTINGS_REF,
+  INGRESS_SET_KIND,
   INTEGRATIONS_RUNTIME,
   githubCommands,
+  ingressSetBody,
   retireRefusal,
 } from "./areas/integrations";
 export { type AccessRecords, hasAccessOnRecord } from "./areas/access-on-record";

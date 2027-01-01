@@ -1572,6 +1572,7 @@
         "@crewhaus/control-contract": "workspace:*",
         "@crewhaus/control-records": "workspace:*",
         "@crewhaus/data-retention-engine": "workspace:*",
+        "@crewhaus/feedback-distill": "workspace:*",
         "@crewhaus/memory-store": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
@@ -2363,6 +2364,9 @@
         "@crewhaus/spec-patch": "workspace:*",
         "yaml": "^2.6.0",
       },
+      "devDependencies": {
+        "service-fakes": "workspace:*",
+      },
     },
     "packages/session-store": {
       "name": "@crewhaus/session-store",
@@ -2867,7 +2871,9 @@
       "name": "@crewhaus/tool-approvals",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/harness-advice": "workspace:*",
         "@crewhaus/session-store": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
@@ -3113,7 +3119,9 @@
       "dependencies": {
         "@crewhaus/audit-log": "workspace:*",
         "@crewhaus/compiler": "workspace:*",
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/preflight": "workspace:*",
         "@crewhaus/spec": "workspace:*",
         "@crewhaus/target-cli": "workspace:*",
@@ -3162,10 +3170,12 @@
       "name": "@crewhaus/tool-dataset",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/dataset-ops": "workspace:*",
         "@crewhaus/dataset-registry": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-dataset": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
@@ -3209,6 +3219,7 @@
       "name": "@crewhaus/tool-deploy",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/deployment-controller": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/ir": "workspace:*",
@@ -3331,11 +3342,13 @@
       "name": "@crewhaus/tool-evalops",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/eval-grader": "workspace:*",
         "@crewhaus/eval-ops": "workspace:*",
         "@crewhaus/eval-report": "workspace:*",
         "@crewhaus/eval-runner": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
         "@crewhaus/tool-math": "workspace:*",
@@ -3407,6 +3420,7 @@
       "name": "@crewhaus/tool-fleet",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/harness-registry": "workspace:*",
         "@crewhaus/harness-supervisor": "workspace:*",
@@ -3780,7 +3794,9 @@
       "name": "@crewhaus/tool-obs",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
         "@crewhaus/tool-catalog": "workspace:*",
         "@crewhaus/tool-safety": "workspace:*",
@@ -3974,6 +3990,7 @@
       "version": "0.8.3",
       "dependencies": {
         "@crewhaus/canary-controller": "workspace:*",
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
         "@crewhaus/routing-store": "workspace:*",
         "@crewhaus/tool-builder": "workspace:*",
@@ -4060,7 +4077,9 @@
       "name": "@crewhaus/tool-specops",
       "version": "0.8.3",
       "dependencies": {
+        "@crewhaus/control-records": "workspace:*",
         "@crewhaus/errors": "workspace:*",
+        "@crewhaus/event-log": "workspace:*",
         "@crewhaus/harness-advice": "workspace:*",
         "@crewhaus/spec": "workspace:*",
         "@crewhaus/spec-changelog": "workspace:*",

@@ -243,6 +243,7 @@ const PERSONS: readonly string[] = [
   "github refresh",
   "github sync",
   "hangar",
+  "hangar expose",
   "hangar install",
   "hangar open",
   "hangar qr",
@@ -372,6 +373,8 @@ describe("a verb that acts as a person", () => {
       ["approvals", "grant", "--help"],
       ["deploy", "approve", "-h"],
       ["hangar", "open", "--help"],
+      ["hangar", "expose", "--help"],
+      ["hangar", "expose", "--off", "-h"],
       ["knowledge", "reindex", "--help"],
       ["plugins", "grant", "-h"],
       ["retire", "--help"],
@@ -439,6 +442,11 @@ describe("a verb that acts as a person", () => {
       ["hangar", "--smoke", "--lan"],
       ["hangar", "serve", "--smoke", "--no-auth"],
       ["hangar", "serve", "--smoke", "x"],
+      // Every form of it: opening, closing, and one it would refuse itself.
+      ["hangar", "expose", "--hostname", "hooks.example.com", "--zone", "example.com"],
+      ["hangar", "expose", "--off"],
+      ["hangar", "expose", "--off", "--json"],
+      ["hangar", "expose"],
       ["rate", "--session", "s", "--frobnicate"],
       ["create", "model", "--frobnicate"],
     ]) {
@@ -507,6 +515,7 @@ describe("a verb that asks for itself", () => {
       "eval baselines: index.ts",
       "eval suite: index.ts",
       "eval-report baseline: index.ts",
+      "judge calibrate: judge-calibrate.ts",
       "knowledge erase: knowledge-cmd.ts",
       "rehearse run: rehearse-cmd.ts",
       "runs resume: graph-resume.ts",
@@ -799,6 +808,7 @@ describe("the question is asked in one place", () => {
       "signs in": /(?<!function )\bhangarOpen\(/g,
       "settles a review": /\b(?:resolve|claim)ReviewEntry\(/g,
       adjudicates: /\badjudicate: true\b/g,
+      "writes the owner's settings": /(?<!function )\bwriteOwnerBlock\(/g,
     };
     /** Who reaches the calls of each file, and how many there are: a new one is looked at. */
     const REACHED: Readonly<Record<string, readonly [number, ...string[]]>> = {
@@ -806,6 +816,11 @@ describe("the question is asked in one place", () => {
       "hangar-cmd.ts: invites": [1, "hangar", "hangar serve", "hangar qr"],
       // `serve` where the installed service runs.
       "hangar-cmd.ts: signs in": [2, "hangar", "hangar serve", "hangar open"],
+      // `proxy`, on and `--off`.
+      "access-cmd.ts: writes the owner's settings": [3, "access proxy"],
+      "create-cmd.ts: writes the owner's settings": [1, "create model"],
+      // Opening, and `--off`.
+      "hangar-expose.ts: writes the owner's settings": [2, "hangar expose"],
       "index.ts: settles a review": [4, "review next", "review resolve"],
       "index.ts: adjudicates": [3, "rate", "feedback", "review next"],
     };

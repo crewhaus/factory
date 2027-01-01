@@ -83,20 +83,38 @@ async function governed(): Promise<{
 describe("ownerCheck", () => {
   const reader = (read: ApproverRead) => (_dir: string) => read;
 
-  test("no approver projection: single-owner mode, the local user is the owner", () => {
+  /** The environment of a computer whose Home knows nobody. */
+  const nobodysHome = (): Record<string, string> => ({
+    CREWHAUS_HANGAR_ROOT: join(governedTmp("crewhaus-owner-check-home-"), "hangar"),
+  });
+
+  test("no approver projection, on a computer whose Home knows nobody: the local user is the owner", () => {
     const counted = countingControl();
     expect(
-      ownerCheck(
-        "/h",
-        reader({ state: "absent" }),
-        {},
-        {
-          control: counted.control,
-          identity: STRANGER,
-        },
-      ),
+      ownerCheck("/h", reader({ state: "absent" }), nobodysHome(), {
+        control: counted.control,
+        identity: STRANGER,
+      }),
     ).toEqual({ ok: true });
     expect(counted.uses).toBe(0);
+  });
+
+  test("no approver projection: the owner is Home's, as its records name them", async () => {
+    const home = await governedHome(OWNER_USER);
+    linkMember(home.hangarRoot, MEMBER_USER, home.owner);
+    const env = { CREWHAUS_HANGAR_ROOT: home.hangarRoot };
+    const as = (identity: LocalIdentity) =>
+      ownerCheck("/h", reader({ state: "absent" }), env, { identity });
+    expect(as(OWNER_USER)).toEqual({ ok: true, principal: home.owner });
+    for (const other of [MEMBER_USER, STRANGER]) {
+      expect(as(other)).toEqual({ ok: false, reason: NOT_THE_OWNER });
+    }
+    writeFileSync(join(home.hangarRoot, "access", "grants.jsonl"), "{not json\n");
+    const unread = as(OWNER_USER);
+    expect([unread.ok, !unread.ok && unread.reason.includes("cannot be read")]).toEqual([
+      false,
+      true,
+    ]);
   });
 
   test("a projection that cannot be read refuses, naming the verb that rewrites it", () => {
@@ -168,12 +186,12 @@ describe("ownerCheck", () => {
       reason:
         "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
     });
-    // The positive control: the same job, decided by Home, is single-owner mode again.
+    // The positive control: the same job, decided by Home, is asked who owns the harness.
     expect(
       ownerCheck(
         "/h",
         reader({ state: "absent" }),
-        { CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "1" },
+        { ...nobodysHome(), CREWHAUS_HOME_JOB: "1", CREWHAUS_HOME_JOB_OWNER: "1" },
         { control: counted.control, identity: STRANGER },
       ),
     ).toEqual({ ok: true });

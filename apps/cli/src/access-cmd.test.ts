@@ -23,6 +23,7 @@ import * as records from "@crewhaus/control-records";
 import { append, foldStates, runsLedger } from "@crewhaus/control-records";
 import type { RunHome } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import {
   type AccessCommandResult,
   awayLines,
@@ -994,6 +995,31 @@ describe("asking at a terminal", () => {
       input.write(typed);
       expect(await answer).toBe(expected);
     }
+  });
+});
+
+describe("what a question at a terminal shows", () => {
+  async function shownBy(lines: string[], question: string): Promise<string> {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const answer = terminalConfirm(lines, question, { input, output });
+    input.end();
+    await answer;
+    return String(output.read());
+  }
+
+  test("its lines and the question print with controls as escapes, each on its own line", async () => {
+    const text = await shownBy([`from ${PLANTED_TEXT}`, "second"], `Allow ${PLANTED_TEXT}?`);
+    expect(rawMarks(text)).toEqual([...noneRaw]);
+    expect(text).toContain("from start\\u001b]52;c;");
+    expect(text).toContain("Allow start\\u001b]52;c;");
+    expect(text).toContain("\\u{e0041}end? [y/N] ");
+  });
+
+  test("a plain question prints as it is", async () => {
+    expect(await shownBy(["A sign-in is waiting:"], "Allow it?")).toBe(
+      "A sign-in is waiting:\nAllow it? [y/N] ",
+    );
   });
 });
 

@@ -268,6 +268,27 @@ describe("a run's stream", () => {
     }
   });
 
+  test("a sensitivity mark after a run's last state ends its stream, from the start and resumed", async () => {
+    const h = await home.harness("run-marked-late");
+    const run = mintRunId();
+    for (const state of ["running", "succeeded"]) row(h.dir, run, state);
+    // Marks that no reader here is kept from, so the run's own frames are what is sent.
+    const restrictedEvidence = [`${h.id}/run/${mintRunId()}`];
+    expect(await recordRunSensitivity(h.dir, run, { restrictedEvidence })).toEqual({ ok: true });
+    const whole = await open(`/api/v1/runs/${run}/events`);
+    await whole.until(() => false, 2000);
+    expect(whole.ended()).toBe(true);
+    expect(events(whole.frames())).not.toContain("run.done");
+    const last = whole.frames().at(-1)?.id as string;
+    expect(last).toBeDefined();
+    const resumed = await open(`/api/v1/runs/${run}/events`, {
+      headers: { "last-event-id": last },
+    });
+    await resumed.until(() => false, 2000);
+    expect(resumed.ended()).toBe(true);
+    expect(states(resumed.frames())).toEqual([]);
+  });
+
   test("a client gone after the 2nd frame of a 5-line batch resumes at the 3rd, each once", async () => {
     const h = await home.harness("run-mid-batch");
     const run = mintRunId();

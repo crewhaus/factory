@@ -99,8 +99,15 @@ function terminalManager(t: TestServer): ProcessLayer {
 describe("GET routes change nothing", () => {
   test("every GET row, every v1 GET operation and /healthz leave the fleet and Home byte-identical", async () => {
     let adoptions = 0;
+    let addressAsked = 0;
     const t = bootTestServer({
       now: () => NOW,
+      // A public address is set below: no read asks it whether Home is reached there.
+      ingressFetch: () => {
+        addressAsked += 1;
+        return Promise.reject(new Error("asked by a read"));
+      },
+      ingress: { port: 0 },
       prepare: ({ hangarRoot }) => {
         // OS and webhook delivery turned on for parked approvals, before Home boots.
         writeFileSync(
@@ -112,6 +119,7 @@ describe("GET routes change nothing", () => {
               ],
               webhookUrl: "https://hooks.example.test/hangar",
             },
+            ingress: { publicUrl: "https://home.example.test", port: 4210 },
           })}\n`,
         );
       },
@@ -220,6 +228,7 @@ describe("GET routes change nothing", () => {
       });
       const before = snapshot();
       adoptions = 0;
+      expect(t.server.ingress).toBeDefined();
       const sinksBefore = (t.sinks?.os.length ?? 0) + (t.sinks?.webhook.length ?? 0);
 
       const values: Readonly<Record<string, string>> = {
@@ -364,6 +373,7 @@ describe("GET routes change nothing", () => {
       );
       expect(adoptions).toBe(0);
       expect((t.sinks?.os.length ?? 0) + (t.sinks?.webhook.length ?? 0)).toBe(sinksBefore);
+      expect(addressAsked).toBe(0);
       expect(existsSync(join(stale.dir, ".crewhaus", "run", "daemon.json"))).toBe(true);
       const after = snapshot();
       expect(after.live).toEqual(before.live);

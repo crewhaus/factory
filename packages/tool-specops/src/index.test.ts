@@ -893,6 +893,45 @@ describe("SpecAdvise", () => {
     expect(carryingPatches).toBeGreaterThan(0);
   });
 
+  it("goes by no conversation that used a person's profile, and says how many it left out", async () => {
+    const [used, plain] = ["sess_00000000000000a1", "sess_00000000000000f1"];
+    const log = fx.jsonl(fx.recoveryLines("MaxTokensError", "continue", 3));
+    seedSessions({ [`${used}.jsonl`]: log, [`${plain}.jsonl`]: log });
+    const people = join(workspace, ".crewhaus", "run", "control", "people");
+    mkdirSync(people, { recursive: true });
+    const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: used };
+    writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify(row)}\n`);
+    const out = await run(specAdvise, {});
+    expect([out["sessionIds"], out["complete"]]).toEqual([[plain], false]);
+    expect((out["incomplete"] as string[]).join(" ")).toContain("1 session log(s) were left out");
+    writeFileSync(join(people, "touched.jsonl"), "not a row\n");
+    expect(await run(specAdvise, {})).toMatchObject({ sessionsMined: 0, findingCount: 0 });
+  });
+
+  it("leaves out both files of a conversation when one of them says so, also past the cap", async () => {
+    const [byLog, byTrace, plain] = ["a1", "b1", "f1"].map((end) => `sess_00000000000000${end}`);
+    const log = fx.jsonl(fx.recoveryLines("MaxTokensError", "continue", 3));
+    const use = fx.jsonl([{ kind: "people_projected", payload: {} }]);
+    const carried = fx.jsonl([
+      { kind: "people_context", slot: "asker", grant: "pgr_x", rev: 1, items: 1, withheld: 0 },
+    ]);
+    seedSessions({
+      [`${byLog}.events.jsonl`]: log,
+      [`${byLog}.jsonl`]: log + use,
+      [`${byTrace}.events.jsonl`]: carried,
+      [`${byTrace}.jsonl`]: log,
+      [`${plain}.jsonl`]: log,
+      // What lies beside the logs is no conversation.
+      "approvals.jsonl": log,
+    });
+    const out = await run(specAdvise, {});
+    expect([out["sessionIds"], out["sessionsMined"]]).toEqual([[plain], 1]);
+    expect((out["incomplete"] as string[]).join(" ")).toContain("4 session log(s) were left out");
+    // Two files are read: the approvals, and the trace of one whose log says it.
+    const capped = await run(specAdvise, { maxFiles: 2 });
+    expect([capped["sessionIds"], capped["sessionsMined"]]).toEqual([[], 0]);
+  });
+
   it("a missing sessions directory is reported, not returned as a clean bill of health", async () => {
     const out = await run(specAdvise, {});
     console.log(`ADVISE_MISSING ${JSON.stringify(out["incomplete"])}`);

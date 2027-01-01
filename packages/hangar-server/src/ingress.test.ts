@@ -991,6 +991,28 @@ describe("the seam classifies every delivery at its receiver's origin", () => {
 describe("the ingress's own answers", () => {
   useClock();
 
+  test("Home hears each nonce its listener was asked for, and nothing that is none", async () => {
+    const s = setUp(receiver());
+    const heard: string[] = [];
+    const ingress = createIngress({
+      hangarRoot: s.hangarRoot,
+      receivers: [receiver()],
+      control: s.control,
+      now: () => clock.now,
+      onWarn: () => undefined,
+      onHealth: (nonce) => heard.push(nonce),
+    });
+    const nonce = "abcDEF0123456789xyz";
+    for (const [n, method] of [
+      [nonce, "GET"],
+      ["short", "GET"],
+      [nonce, "POST"],
+    ] as const) {
+      await ingress.fetch(new Request(`http://127.0.0.1/hooks/health?n=${n}`, { method }));
+    }
+    expect(heard).toEqual([nonce]);
+  });
+
   test("a health check echoes its nonce and writes nothing", async () => {
     const s = setUp(receiver());
     const nonce = "abcDEF0123456789xyz";

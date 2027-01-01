@@ -96,6 +96,9 @@ interval is worse than none.
   unreadable file presented as an empty one.
 - `EvalCoverage` names the run it read events from by TIMESTAMP, and says when
   a session directory could not be listed rather than calling it empty.
+- `EvalCoverage` goes by no conversation that used a person's profile, nor one it
+  started, and by none when which ones they are can't be told.
+  `readAccounting.conversationsLeftOut` counts them.
 - `EvalCoverage` over zero readable sessions is a **refusal**. The report's own
   words for an empty comparison are "no coverage gaps", which is also what a
   perfectly covered harness prints.

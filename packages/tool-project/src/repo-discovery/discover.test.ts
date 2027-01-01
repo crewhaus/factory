@@ -30,7 +30,7 @@ import {
 } from "@crewhaus/control-records";
 import { type CodehostLease, leasePathOf, refreshVerb } from "@crewhaus/tool-codehost/credentials";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
-import { writeBindings } from "../../../tool-work/src/workspace/bindings";
+import type { BindingsFile } from "@crewhaus/tool-work/workspace";
 import {
   type Bench,
   PERSON,
@@ -218,6 +218,7 @@ describe("nothing in the repository runs", () => {
       await bound(b);
       const answer = await discoverProject(b.dir, {
         env: b.env,
+        build: undefined,
         actor: ACTOR,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true,
@@ -244,6 +245,7 @@ describe("a sync records what it found", () => {
       await bound(b);
       const first = await discoverProject(b.dir, {
         env: b.env,
+        build: undefined,
         actor: ACTOR,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true,
@@ -270,6 +272,7 @@ describe("a sync records what it found", () => {
       await bound(b, { credentialRef: { kind: "env", name: "NOT_SET_ANYWHERE" } });
       const answer = await discoverProject(b.dir, {
         env: b.env,
+        build: undefined,
         actor: ACTOR,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true,
@@ -285,7 +288,7 @@ describe("a sync records what it found", () => {
 
   test("a harness with no binding is refused, naming the command that binds one", async () => {
     const dir = tempDir("tool-project-none-");
-    expect(await discoverProject(dir, { env: {}, actor: ACTOR })).toMatchObject({
+    expect(await discoverProject(dir, { env: {}, build: undefined, actor: ACTOR })).toMatchObject({
       ok: false,
       reason: "needs_connection",
       verb: "crewhaus repo bind",
@@ -308,6 +311,7 @@ describe("issues", () => {
       );
       const answer = await discoverProject(b.dir, {
         env: b.env,
+        build: undefined,
         actor: ACTOR,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true,
@@ -350,6 +354,7 @@ describe("issues", () => {
       if (!adopted.ok) throw new Error(adopted.message);
       const answer = await discoverProject(b.dir, {
         env: b.env,
+        build: undefined,
         actor: ACTOR,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true,
@@ -372,6 +377,7 @@ describe("issues", () => {
       const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
       const deps = {
         env: b.env,
+        build: undefined,
         server: { api: b.fake.url, git: b.fake.url },
         allowPrivateTarget: true as const,
       };
@@ -396,6 +402,7 @@ describe("a binding the build does not declare", () => {
   const sync = (b: Bench) =>
     syncBinding(b.dir, "app", {
       env: b.env,
+      build: undefined,
       actor: { by: "sys:home", via: "home", role: "system" },
       allowPrivateTarget: true,
     });
@@ -441,7 +448,7 @@ describe("a binding the build does not declare", () => {
         const before = b.fake.requests().length;
         expect(await sync(b)).toMatchObject({ ok: true });
         expect(b.fake.requests().length).toBeGreaterThan(before);
-        const deps = { env: b.env, allowPrivateTarget: true as const };
+        const deps = { env: b.env, build: undefined, allowPrivateTarget: true as const };
         expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
           title: "Dates parse wrong",
         });
@@ -462,7 +469,7 @@ describe("a binding the build does not declare", () => {
       expect(synced.ok === false && synced.message).toContain(says);
       const read = readConnectionBindings(b.dir);
       expect(read.state === "present" && read.file.bindings["app"]?.sync).toBe("failed");
-      const deps = { env: b.env, allowPrivateTarget: true as const };
+      const deps = { env: b.env, build: undefined, allowPrivateTarget: true as const };
       expect(await issueSource(b.dir, `${REPO}#3`, deps)()).toMatchObject({
         ok: false,
         reason: "issue_unreadable",
@@ -479,15 +486,15 @@ describe("a binding the build does not declare", () => {
       open.push(b);
       await bound(b);
       const elsewhere = { api: "https://ghe.example.com", git: "https://ghe.example.com" };
-      writeBindings(b.dir, {
+      const build: BindingsFile = {
         v: 1,
         repositories: [b.binding({ name: "theirs", server: elsewhere })],
         tokenEnv: TOKEN_VARIABLE,
-      });
-      expect(bindingForRepo(b.dir, REPO)).toMatchObject({ name: "app" });
-      expect(bindingForRepo(b.dir, REPO)).not.toHaveProperty("declared");
+      };
+      expect(bindingForRepo(b.dir, REPO, build)).toMatchObject({ name: "app" });
+      expect(bindingForRepo(b.dir, REPO, build)).not.toHaveProperty("declared");
       const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
-      const deps = { env: b.env, allowPrivateTarget: true as const };
+      const deps = { env: b.env, build, allowPrivateTarget: true as const };
       expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
         title: "Dates parse wrong",
       });
@@ -504,19 +511,21 @@ describe("a binding on a server it has no credential for", () => {
       open.push(b);
       await bound(b, { credentialRef: undefined });
       const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
-      const build = (server: { api: string; git: string }) =>
-        writeBindings(b.dir, {
+      const on = (server: { api: string; git: string }) => ({
+        env: b.env,
+        build: {
           v: 1,
           repositories: [b.binding({ name: "theirs", repo: "acme/theirs", server })],
           tokenEnv: TOKEN_VARIABLE,
-        });
-      const deps = { env: b.env, allowPrivateTarget: true as const };
+        } as const,
+        allowPrivateTarget: true as const,
+      });
+      let deps = on(GITHUB_SERVER);
       const sync = () =>
         syncBinding(b.dir, "app", {
           ...deps,
           actor: { by: "sys:home", via: "home", role: "system" },
         });
-      build(GITHUB_SERVER);
       const before = b.fake.requests().length;
       const says = `no credential for ${b.fake.url}`;
       const refused = await sync();
@@ -528,7 +537,7 @@ describe("a binding on a server it has no credential for", () => {
         message: expect.stringContaining(says),
       });
       expect(b.fake.requests()).toHaveLength(before);
-      build({ api: b.fake.url, git: b.fake.url });
+      deps = on({ api: b.fake.url, git: b.fake.url });
       expect(await sync()).toMatchObject({ ok: true });
       // Discovery reads a picked issue with it too.
       const found = await discoverProject(b.dir, { ...deps, actor: ACTOR, issues: [`app#${n}`] });
@@ -539,6 +548,49 @@ describe("a binding on a server it has no credential for", () => {
       expect(await issueSource(b.dir, `${REPO}#${n}`, deps)()).toMatchObject({
         title: "Dates parse wrong",
       });
+    },
+    SLOW,
+  );
+});
+
+describe("the build's settings are there and can't be used", () => {
+  test(
+    "a sync, a discovery and an issue read that needed them say so, and one with its own credential goes on",
+    async () => {
+      const b = await bench();
+      open.push(b);
+      const n = await seedIssue(b, "Dates parse wrong", "Steps: import a CSV.");
+      const problem = "The settings are another build's.";
+      const deps = { env: b.env, build: { problem }, allowPrivateTarget: true as const };
+      const sync = () =>
+        syncBinding(b.dir, "app", {
+          ...deps,
+          actor: { by: "sys:home", via: "home", role: "system" },
+        });
+      const issue = () => issueSource(b.dir, `${REPO}#${n}`, deps)();
+      const before = b.fake.requests().length;
+      expect(await issue()).toEqual({
+        ok: false,
+        code: "unavailable",
+        reason: "no_bindings",
+        message: problem,
+      });
+      await bound(b, { credentialRef: undefined });
+      expect(await sync()).toMatchObject({ code: "credential_unavailable", message: problem });
+      expect(await issue()).toMatchObject({
+        reason: "issue_unreadable",
+        message: `The issue could not be read: ${problem}`,
+      });
+      expect(await discoverProject(b.dir, { ...deps, actor: ACTOR })).toMatchObject({
+        ok: true,
+        bindings: [{ name: "app", sync: "failed", why: problem }],
+      });
+      const read = readConnectionBindings(b.dir);
+      expect(read.state === "present" && read.file.bindings["app"]?.why).toBe(problem);
+      expect(b.fake.requests()).toHaveLength(before);
+      await bound(b);
+      expect(await sync()).toMatchObject({ ok: true });
+      expect(await issue()).toMatchObject({ title: "Dates parse wrong" });
     },
     SLOW,
   );
@@ -626,13 +678,14 @@ describe("a removed connection lends no credential", () => {
       };
       const synced = await syncBinding(b.dir, "app", {
         env,
+        build: undefined,
         actor: { by: "sys:home", via: "home", role: "system" },
         hangarRoot,
         ...host,
       });
       expect(synced).toMatchObject({ ok: false, code: "precondition_failed" });
       expect(synced.ok === false && synced.message).toContain("connection was removed");
-      const ask = { env, actor: ACTOR, hangarRoot, ...host };
+      const ask = { env, build: undefined, actor: ACTOR, hangarRoot, ...host };
       for (const named of [{ only: "app" }, { issues: ["app#3"] }]) {
         expect(await discoverProject(b.dir, { ...ask, ...named })).toMatchObject({
           ok: false,

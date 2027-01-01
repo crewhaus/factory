@@ -1,6 +1,6 @@
 # service-fakes
 
-Loopback fakes of the services a harness talks to: a model provider, Slack, GitHub, Thredz and SMTP.
+Loopback fakes of the services a harness talks to: a model provider, Slack, GitHub, Cloudflare, Thredz and SMTP.
 Test-only, and **never published**. The module brief is
 [327-service-fakes](https://github.com/crewhaus/docs/blob/main/module-briefs/327-service-fakes.md).
 
@@ -24,6 +24,7 @@ test is the code that ships.
 | `fakeModel` | `ANTHROPIC_BASE_URL` | The Messages API, plain and SSE. Replies are scripted by `promptDigest(body)`, and a prompt nobody scripted is a 400 naming its digest, so a test cannot pass on a reply nobody wrote. Scripted 401, 429 and 529 faults, and declared prices for assertions |
 | `fakeSlack` | `apiBaseUrl`, or `SLACK_API_BASE_URL`, set to `fake.apiBaseUrl` | A sink for Web API calls, with a scope table and rate-limit faults, and signed event, interaction and command deliveries |
 | `fakeGitHub` | a client's `baseUrl`, and `fake.gitUrl(name)` as a git remote | An in-memory REST subset, real smart HTTP through `git http-backend`, and signed webhooks |
+| `fakeCloudflare` | `CloudflareDeps.apiBase` set to `fake.apiBase` | An account with zones, remotely managed tunnels, their configurations (a `PUT` replaces the whole one) and DNS records. It answers 401 without its own token, and 403 where a test asks |
 | `fakeThredz` | a harness's `thredz.base_url` set to `fake.baseUrl` | Answers what a test registers, and 404s the rest as the API does |
 | `fakeSmtp` | `sendMail` with `requireTls: false` | Records messages. It offers no STARTTLS, because an upgrade cannot be served in-process |
 

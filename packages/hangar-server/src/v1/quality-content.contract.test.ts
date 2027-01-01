@@ -888,7 +888,7 @@ criteria:
       ["quality.criteria.save", folder("quality.criteria.save", { edits: [], expect: "x" })],
       [
         "quality.criteria.save",
-        save(MARKED, { op: "setText", id: MARK, field: "title", value: "***" }),
+        save(MARKED, { op: "setText", id: MARK, field: "title", value: "[redacted]" }),
       ],
       ["quality.evals.run", stub("quality.evals.run", {})],
       [

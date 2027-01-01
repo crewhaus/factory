@@ -66,6 +66,7 @@ import {
   timeOf,
 } from "../../github-app/src/test-helpers";
 import { fakeGitHub } from "../../service-fakes/src/index";
+import { OTHER_SPEC_HASH, bindActiveBuild } from "../../tool-work/src/workspace/test-helpers";
 import { AREA_RUNTIMES, compositionProblems } from "./areas";
 import {
   CREATION_RUNTIME,
@@ -295,7 +296,7 @@ describe("connections", () => {
 
   test("a binding the build declares as another repository, or on another base, is refused connection_mismatch", async () => {
     const r = rig();
-    writeBindings(r.harness, { v: 1, repositories: [BUILD_BINDING] });
+    await bindActiveBuild(r.harness, { v: 1, repositories: [BUILD_BINDING] });
     const work = projectCommands();
     const added = await submit(
       r,
@@ -672,17 +673,20 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
     const work = projectCommands();
     const head = { harnessDir: r.harness, harness: HRN };
     const ghe = { api: "https://ghe.example.com/api/v3", git: "https://ghe.example.com" };
-    writeBindings(r.harness, {
+    await bindActiveBuild(r.harness, {
       v: 1,
       repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server: ghe }],
     });
     // Added for GitHub's own server: the build's other server is refused.
     const github = await addRepo(r, "acme/widgets");
-    const refused = work.bind(homeOf(r), head, MANAGER, {
-      name: "app",
-      connection: github,
-      scope: "propose",
-    });
+    const bindGithub = () =>
+      work.bind(homeOf(r), head, MANAGER, { name: "app", connection: github, scope: "propose" });
+    // Another build's file says nothing of where the active one delivers.
+    const repositories = [{ ...BUILD_BINDING, repo: "acme/widgets", server: ghe }];
+    writeBindings(r.harness, { v: 1, repositories, specHash: OTHER_SPEC_HASH });
+    expect(bindGithub().ok).toBe(true);
+    await bindActiveBuild(r.harness, { v: 1, repositories });
+    const refused = bindGithub();
     expect(!refused.ok && refused.refusal).toMatchObject({
       code: "conflict",
       reason: "connection_mismatch",
@@ -710,7 +714,7 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
       "workspace",
     );
     const ghCon = added.value?.["connection"] as string;
-    writeBindings(r.harness, {
+    await bindActiveBuild(r.harness, {
       v: 1,
       repositories: [{ ...BUILD_BINDING, repo: "acme/gadgets", server: ghe }],
     });
@@ -746,18 +750,18 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
     const bind = (name: string) =>
       work.bind(homeOf(r), head, MANAGER, { name, connection: con, scope: "read" });
     const build = (server: { api: string; git: string }) =>
-      writeBindings(r.harness, {
+      bindActiveBuild(r.harness, {
         v: 1,
         repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server }],
       });
-    build({ api: "https://api.github.com", git: "https://github.com" });
+    await build({ api: "https://api.github.com", git: "https://github.com" });
     const other = bind("app");
     expect(!other.ok && other.refusal).toMatchObject({
       code: "conflict",
       reason: "connection_mismatch",
       message: expect.stringContaining("https://ghe.example.com"),
     });
-    build({ api: "https://ghe.example.com/api/v3", git: "https://ghe.example.com" });
+    await build({ api: "https://ghe.example.com/api/v3", git: "https://ghe.example.com" });
     // Under a name the build declares, and under one it does not.
     for (const name of ["app", "second"]) {
       expect((await submit(r, "connections.bind", bind(name), "binding")).receipt?.state).toBe(
@@ -774,7 +778,7 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
     const r = rig();
     const work = projectCommands();
     const server = { api: "https://api.acme.ghe.com", git: "https://acme.ghe.com" };
-    writeBindings(r.harness, {
+    await bindActiveBuild(r.harness, {
       v: 1,
       repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server }],
     });
@@ -807,7 +811,7 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
 
   test("an installation's repository bound where the build names another server is refused connection_mismatch", async () => {
     const r = rig();
-    writeBindings(r.harness, {
+    await bindActiveBuild(r.harness, {
       v: 1,
       repositories: [
         {
@@ -858,7 +862,7 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
       { api: "https://api.github.com", git: "https://ghe.example.com" },
       { api: "https://ghe.example.com", git: "https://github.com" },
     ]) {
-      writeBindings(r.harness, {
+      await bindActiveBuild(r.harness, {
         v: 1,
         repositories: [{ ...BUILD_BINDING, repo: "acme/widgets", server }],
       });
@@ -888,7 +892,7 @@ describe("use-grants, removal everywhere, and each credential's own server", () 
         "workspace",
       );
     const con = (await own()).value?.["connection"] as string;
-    writeBindings(r.harness, {
+    await bindActiveBuild(r.harness, {
       v: 1,
       repositories: [
         {

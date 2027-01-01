@@ -362,6 +362,8 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
       open: "person",
       qr: "person",
       "rotate-token": "person",
+      // Opening Home's public address and closing it: either is its owner's.
+      expose: "person",
       install: "person",
       uninstall: "person",
     },
@@ -404,7 +406,8 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
   incident: { sub: { collect: "anyone" } },
   init: "anyone",
   intents: "anyone",
-  judge: { sub: { calibrate: "anyone" } },
+  // A preview is anyone's; applying is the owner's while a criterion it could move is protected.
+  judge: { sub: { calibrate: asks("judge-calibrate.ts", "ownerCheck") } },
   justification: { sub: { calibrate: "anyone", preflight: "anyone" } },
   knowledge: {
     sub: {

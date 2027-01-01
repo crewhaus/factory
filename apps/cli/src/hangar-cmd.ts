@@ -120,7 +120,9 @@ import { inviteAsLocalUser } from "./access-cmd";
 import { cliAgreementPort } from "./agreement-port";
 import { assistantModel } from "./assistant-model";
 import { cliAuthorizeActor } from "./control-authority";
+import { homeAddress } from "./github-access";
 import { dotenvRootRefusal, serviceDotenvRefusal } from "./hangar-env";
+import { EXPOSE_FLAGS, runHangarExpose } from "./hangar-expose";
 import { rotateTokenVerb } from "./hangar-rotate";
 import {
   type ServiceDeps,
@@ -138,6 +140,7 @@ import {
 } from "./lan-address";
 import { signedTemplates } from "./marketplace-cli";
 import { peopleDomains } from "./people-domains";
+import { printable } from "./printable";
 import { REMOTE_BIND_ENV, isLoopbackHost, remoteBindRefusal } from "./remote-bind";
 import {
   openResidentLog,
@@ -251,6 +254,11 @@ const HANGAR_USAGE_LINES: readonly string[] = [
   "  crewhaus hangar qr [--ascii] [--no-color]    a fresh invite QR code for the running console",
   "  crewhaus hangar rotate-token [--socket-only | --tcp]",
   "                                               replace Home's own key",
+  "  crewhaus hangar expose --hostname <h> --zone <z> [--tunnel <name>] [--json]",
+  "                                               give Home a public address for webhooks,",
+  "                                               through your own Cloudflare account",
+  "  crewhaus hangar expose --off [--json]        Home stops listening there, and names what",
+  "                                               is left at Cloudflare",
   "  crewhaus hangar install [--yes]              run Home as a service that starts when you",
   "                                               sign in and needs no open window",
   "  crewhaus hangar uninstall [--yes]            stop and remove that service, keeping your data",
@@ -624,6 +632,7 @@ export const CLI_FAMILY = {
     open: { flags: { print: "boolean" } },
     qr: { flags: { ascii: "boolean", "no-color": "boolean" } },
     "rotate-token": { flags: { "socket-only": "boolean", tcp: "boolean" } },
+    expose: { flags: EXPOSE_FLAGS },
     install: { flags: { yes: "boolean" } },
     uninstall: { flags: { yes: "boolean" } },
   },
@@ -1540,7 +1549,9 @@ export async function confirmAtTerminal(
     return await new Promise<boolean>((resolve) => {
       rl.once("close", () => resolve(false));
       rl.once("SIGINT", () => resolve(false));
-      rl.question(`${question} [y/N] `, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+      rl.question(printable(`${question} [y/N] `), (answer) =>
+        resolve(/^y(es)?$/i.test(answer.trim())),
+      );
     });
   } finally {
     rl.close();
@@ -1595,6 +1606,7 @@ function serviceDepsOf(opts: HangarCommandOptions, hangarRoot: string): ServiceD
         control ??= wireControl(
           {
             hangarRoot,
+            ...homeAddress(hangarRoot, opts.cwd),
             identity: opts.identity ?? currentLocalIdentity(),
             ...(opts.now !== undefined ? { now: opts.now } : {}),
             probe: withOwnStartTime(createProcessOps()),
@@ -1953,6 +1965,14 @@ export async function runHangarCommand(
         ...(opts.now !== undefined ? { now: opts.now } : {}),
       });
     }
+    case "expose":
+      refuseDotenvRoots(opts);
+      return runHangarExpose(argv.slice(1), {
+        ...(opts.env !== undefined ? { env: opts.env } : {}),
+        ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+        ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+        ...(opts.identity !== undefined ? { identity: opts.identity } : {}),
+      });
     default:
       throw new Error(
         `unknown hangar verb "${verb}" (expected: ${Object.keys(CLI_FAMILY.sub).join(" | ")})`,

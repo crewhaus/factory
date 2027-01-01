@@ -42,7 +42,8 @@
  * sent it, never what it says. A classification that throws settles the receipt `failed`.
  *
  * The same listener answers `GET /hooks/health?n=<nonce>` with the nonce (an owner's
- * public address is checked by it, and nothing is written), and the browser callbacks an
+ * public address is checked by it, and nothing is written; Home hears which nonce arrived,
+ * so another listener's answer is not taken for its own), and the browser callbacks an
  * area serves on this door, `GET /hooks/<provider>/callback/<purpose>`.
  */
 import { createHash } from "node:crypto";
@@ -497,6 +498,8 @@ export function createIngress(deps: {
   readonly now: () => number;
   readonly onWarn: (message: string) => void;
   readonly maxBytes?: number;
+  /** A nonce `GET /hooks/health` was asked for, before it is answered. */
+  readonly onHealth?: (nonce: string) => void;
   /** Home's secret store, handed to every receiver and callback. */
   readonly secrets?: Secrets;
 }): Ingress {
@@ -650,6 +653,7 @@ export function createIngress(deps: {
         if (req.method !== "GET") return json({ error: "method not allowed" }, 405);
         const nonce = url.searchParams.get("n") ?? "";
         if (!HEALTH_NONCE_RE.test(nonce)) return json({ error: "bad nonce" }, 400);
+        deps.onHealth?.(nonce);
         return json({ health: "ok", n: nonce }, 200);
       }
       if (segments[2] === "callback" && segments.length === 4) {

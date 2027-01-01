@@ -59,6 +59,12 @@ import {
   segmentSeries,
 } from "@crewhaus/eval-report";
 import { buildFeedbackRecord } from "@crewhaus/feedback-distill";
+import { type GradersRead, calibrationNeedsOwner } from "@crewhaus/quality-service";
+import { parseSpec } from "@crewhaus/spec";
+import { openForReadSync } from "@crewhaus/tool-safety/fs";
+import { currentRequestAccess } from "./access";
+import { barsRefusal, mayMoveBars } from "./bars";
+import { noteNeed } from "./command-context";
 import { MAX_JSONL_LINES, MAX_TEXT_BYTES, SAFE_SEGMENT_RE } from "./constants";
 import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
 import {
@@ -88,6 +94,7 @@ import { maskFileText, maskText } from "./mask";
 import { resolveContained } from "./safety";
 import { WORKFLOWS_DIR_SEGMENTS, isScaffoldedWorkflow } from "./scaffolded-workflows";
 import { reachableSessionRoot } from "./sessions";
+import { SPEC_SECURITY_PERMISSION, readSpecFile } from "./spec-edit";
 import { twinWord } from "./twin-word";
 import { isoInstantOf } from "./v1/quality-fields";
 
@@ -906,6 +913,39 @@ export const judgeCalibration: M3Handler = (ctx) => {
   };
 };
 
+/** The checks file a calibration names, read inside the harness and whole; else `unreadable`. */
+function calibrationGraders(dir: string, rel: string): GradersRead {
+  const read = openForReadSync(dir, rel, { maxBytes: MAX_TEXT_BYTES });
+  return read.ok && !read.truncated ? { text: read.text } : "unreadable";
+}
+
+/**
+ * The name the job files its calibration under: the spec's own as it is on disk, read as
+ * the command reads it, and `undefined` when it has none that can be read.
+ */
+function calibratedSpecName(ctx: M3Context): string | undefined {
+  try {
+    const file = readSpecFile(ctx);
+    return file.present && !file.truncated ? parseSpec(file.text).name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Why applying this calibration needs the harness's owner, or `undefined` when it does not. */
+function calibrationOwnerReason(ctx: M3Context, graders: string | undefined): string | undefined {
+  if (ctx.harnessDir === null) return "the harness's folder is not known";
+  return calibrationNeedsOwner({
+    harnessDir: ctx.harnessDir,
+    specName: calibratedSpecName(ctx),
+    ...(graders !== undefined ? { graders: calibrationGraders(ctx.harnessDir, graders) } : {}),
+  });
+}
+
+/** Said to a caller who may not apply a calibration while something it moves is protected. */
+const CALIBRATION_REFUSAL =
+  "Only an owner of this harness can apply a calibration while a criterion is protected.";
+
 /**
  * `POST /api/h/:id/evals/judge` — run `judge calibrate`.
  *
@@ -913,7 +953,10 @@ export const judgeCalibration: M3Handler = (ctx) => {
  * choose and writes nothing. `apply: true` persists the calibration file and
  * is confirm-gated, because it changes how every LATER run is scored — an
  * eval console that let that happen on a single click would silently move
- * everyone's gate.
+ * everyone's gate. While a criterion it could move is protected
+ * (`calibrationNeedsOwner`), applying is the owner's: a person holding the
+ * security edit permission, never a token, decided before anything is queued.
+ * The job carries that permission, so it is asked for again when it starts.
  */
 export const judgeCalibrate: M3Handler = (ctx) => {
   const apply = ctx.body["apply"] === true;
@@ -926,9 +969,18 @@ export const judgeCalibrate: M3Handler = (ctx) => {
   const argv = ["judge", "calibrate"];
   const model = ctx.body["model"];
   if (model !== undefined) argv.push("--model", jobArg("model", model));
-  const graders = ctx.body["graders"];
-  if (graders !== undefined) argv.push("--graders", jobArg("graders", graders));
+  const graders =
+    ctx.body["graders"] === undefined ? undefined : jobArg("graders", ctx.body["graders"]);
+  if (graders !== undefined) argv.push("--graders", graders);
   if (apply) argv.push("--apply");
+  if (apply && calibrationOwnerReason(ctx, graders) !== undefined) {
+    const access = currentRequestAccess();
+    if (ctx.entry === null) throw new HttpError(403, CALIBRATION_REFUSAL);
+    if (!mayMoveBars(access, ctx.entry.id)) {
+      throw barsRefusal(access, ctx.entry.id, { message: CALIBRATION_REFUSAL });
+    }
+    noteNeed(SPEC_SECURITY_PERMISSION);
+  }
   return {
     ...found(
       apply

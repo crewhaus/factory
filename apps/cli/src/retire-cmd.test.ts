@@ -303,7 +303,7 @@ describe("the state a retire keeps holds no people record", () => {
     ]);
   });
 
-  test("a linked people directory is never followed", async () => {
+  test("a linked people directory is never followed: nothing is archived, and where it leads stays", async () => {
     const s = setUp();
     const state = seed(s.dir);
     const outside = join(s.root, "outside-people");
@@ -312,11 +312,11 @@ describe("the state a retire keeps holds no people record", () => {
     rmSync(join(state, "run", "control", "people"), { recursive: true });
     symlinkSync(outside, join(state, "run", "control", "people"));
     const out = await s.retire();
-    expect(out.exitCode).toBe(0);
+    expect([out.exitCode, s.calls]).toEqual([1, []]);
+    expect(out.lines.join("\n")).toContain("could not be read whole");
     expect(readFileSync(join(outside, "keep.jsonl"), "utf8")).toBe("{}\n");
-    expect(existsSync(join(s.root, "archive", "crewhaus-state", "run", "control", "people"))).toBe(
-      false,
-    );
+    expect(existsSync(join(s.root, "archive"))).toBe(false);
+    expect(existsSync(join(state, "sessions", `${ORDINARY}.jsonl`))).toBe(true);
   });
 });
 

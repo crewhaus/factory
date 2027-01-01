@@ -50,11 +50,12 @@ import {
   failure,
   json,
   neutralisedNote,
+  newlyUnmerged,
   openRepo,
   resolveInsideRoot,
   skippedPatchPaths,
   truncationNote,
-  unmergedApplyPaths,
+  unmergedPaths,
   withoutApplyProgress,
 } from "./git-run";
 import {
@@ -151,6 +152,8 @@ function repoConfigNote(repo: { readonly neutralised: readonly string[] }): {
 
 /** Largest patch `GitApplyPatch` will accept, so one call cannot be unbounded. */
 const MAX_PATCH_CHARS = 4_000_000;
+/** What git lists about a patch is shorter than the patch, so nothing it lists is cut. */
+const MAX_LISTED_CHARS = 2 * MAX_PATCH_CHARS;
 /** Largest conflicted file `GitConflicts` will read looking for markers. */
 const MAX_CONFLICT_FILE_BYTES = 2_000_000;
 
@@ -1606,12 +1609,13 @@ function unreverseRename(shown: string): string {
 }
 
 /**
- * The first symbolic link a patch would create whose target leaves the
+ * The first symbolic link a patch would leave whose target leaves the
  * WORKSPACE, or cannot be looked up, as the link's own path, or undefined.
- * Where each leads is worked out link by link, together with the other links
- * read from the patch (`./patch-links`), and both that place and the text joined
- * onto the link's directory have to be inside. A target that cannot be looked up
- * is treated as leading out — git would still create the link.
+ * Which links it makes, changes or moves git itself says, and where each leads
+ * is worked out link by link, together with the others (`./patch-links`): both
+ * that place and the text joined onto the link's directory have to be inside. A
+ * target that cannot be looked up is treated as leading out — git would still
+ * leave the link.
  *
  * The bound is the workspace root (the directory the harness runs from), NOT
  * `repo.root`: the workspace may hold sibling repositories, so a link from
@@ -1627,7 +1631,7 @@ function escapingSymlink(links: readonly PatchLink[]): string | undefined {
 
 /**
  * Why a run that keeps files from its tools refuses a symbolic link a diff
- * creates: one leads to such a file, or to a directory holding one in `held`,
+ * leaves: one leads to such a file, or to a directory holding one in `held`,
  * or where it leads cannot be looked up. Undefined when none does.
  */
 function linkOntoHeldRefusal(links: readonly PatchLink[], held: KeptPlaces): string | undefined {
@@ -1644,7 +1648,7 @@ function linkOntoHeldRefusal(links: readonly PatchLink[], held: KeptPlaces): str
 }
 
 /**
- * Why a symbolic link a patch creates may not be: its target lies in one of the
+ * Why a symbolic link a patch leaves may not be: its target lies in one of the
  * run's protected roots, or cannot be looked up. A later write through it would
  * land in the run's own record while naming a path outside it.
  */
@@ -1711,9 +1715,15 @@ export const gitApplyPatch: RegisteredTool = buildTool({
     // before anything is written — and a patch with any is refused whole,
     // never half-applied. Running from the repository root with
     // `--directory` instead would move the patch, not report it.
-    const preflight = await repo.run(["apply", "--check", "-v", ...strip, "-"], {
-      stdin: patchText,
-    });
+    const checked = (configArgs: readonly string[]): Promise<GitRun> =>
+      repo.run(["apply", "--check", "-v", ...strip, "-"], {
+        stdin: patchText,
+        maxOutputChars: MAX_LISTED_CHARS,
+        configArgs,
+      });
+    // With this setting git holds each type the patch gives an entry against
+    // the disk, whatever the repository's own settings say.
+    const preflight = await checked(["-c", "core.fileMode=true"]);
     const refuseSkipped = (skipped: readonly string[]): string => {
       const here = nodePath.relative(repo.root, realOrUndefined(repo.cwd) ?? repo.cwd) || ".";
       return json({
@@ -1731,114 +1741,107 @@ export const gitApplyPatch: RegisteredTool = buildTool({
     // into cwd deleted `top.txt`. Reversed, a patch's old names are its new
     // ones, so the same parse run with `-R` makes git name every source
     // outside cwd the same way. `--numstat` only parses; it reads no file.
-    const sources = await repo.run(["apply", "--numstat", "-R", "-v", ...strip, "-"], {
-      stdin: patchText,
-      readOnly: true,
-    });
-    if (sources.code !== 0) {
-      return json({
+    const named = (args: readonly string[]): Promise<GitRun> =>
+      repo.run(["apply", "--numstat", "-z", ...args, ...strip, "-"], {
+        stdin: patchText,
+        readOnly: true,
+        maxOutputChars: MAX_LISTED_CHARS,
+      });
+    const failed = (run: GitRun): string =>
+      json({
         applied: false,
         checkedOnly,
-        reason: failure("GitApplyPatch", withoutApplyProgress(sources)),
+        reason: failure("GitApplyPatch", withoutApplyProgress(run)),
       });
-    }
+    const sources = await named(["-R", "-v"]);
+    if (sources.code !== 0) return failed(sources);
     const skippedSources = skippedPatchPaths(sources.stderr).map(unreverseRename);
     if (skippedSources.length > 0) return refuseSkipped(skippedSources);
+
+    // Every name the patch reads or writes: each file's new name, and each
+    // rename's, copy's or deletion's old one. After the last of the names comes
+    // git's summary, which gives the type of what the patch makes.
+    const targets = await named(["--summary"]);
+    if (targets.code !== 0) return failed(targets);
+    const refuse = (reason: string): string =>
+      json({ applied: false, checkedOnly, wouldApply: false, reason });
+    if (sources.truncated || targets.truncated) {
+      // A name cut off is a name not checked.
+      return refuse(
+        "GitApplyPatch: the patch names more files than could be checked. Nothing was applied. Apply it in smaller patches.",
+      );
+    }
+    const namesEnd = targets.stdout.lastIndexOf("\0") + 1;
+    const written = new Set(numstatPaths(targets.stdout.slice(0, namesEnd)));
+    const names = new Set([...written, ...numstatPaths(sources.stdout)]);
 
     // The runtime-state floor reads the call's `cwd`, never the files the
     // patch names: a patch can write a session log line, a spilled result or
     // a proof bundle the gates read as evidence (design/0.8.0 §1 principle
-    // 1). Every name it writes — each file's new name, and each rename's or
-    // deletion's old one — is checked against the run's roots, read from
-    // the repository's top and from cwd alike, before anything is written.
-    // A run that keeps files from its tools holds the same names to its list,
-    // for each name the diff reads from too: a copy's or a rename's source.
+    // 1). Every name is checked against the run's roots, read from the
+    // repository's top and from cwd alike, before anything is written. A run
+    // that keeps files from its tools holds the same names to its list.
     const roots = protectedRootsOf(ctx);
     const heldRoots = credentialRootsOf(ctx);
-    const links = patchLinks(input.patch, repo.root, input.strip ?? 1);
-    if (links === undefined) {
-      return json({
-        applied: false,
-        checkedOnly,
-        wouldApply: false,
-        reason:
-          "GitApplyPatch: following the symbolic links in the patch takes too long, so where they lead is not known. Nothing was applied. Apply it in smaller patches.",
-      });
+    const floor = roots.length > 0 || heldRoots.length > 0;
+    // The roots are looked up once, and so is each name, however many the patch has.
+    const [kept, held] = [keptPlaces(roots), keptPlaces(heldRoots)];
+    const bases = [...new Set([repo.root, repo.cwd])];
+    const places = !floor
+      ? []
+      : [...names].flatMap((name) =>
+          bases.map((base) => ({ name, at: kept.placed(nodePath.resolve(base, name)) })),
+        );
+    const lost = places.find(({ at }) => !at.known);
+    if (lost !== undefined) {
+      return refuse(unplacedRefusal("GitApplyPatch", `the patch's ${lost.name}`, lost.at.abs));
     }
-    if (roots.length > 0 || heldRoots.length > 0) {
-      const named = new Set<string>();
-      for (const reverse of [false, true]) {
-        const listed = await repo.run(
-          ["apply", "--numstat", "-z", ...(reverse ? ["-R"] : []), ...strip, "-"],
-          { stdin: patchText, readOnly: true },
-        );
-        if (listed.code !== 0) {
-          return json({
-            applied: false,
-            checkedOnly,
-            reason: failure("GitApplyPatch", withoutApplyProgress(listed)),
-          });
-        }
-        if (listed.truncated === true) {
-          // A name cut off is a name not checked.
-          return json({
-            applied: false,
-            checkedOnly,
-            wouldApply: false,
-            reason:
-              "GitApplyPatch: the patch names more files than could be checked against the run's own record (session logs, spilled tool results, proof bundles) or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory). Nothing was applied. Apply it in smaller patches.",
-          });
-        }
-        for (const name of numstatPaths(listed.stdout)) named.add(name);
-      }
-      // The roots are looked up once, and so is each name, however many the patch has.
-      const [kept, held] = [keptPlaces(roots), keptPlaces(heldRoots)];
-      const bases = [...new Set([repo.root, repo.cwd])];
-      const places = [...named].flatMap((name) =>
-        bases.map((base) => ({ name, at: kept.placed(nodePath.resolve(base, name)) })),
-      );
-      const refuseNamed = (reason: string): string =>
-        json({ applied: false, checkedOnly, wouldApply: false, reason });
-      const lost = places.find(({ at }) => !at.known);
-      if (lost !== undefined) {
-        return refuseNamed(
-          unplacedRefusal("GitApplyPatch", `the patch's ${lost.name}`, lost.at.abs),
-        );
-      }
-      // A name above a root decides what the root is, so it counts as one inside it.
-      const hit = places.find(
-        ({ at }) => kept.holding(at) !== undefined || kept.beneath(at) !== undefined,
-      );
-      if (hit !== undefined) {
-        return refuseNamed(protectedWriteRefusal("GitApplyPatch", `the patch's ${hit.name}`));
-      }
+    // A name above a root decides what the root is, so it counts as one inside it.
+    const hit = places.find(
+      ({ at }) => kept.holding(at) !== undefined || kept.beneath(at) !== undefined,
+    );
+    if (hit !== undefined) {
+      return refuse(protectedWriteRefusal("GitApplyPatch", `the patch's ${hit.name}`));
+    }
+
+    // Asked before the patch is tried, which copies the files it names.
+    const heldName =
+      heldRoots.length === 0 ? undefined : places.find(({ at }) => held.holdsFile(at));
+    if (heldName !== undefined) {
+      return refuse(heldFileRefusal("GitApplyPatch", `the diff's ${heldName.name}`));
+    }
+
+    // git never asks where a symbolic link's text points. So the links the
+    // patch makes, changes or moves are found first, by trying it elsewhere,
+    // and judged before anything is written here. `check` answers the same.
+    const left = await patchLinks(repo, {
+      patch: patchText,
+      names,
+      written,
+      summary: targets.stdout.slice(namesEnd),
+      strip,
+      index: input.index === true,
+      threeWay: input.threeWay === true,
+      preflight,
+      ownCheck: () => checked([]),
+    });
+    if (left.kind === "failed") return failed(left.run);
+    if (left.kind === "refused") return refuse(left.reason);
+    if (floor) {
       // A link a run keeps from its tools is named as such, before the floor's
       // own reading of where a link leads.
       const link =
-        (heldRoots.length === 0 ? undefined : linkOntoHeldRefusal(links, held)) ??
-        linkIntoRootRefusal(links, kept);
-      if (link !== undefined) return refuseNamed(link);
-      const heldName =
-        heldRoots.length === 0 ? undefined : places.find(({ at }) => held.holdsFile(at));
-      if (heldName !== undefined) {
-        return refuseNamed(heldFileRefusal("GitApplyPatch", `the diff's ${heldName.name}`));
-      }
+        (heldRoots.length === 0 ? undefined : linkOntoHeldRefusal(left.links, held)) ??
+        linkIntoRootRefusal(left.links, kept);
+      if (link !== undefined) return refuse(link);
     }
-
-    // A symlink git creates inside the working tree may still point OUT of it:
-    // git stores the target as the file's content and never rejects one, so
-    // `new file mode 120000` with a `/etc/…` or `../…` target plants a link a
-    // later write follows out of the workspace (C070's model-only enabler).
-    // git's own path rule contains the link's LOCATION, not its target, so
-    // this refuses the patch whole before anything is written.
-    const escaping = escapingSymlink(links);
+    // git's own path rule contains a link's LOCATION, not its target, so a
+    // patch with one that leads out of the workspace is refused whole.
+    const escaping = escapingSymlink(left.links);
     if (escaping !== undefined) {
-      return json({
-        applied: false,
-        checkedOnly,
-        wouldApply: false,
-        reason: `GitApplyPatch: the patch would create a symbolic link (${escaping}) whose target points outside the workspace or cannot be looked up. git stores a link's target as its content and applies it without a word, so a later write through the link could leave the workspace. Nothing was applied. Remove that link from the patch, or point it inside the workspace.`,
-      });
+      return refuse(
+        `GitApplyPatch: the patch would leave a symbolic link (${escaping}) whose target points outside the workspace or cannot be looked up. git stores a link's target as its content and applies it without a word, so a later write through the link could leave the workspace. Nothing was applied. Remove that link from the patch, or point it inside the workspace. If it goes through another link that the patch changes, takes away or puts in place of a file or a directory, apply that change first, in a patch of its own.`,
+      );
     }
 
     const args = [
@@ -1850,12 +1853,15 @@ export const gitApplyPatch: RegisteredTool = buildTool({
       "-v",
       "-",
     ];
+    const merging = input.threeWay === true && !checkedOnly;
+    const top = { cwd: repo.root };
+    const unmergedBefore = merging ? await unmergedPaths(repo, top) : undefined;
     const run = await repo.run(args, { stdin: patchText });
     if (run.code !== 0) {
       // A three-way apply that merged WITH CONFLICTS exits 1 after writing:
       // the files hold conflict markers and the index holds them unmerged.
       // "applied: false" would say nothing changed.
-      const unmerged = checkedOnly ? [] : unmergedApplyPaths(run.stderr);
+      const unmerged = merging ? newlyUnmerged(unmergedBefore, await unmergedPaths(repo, top)) : [];
       if (unmerged.length > 0) {
         return json({
           applied: true,
@@ -1865,11 +1871,7 @@ export const gitApplyPatch: RegisteredTool = buildTool({
           reason: `GitApplyPatch: the patch was applied as a three-way merge WITH CONFLICTS in ${unmerged.length} file(s). Conflict markers were written into them and the index holds them unmerged; resolve them as after a merge (GitConflicts lists them), then stage the result.`,
         });
       }
-      return json({
-        applied: false,
-        checkedOnly,
-        reason: failure("GitApplyPatch", withoutApplyProgress(run)),
-      });
+      return failed(run);
     }
     const skipped = skippedPatchPaths(run.stderr);
     if (skipped.length > 0) {

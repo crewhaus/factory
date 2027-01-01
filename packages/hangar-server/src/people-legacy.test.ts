@@ -662,16 +662,20 @@ describe("what a run with no rows of its own saved", () => {
     try {
       const touch = async (session: string) =>
         expect(
-          await appendTouchedRow(h.dir, {
-            at: AT,
-            session,
-            grant: mintId("pgr"),
-            rev: 1,
-            slot: "asker",
-            purpose: "communication",
-            domains: ["work"],
-            claims: 1,
-          }),
+          await appendTouchedRow(
+            h.dir,
+            {
+              at: AT,
+              session,
+              grant: mintId("pgr"),
+              rev: 1,
+              slot: "asker",
+              purpose: "communication",
+              domains: ["work"],
+              claims: 1,
+            },
+            { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+          ),
         ).toBe(true);
       await touch("sess_00000000000000ff");
       for (const run of [h.child, h.alone]) expect((await h.saved(run)).status).toBe(200);

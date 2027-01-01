@@ -1329,6 +1329,12 @@ function hostOf(text: string): string | undefined {
   return /^[\\/]{2}(?:[?.][\\/]+unc[\\/]+)?([^\\/]+)/i.exec(text)?.[1]?.toLowerCase();
 }
 
+/** The path on a drive that a share of the whole drive names: `C:\x` for `\\host\C$\x`. */
+function onSharedDrive(text: string): string | undefined {
+  const share = /^[\\/]{2}[^\\/]+[\\/]+([a-z])\$(?=[\\/]|$)/i.exec(text);
+  return share === null ? undefined : `${share[1]}:${text.slice(share[0].length) || "/"}`;
+}
+
 /**
  * `text` with the drive or the share Windows opens it on written in front, so that it compares
  * with a place that is spelled that way; its `..` stay. `root` is the working directory:
@@ -1355,9 +1361,7 @@ export function windowsSpelling(
   const host = hostOf(named);
   if (host !== undefined) {
     const here = /^(?:localhost|127(?:\.\d+){3})$/.test(host) || host === hostname().toLowerCase();
-    const drive = /^[\\/]+[^\\/]+[\\/]+([a-z])\$(?=[\\/]|$)/i.exec(named);
-    if (!here || drive === null || hosts.has(host)) return named;
-    return `${drive[1]}:${named.slice(drive[0].length) || "/"}`;
+    return here && !hosts.has(host) ? (onSharedDrive(named) ?? named) : named;
   }
   const top = path.win32.parse(root).root.replace(/[\\/]+$/, "");
   if (/^[\\/]/.test(named)) return top + named;
@@ -1384,6 +1388,8 @@ const WHERE_SEARCHED: WalkedDisk = {
  * it is written. A text is walked by its {@link windowsSpelling}. One that names another
  * computer is a place as it is written, and that one is asked nothing: it may be any computer.
  * Only one that a directory in `own` lies on is, the workspace's and the home directory's.
+ * This computer may have names nothing here knows, so where a share is a whole drive (`C$`),
+ * the path on that drive is one more place.
  */
 function windowsTextWalk(
   rootReal: string,
@@ -1415,9 +1421,7 @@ function windowsTextWalk(
       return opensNothing(error as NodeJS.ErrnoException) ? UNRESOLVED_PLACE : ANYWHERE_PLACE;
     }
   };
-  return (written) => {
-    const text = windowsSpelling(written, rootReal, hosts);
-    if (text === undefined) throw NOT_TOLD;
+  const placesOf = (text: string): ReadonlyArray<string> => {
     const host = hostOf(text);
     if (host !== undefined && !hosts.has(host)) return [path.normalize(text)];
     let end = text.length;
@@ -1441,6 +1445,12 @@ function windowsTextWalk(
     }
     places.push(landed(text, rootReal, true));
     return places;
+  };
+  return (written) => {
+    const text = windowsSpelling(written, rootReal, hosts);
+    if (text === undefined) throw NOT_TOLD;
+    const drive = onSharedDrive(text);
+    return drive === undefined ? placesOf(text) : [...placesOf(text), ...placesOf(drive)];
   };
 }
 

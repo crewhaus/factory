@@ -264,7 +264,12 @@ describe("what a discovery did not read", () => {
       writeFileSync(join(folder, name), "x\n");
     }
     await bound(w, folder);
-    await discoverProject(w.harness, { env: {}, actor: ACTOR, caps: { treeEntries: 2 } });
+    await discoverProject(w.harness, {
+      env: {},
+      build: undefined,
+      actor: ACTOR,
+      caps: { treeEntries: 2 },
+    });
     const out = await w.project(["sources"]);
     expect(text(out)).toMatch(/^src_/m);
     expect(out.lines.at(-1)).toBe(
@@ -284,7 +289,12 @@ describe("what a discovery did not read", () => {
       "The project has not been read yet.",
     );
     const ended = AbortSignal.abort();
-    await discoverProject(w.harness, { env: {}, actor: ACTOR, deadlineSignal: ended });
+    await discoverProject(w.harness, {
+      env: {},
+      build: undefined,
+      actor: ACTOR,
+      deadlineSignal: ended,
+    });
     const out = await w.project(["sources"]);
     expect(out.lines[0]).toMatch(
       /^The last time it was read, at \d{4}-.+, no source was kept\. Read again/,

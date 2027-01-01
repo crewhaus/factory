@@ -553,16 +553,20 @@ describe("after a run could not reach Thredz", () => {
       body: "Likes tea.",
       createdBy: { sessionId: SESSION },
     });
-    const marked = await appendTouchedRow(h.dir, {
-      at: "2026-11-03T00:00:00.000Z",
-      session: SESSION,
-      grant: mintId("pgr"),
-      rev: 1,
-      slot: "person",
-      purpose: "support",
-      domains: ["work"],
-      claims: 1,
-    });
+    const marked = await appendTouchedRow(
+      h.dir,
+      {
+        at: "2026-11-03T00:00:00.000Z",
+        session: SESSION,
+        grant: mintId("pgr"),
+        rev: 1,
+        slot: "person",
+        purpose: "support",
+        domains: ["work"],
+        claims: 1,
+      },
+      { sessionRoot: join(h.dir, ".crewhaus", "sessions") },
+    );
     expect(marked).toBe(true);
     const list = await home.call("GET", `${K(h)}/items?type=wiki`);
     const personal = (list.body["items"] as { id: string; category?: string }[]).find(

@@ -111,6 +111,8 @@ export {
 export { type LocalIdentity, localActorOf } from "./local-actor";
 export { noAuthRefusal } from "./no-auth";
 export {
+  type IngressSettings,
+  type IngressSettingsRead,
   MODEL_CONNECTION_PROVIDERS,
   type ModelConnection,
   type ModelConnectionProvider,
@@ -119,8 +121,11 @@ export {
   type OwnerSettings,
   type OwnerSettingsRead,
   SETTINGS_FILENAME,
+  TUNNEL_NAME_RE,
   homeAddressOf,
   modelConnectionOf,
+  ownerSettingsProblem,
+  readIngressSettings,
   readModelConnection,
   readOwnerSettings,
   writeOwnerBlock,
@@ -132,6 +137,7 @@ export {
   type ProjectionReport,
   approverReadFromRecords,
   decideClassOf,
+  ownerHomeUrl,
 } from "./projection";
 export type {
   CredentialRow,
