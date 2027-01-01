@@ -17,11 +17,14 @@ import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
 import {
   purgeSessions,
   purgeTrashSnapshot,
+  purgeWrittenState,
+  stateConversations,
   stateFromSessions,
   stateUnread,
+  stateWrittenBy,
   trashHolding,
 } from "./erasure";
-import { createContinuityStore, moveToTrash } from "./index";
+import { UNNAMED_SESSION, createContinuityStore, moveToTrash, writingAs } from "./index";
 
 let dir: string; // the .crewhaus directory
 beforeEach(() => {
@@ -323,5 +326,88 @@ describe("purgeTrashSnapshot", () => {
     } finally {
       rmSync(other, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the files that conversations wrote", () => {
+  const unnamed = { unnamed: false };
+
+  test("are named by who wrote each as it is now, and removed on a grant that names them", async () => {
+    const s = store();
+    await writingAs(A, async () => {
+      await s.writeGoal({ title: MARKER });
+      await s.createPlan({ title: MARKER });
+    });
+    await writingAs(B, () => s.writeFocus("ship it"));
+    await writingAs(B, () => s.createPlan({ title: "mine" }));
+    await s.writeHandoff();
+    const wrote = [
+      "focus.md",
+      "goals.yaml",
+      "handoff.md",
+      "plans/plan-0001-planted-person-4411.md",
+    ];
+    expect(stateWrittenBy(at(), [A], unnamed)).toEqual(wrote);
+    expect(stateConversations(at())).toEqual({ sessions: [A, B], unread: 0, isUnrecorded: false });
+    const other = { ...at(), specName: "other" };
+    expect(stateConversations(other).isUnrecorded).toBe(false);
+    await createContinuityStore({ specName: "other", rootDir: stateRoot() }).writeFocus("x");
+    expect(stateConversations(other).isUnrecorded).toBe(true);
+    // Asked of each file: another one's row says nothing of this one.
+    const theirs = createContinuityStore({ specName: "other", rootDir: stateRoot() });
+    await writingAs(B, () => theirs.writeGoal({ title: "mine" }));
+    expect(stateConversations(other).isUnrecorded).toBe(true);
+    await writingAs(B, () => theirs.writeFocus("x"));
+    expect(stateConversations(other).isUnrecorded).toBe(false);
+    await theirs.createPlan({ title: "nobody's" });
+    expect(stateConversations(other).isUnrecorded).toBe(true);
+    rmSync(join(stateRoot(), "other", "plans"), { recursive: true });
+    // The handoff has no row of its own: it is one only where the record names nobody.
+    await theirs.writeHandoff();
+    expect(stateConversations(other).isUnrecorded).toBe(false);
+    for (const name of ["focus.md", "goals.yaml"]) rmSync(join(stateRoot(), "other", name));
+    expect(stateConversations(other).isUnrecorded).toBe(false);
+    writeFileSync(join(stateRoot(), "other", "writers.jsonl"), "");
+    expect(stateConversations(other).isUnrecorded).toBe(true);
+    rmSync(join(stateRoot(), "other"), { recursive: true });
+    // A conversation's own state is not what they share.
+    const scoped = { kind: "session", sessionId: A } as const;
+    await createContinuityStore({
+      specName: "other",
+      rootDir: stateRoot(),
+      scope: scoped,
+    }).writeFocus("x");
+    expect(stateConversations(other)).toEqual({ sessions: [A], unread: 0, isUnrecorded: false });
+    rmSync(join(stateRoot(), "other"), { recursive: true });
+    const before = snapshot();
+    await expect(purgeWrittenState(at(), [A], grantFor([B]), unnamed)).rejects.toThrow(
+      /does not name/,
+    );
+    await expect(
+      purgeWrittenState(at(), [A], grantFor([A], { spec: "other" }), unnamed),
+    ).rejects.toThrow(/does not cover/);
+    expect(snapshot()).toEqual(before);
+    expect(await purgeWrittenState(at(), [A], grantFor([A]), unnamed)).toBe(4);
+    expect(bytes()).not.toContain(MARKER);
+    expect(readdirSync(join(stateRoot(), SPEC, "plans"))).toEqual(["plan-0002-mine.md"]);
+    expect(await purgeWrittenState(at(), [A], grantFor([A]), unnamed)).toBe(0);
+  });
+
+  test("take in what a run left unnamed only when asked, and a handoff with any row there ever was", async () => {
+    const s = createContinuityStore({ specName: SPEC, rootDir: stateRoot(), forRun: true });
+    await s.writeFocus("x");
+    expect(stateWrittenBy(at(), [], unnamed)).toEqual([]);
+    expect(stateWrittenBy(at(), [], { unnamed: true })).toEqual(["focus.md"]);
+    // An id nobody has is no conversation of the store's.
+    expect(stateConversations(at()).sessions).not.toContain(UNNAMED_SESSION);
+    await writingAs(A, () => s.writeGoal({ title: "g" }));
+    await s.writeHandoff();
+    await s.clear("goals");
+    await writingAs(B, () => s.writeGoal({ title: "h" }));
+    expect(stateWrittenBy(at(), [A], unnamed)).toEqual(["handoff.md"]);
+    // A conversation's own state goes whole, and is not listed file by file.
+    await writingAs(A, () => store(A).writeFocus("y"));
+    expect(stateWrittenBy(at(), [A], unnamed)).toEqual(["handoff.md"]);
+    expect(stateWrittenBy({ ...at(), specName: "none" }, [A], unnamed)).toEqual([]);
   });
 });

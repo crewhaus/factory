@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createContinuityStore } from "@crewhaus/continuity-store";
+import { createContinuityStore, withScopeLocks } from "@crewhaus/continuity-store";
 import { mintId } from "@crewhaus/control-contract";
 import { appendTouchedRow } from "@crewhaus/control-records";
 import { type ParsedArgs, parseArgs } from "@crewhaus/infra-utils";
@@ -395,6 +395,22 @@ describe("state clear, trash and restore --trash", () => {
       "changed since the listing",
     );
   });
+
+  test("a restore while another writer holds the state says so, and moves nothing", async () => {
+    await store().writeFocus("ship it");
+    await runStateClear(stateArgs(["clear", "--scope", "focus", "--yes"]), io());
+    const stamp = /--trash (\S+)/.exec(out.join("\n"))?.[1] as string;
+    const restore = () => runStateRestoreTrash(stateArgs(["restore", "--trash", stamp]), io());
+    const focus = "state/bot/focus.md";
+    await withScopeLocks(join(cwd, ".crewhaus"), [focus], async () => {
+      const refused = await restore().catch((err: unknown) => err);
+      expect(refused).toBeInstanceOf(KnowledgeEditError);
+      expect((refused as Error).message).toMatch(/^state restore: .*lock/);
+    });
+    expect(existsSync(join(cwd, ".crewhaus", focus))).toBe(false);
+    expect(await restore()).toBe(0);
+    expect(existsSync(join(cwd, ".crewhaus", focus))).toBe(true);
+  }, 20_000); // waits for a lock
 
   test("nothing is cleared into a trash behind a link, and what can't go back says why in the list", async () => {
     await store().writeFocus("ship it");

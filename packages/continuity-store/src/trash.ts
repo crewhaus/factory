@@ -15,8 +15,10 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
-import { appendContained } from "@crewhaus/tool-safety/fs";
+import { appendContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES, readRegularFile } from "@crewhaus/tool-safety/regular-file";
+import { type AcquireLockOptions, withLock } from "./lock";
+import { isWritersRecord, noteBroughtIn, stateScopeOf } from "./writers";
 
 /**
  * Why the trash did not do what was asked: there is no such snapshot, something stands where
@@ -47,6 +49,9 @@ const RESTORED_REL = join(TRASH_DIR_NAME, "restored.jsonl");
 /** What an operating system leaves in a folder it was shown: no snapshot's own. */
 const DROPPING_REGEX = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 
+/** The plan at `rel` by the folder it is in and its id, which is what a plan is known by. */
+const PLAN_PLACE_REGEX = /^(.+\/plans)\/(plan-\d{4})-[^/]*\.md$/;
+
 /** `2026-07-13T19-04-12` (+ optional `-N` collision suffix) — filesystem-safe
  *  ISO seconds, matching the design's clearing transcript. */
 const TRASH_TS_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(-\d+)?$/;
@@ -62,7 +67,10 @@ export type MoveToTrashResult = {
 
 export type TrashSnapshot = {
   readonly ts: string;
-  /** Files inside the snapshot, relative to the `.crewhaus` dir, slash-separated. */
+  /**
+   * Files inside the snapshot, relative to the `.crewhaus` dir, slash-separated. The record of
+   * who wrote them (`writers.jsonl`) is none of them.
+   */
   readonly files: readonly string[];
 };
 
@@ -108,7 +116,7 @@ async function isOwnFolder(path: string): Promise<boolean> {
 }
 
 /** Whether something is there, a link that leads nowhere included. */
-async function isThere(path: string): Promise<boolean> {
+export async function isThere(path: string): Promise<boolean> {
   try {
     await lstat(path);
     return true;
@@ -168,12 +176,16 @@ async function assertRestorable(abs: string, root: string): Promise<void> {
  * itself — fail closed, and so does what a restore would refuse: a trash that
  * is a link, or a path that is one, holds one or is reached through one. Every
  * path is checked before the first one moves. The snapshot directory is only
- * created when at least one path actually moves.
+ * created when at least one path actually moves. `beside` is one more file of the
+ * snapshot, under the path it would have here, and is written before the first path moves.
  */
 export async function moveToTrash(
   paths: readonly string[],
   crewhausDir: string,
-  opts: { readonly now?: () => Date } = {},
+  opts: {
+    readonly now?: () => Date;
+    readonly beside?: { readonly path: string; readonly text: string };
+  } = {},
 ): Promise<MoveToTrashResult> {
   const now = opts.now ?? (() => new Date());
   const root = resolve(crewhausDir);
@@ -204,6 +216,22 @@ export async function moveToTrash(
     await assertRestorable(abs, root);
     going.push(abs);
   }
+  if (opts.beside !== undefined && going.length > 0) {
+    const path = resolve(opts.beside.path);
+    assertUnder(path, root, "path");
+    await mkdir(trashDir, { recursive: true });
+    const written = writeFileSafe(trashDir, relOf(root, path), opts.beside.text, {
+      overwrite: false,
+      createParents: true,
+      mode: 0o600,
+    });
+    if (!written.ok) {
+      await rm(trashDir, { recursive: true, force: true });
+      throw new TrashError(`${written.reason} — nothing was cleared`, "unsafe", [
+        relOf(root, path),
+      ]);
+    }
+  }
   const moved: string[] = [];
   for (const abs of going) {
     const rel = relOf(root, abs);
@@ -227,17 +255,30 @@ export async function listTrash(crewhausDir: string): Promise<readonly TrashSnap
   for (const entry of entries.filter((e) => TRASH_TS_REGEX.test(e)).sort()) {
     const snapshotDir = join(trashRoot, entry);
     if (!(await isOwnFolder(snapshotDir))) continue;
-    snapshots.push({ ts: entry, files: await walkFiles(snapshotDir, snapshotDir) });
+    const files = await walkFiles(snapshotDir, snapshotDir);
+    snapshots.push({ ts: entry, files: files.filter((rel) => !isWritersRecord(rel)) });
   }
   return snapshots;
+}
+
+/** What stands where `rel` would go, relative to `root`: for a plan, any plan with its id. */
+async function inPlaceOf(root: string, rel: string): Promise<string | undefined> {
+  if (await isThere(join(root, rel))) return rel;
+  const [, folder, id] = PLAN_PLACE_REGEX.exec(rel) ?? [];
+  if (folder === undefined || !(await isOwnFolder(join(root, folder)))) return undefined;
+  const names = (await readdir(join(root, folder))).sort();
+  const same = names.find((name) => PLAN_PLACE_REGEX.exec(`${folder}/${name}`)?.[2] === id);
+  return same === undefined ? undefined : `${folder}/${same}`;
 }
 
 /**
  * What {@link restoreFromTrash} would put back, or the {@link TrashError} it would refuse
  * with. Reads only. A snapshot goes back whole or not at all, and only when each of its
  * files is a regular one under `state/<spec>/`, every folder on the way to its place is a
- * folder and no link, and nothing is there already. What an operating system left in it
- * (`.DS_Store`) is no file of it: it neither goes back nor stands in the way.
+ * folder and no link, and nothing is there already: for a plan, none with its id, whatever it
+ * is called. What an operating system left in it
+ * (`.DS_Store`) is no file of it: it neither goes back nor stands in the way. Nor is the
+ * record of who wrote its files, which has to be a regular file too.
  */
 export async function planRestore(ts: string, crewhausDir: string): Promise<readonly string[]> {
   if (!TRASH_TS_REGEX.test(ts)) {
@@ -282,16 +323,25 @@ export async function planRestore(ts: string, crewhausDir: string): Promise<read
       );
     }
   }
+  const restorable = files.filter((rel) => !isWritersRecord(rel));
   const occupied: string[] = [];
-  for (const rel of files) if (await isThere(join(root, rel))) occupied.push(rel);
-  if (occupied.length > 0) {
+  for (const rel of restorable) {
+    const there = await inPlaceOf(root, rel);
+    if (there !== undefined && !occupied.includes(there)) occupied.push(there);
+  }
+  const first = occupied[0];
+  if (first !== undefined) {
+    const path = join(root, first);
+    const what = restorable.includes(first)
+      ? `would overwrite "${path}"`
+      : `would bring back a plan with the id of "${path}"`;
     throw new TrashError(
-      `restore ${ts} would overwrite "${join(root, occupied[0] as string)}" — move the current file aside first`,
+      `restore ${ts} ${what} — move the current file aside first`,
       "occupied",
       occupied,
     );
   }
-  return files;
+  return restorable;
 }
 
 /**
@@ -314,7 +364,9 @@ export async function restoreBlockedBy(
 /**
  * Move every file of snapshot `ts` back to its original location under
  * `crewhausDir`, as {@link planRestore} allows it: a refused restore moves
- * nothing (a clear made after the snapshot must not be silently clobbered).
+ * nothing (a clear made after the snapshot must not be silently clobbered). Who
+ * wrote the files is said in their scope's record (`writers.jsonl`) before they move. All of it
+ * is done under the lock of each scope the files go to, so a caller holds none of them.
  * The emptied snapshot directory is removed afterwards. With `cmd`, the command
  * that asked is recorded beside the snapshots, so {@link restoredBy} can say
  * later that it was this that took the snapshot out, and no purge.
@@ -322,18 +374,21 @@ export async function restoreBlockedBy(
 export async function restoreFromTrash(
   ts: string,
   crewhausDir: string,
-  opts: { readonly cmd?: string; readonly now?: () => Date } = {},
+  opts: {
+    readonly cmd?: string;
+    readonly now?: () => Date;
+    readonly lock?: AcquireLockOptions;
+  } = {},
 ): Promise<RestoreResult> {
-  const files = await planRestore(ts, crewhausDir);
   const root = resolve(crewhausDir);
-  const trashDir = join(root, TRASH_DIR_NAME, ts);
-  const restored: string[] = [];
-  for (const rel of files) {
-    const dest = join(root, rel);
-    await mkdir(dirname(dest), { recursive: true });
-    await rename(join(trashDir, rel), dest);
-    restored.push(rel);
-  }
+  // Asked before a lock is made in any folder, and again once nobody else writes there.
+  const planned = await planRestore(ts, crewhausDir);
+  const restored = await withScopeLocks(
+    root,
+    planned,
+    async () => putBack(root, ts, await planRestore(ts, crewhausDir)),
+    opts.lock,
+  );
   if (opts.cmd !== undefined) {
     const at = (opts.now?.() ?? new Date()).toISOString();
     const row = JSON.stringify({ v: 1, at, snapshot: ts, cmd: opts.cmd });
@@ -341,8 +396,54 @@ export async function restoreFromTrash(
     // is only the word that this command did it.
     appendContained(root, RESTORED_REL, `${row}\n`, { mode: 0o600, leafSymlink: "refuse" });
   }
-  await rm(trashDir, { recursive: true, force: true });
+  await rm(join(root, TRASH_DIR_NAME, ts), { recursive: true, force: true });
   return { ts, restored };
+}
+
+/** Move a snapshot's files back, once who wrote them is on record. */
+async function putBack(root: string, ts: string, files: readonly string[]): Promise<string[]> {
+  const trashDir = join(root, TRASH_DIR_NAME, ts);
+  const refused = noteBroughtIn(root, trashDir, files);
+  if (refused !== undefined) {
+    throw new TrashError(`restore ${ts}: ${refused.reason} — nothing was restored`, "unsafe", [
+      refused.record,
+    ]);
+  }
+  const restored: string[] = [];
+  for (const rel of files) {
+    const dest = join(root, rel);
+    await mkdir(dirname(dest), { recursive: true });
+    await rename(join(trashDir, rel), dest);
+    restored.push(rel);
+  }
+  return restored;
+}
+
+/**
+ * Run `fn` under the lock of each live scope that `files` of the state directory `root` are
+ * in, taken in one order, so that two callers never wait for each other. A scope in the trash
+ * has none.
+ *
+ * First consumers: {@link restoreFromTrash}, and `crewhaus state restore --merge all`.
+ */
+export async function withScopeLocks<T>(
+  root: string,
+  files: readonly string[],
+  fn: () => Promise<T>,
+  lock: AcquireLockOptions = {},
+): Promise<T> {
+  const scopes = new Set<string>();
+  for (const rel of files) {
+    const at = stateScopeOf(rel);
+    if (at !== undefined && !at.isTrash) scopes.add(at.scope);
+  }
+  const locked = [...scopes]
+    .sort()
+    .reduceRight<() => Promise<T>>(
+      (inner, scope) => () => withLock(join(root, scope, ".lock"), inner, lock),
+      fn,
+    );
+  return locked();
 }
 
 /** Whether command `cmd` put a snapshot back, as its restore recorded it. Reads only. */

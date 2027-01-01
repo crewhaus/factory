@@ -226,15 +226,20 @@ describe("the session summary index (0.7.1)", () => {
     const log = join(sessions, `${id}.jsonl`);
     const turn = `${JSON.stringify({ ts: 1, version: 1, kind: "user_message", payload: { content: "hi" } })}\n`;
     writeFileSync(log, turn);
+    let grows = 0;
     _setOpenHooksForTest({
       afterOpen: (real) => {
-        if (real.endsWith(`${id}.jsonl`)) appendFileSync(log, turn);
+        if (grows === 0 || !real.endsWith(`${id}.jsonl`)) return;
+        grows -= 1;
+        appendFileSync(log, turn);
       },
     });
     try {
       const indexDir = join(sessions, "..", "sessions-index");
-      expect(summarizeSessionIntoIndex(id, log, indexDir)?.turnCount).toBe(1);
-      expect(summarizeSessionIntoIndex(id, log, indexDir)?.turnCount).toBe(2);
+      for (const turns of [1, 2]) {
+        grows = 1;
+        expect(summarizeSessionIntoIndex(id, log, indexDir)?.turnCount).toBe(turns);
+      }
     } finally {
       _setOpenHooksForTest({});
     }

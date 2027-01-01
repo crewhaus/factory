@@ -19,7 +19,6 @@
  */
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import { z } from "zod";
 import { type SafePath, ToolPermissionError, resolveSafe, toPosix } from "../paths";
 
@@ -191,8 +190,6 @@ export type JsonlFile = {
    * would claim a precision the difference does not have.
    */
   readonly malformed: number;
-  /** Whether a line of it says that a person's profile was used. */
-  readonly usedProfile: boolean;
 };
 
 export type JsonlDirectory = {
@@ -226,12 +223,12 @@ export type JsonlDirectory = {
  * Read every `*.jsonl` in a directory, in sorted name order so the same
  * directory always mines the same way (never `readdir` order, which is not
  * defined). `parse` is the package's own JSONL reader - this function does
- * not implement one.
+ * not implement one. It is handed each file's whole text, with its name.
  */
 export function readJsonlDirectory(
   toolName: string,
   dirRel: string,
-  parse: (text: string) => unknown[],
+  parse: (text: string, name: string) => unknown[],
   maxBytesPerFile: number,
   maxFiles: number,
   maxTotalBytes: number = Number.POSITIVE_INFINITY,
@@ -291,7 +288,7 @@ export function readJsonlDirectory(
       continue;
     }
     totalBytes += Buffer.byteLength(read.value, "utf8");
-    const lines = parse(read.value);
+    const lines = parse(read.value, name);
     // `parse` drops blank and malformed lines silently, which is right for
     // mining and wrong for reporting: the count is recovered by comparing
     // against the non-blank line count, so a corrupt log is visible.
@@ -300,7 +297,6 @@ export function readJsonlDirectory(
       name,
       lines,
       malformed: Math.max(0, nonBlank - lines.length),
-      usedProfile: saysPeopleUse(read.value),
     });
   }
   return {

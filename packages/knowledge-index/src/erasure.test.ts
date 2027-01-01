@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import { moveToTrash } from "@crewhaus/continuity-store";
+import { moveToTrash, writingAs } from "@crewhaus/continuity-store";
 import {
   append,
   controlPaths,
@@ -677,6 +677,18 @@ describe("a store of this harness that can't be looked in", () => {
     swap(at(s, "trash"), tempDir());
     const { residue } = await planErasure({ ...s.request, includeSources: false });
     expect(residue).not.toContainEqual(HERE);
+  });
+
+  test("a snapshot of a file the conversation wrote goes, though no word in the file says whose it is", async () => {
+    const s = await scene();
+    const shared = state(s.dir);
+    await writingAs(TALK, () => shared.writeGoal({ title: "Ring back" }));
+    const { ts } = await shared.clear("goals");
+    const trash = async () =>
+      (await planErasure(s.request)).targets.find(({ store }) => store === "trash")?.copies;
+    expect(await trash()).toBe(2);
+    await run(s.request);
+    expect(existsSync(at(s, "trash", ts))).toBe(false);
   });
 
   test("what the caller says of its index is what the receipt says", async () => {

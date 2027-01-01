@@ -19,6 +19,7 @@
  */
 import { closeSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
+import { UNNAMED_SESSION, isWriterId } from "@crewhaus/continuity-store";
 import {
   CANONICAL_RUN_ID_RE,
   type CorrectionScope,
@@ -83,11 +84,14 @@ import {
   type WorkSource,
   type WorkTextField,
   clampOrigin,
+  isWrittenIn,
   itemDirOf,
   originOfRole,
   revisionRelOf,
   strayKeys,
   workLedger,
+  writtenBy,
+  writtenInOf,
 } from "./records";
 
 export type WorkRefusalCode =
@@ -186,6 +190,8 @@ export type AdoptedText = {
   readonly kind?: WorkKind;
   /** One of the store's origins: `mcp` for a Thredz task, `memory` for a goal, `source` for an issue. */
   readonly origin: WorkOrigin;
+  /** The conversations these words were written in: whoever adopts them did not write them. */
+  readonly sessions?: readonly string[];
 };
 
 export type AdoptRead = () => Promise<AdoptedText | WorkRefusal>;
@@ -606,11 +612,112 @@ export function workFieldsProblem(
   return fieldsProblem(fields);
 }
 
+/** A note's or a delivery's `writtenIn` as every reader takes it; nothing where it has none. */
+function writtenOf(entry: { readonly writtenIn?: unknown } | null | undefined): {
+  readonly writtenIn?: readonly string[];
+} {
+  const written = entry?.writtenIn;
+  if (written === undefined) return {};
+  return { writtenIn: isWrittenIn(written) ? written : [UNNAMED_SESSION] };
+}
+
+/** A revision's `writtenIn` as every reader takes it; `undefined` where it has none. */
+function clampedWriters(raw: unknown, body: WorkRevision): WorkRevision["writtenIn"] {
+  if (raw === undefined) return undefined;
+  const isMap = raw !== null && typeof raw === "object" && !Array.isArray(raw);
+  const given = (isMap ? raw : {}) as Record<string, unknown>;
+  const isWhole = isMap && Object.keys(given).every((key) => TEXT_FIELDS.has(key));
+  const out: Partial<Record<WorkTextField, readonly string[]>> = {};
+  for (const field of WORK_TEXT_FIELDS) {
+    if (!holdsField(body, field)) continue;
+    if (isWhole && given[field] === undefined) continue;
+    out[field] = isWrittenIn(given[field]) ? given[field] : [UNNAMED_SESSION];
+  }
+  return out;
+}
+
+const TEXT_FIELDS: ReadonlySet<string> = new Set(WORK_TEXT_FIELDS);
+
+/** Whether a revision has text in `field`. */
+function holdsField(body: WorkRevision, field: WorkTextField): boolean {
+  if (field === "excerpt") return body.sourceExcerpt !== undefined;
+  if (field === "source") return body.source?.ref !== undefined || body.source?.url !== undefined;
+  return body[field] !== undefined;
+}
+
+/** A new note's or delivery's `writtenIn`, for the actor that adds it. */
+function writtenNote(actor: WorkActor): { readonly writtenIn?: readonly string[] } {
+  const by = writtenBy(actor);
+  return by !== undefined ? { writtenIn: by } : {};
+}
+
+/** A field's text to compare, without the time each piece of evidence was taken in. */
+const wordsOf = (value: unknown): string | undefined =>
+  JSON.stringify(value, (key, each) => (key === "ingestedAt" ? undefined : each));
+
+/** What an edit makes of an item's text: the new words, and who each field is noted as from. */
+type EditedText = {
+  readonly words: Partial<Pick<WorkRevision, "title" | "goal" | "acceptance" | "assessment">>;
+  readonly fieldOrigins: WorkRevision["fieldOrigins"];
+  readonly writtenIn: { readonly writtenIn?: WorkRevision["writtenIn"] };
+};
+
+/**
+ * Who a field is noted as written by once it holds `after` where it held `before`: everyone
+ * it was noted for, with the one that writes now, since the new text may still hold the old
+ * words. Set to the words it has, it keeps its note. Emptied, it has none, and what is written
+ * there later is noted from the start. A person adds nobody and takes nobody away.
+ */
+function writersAfter(
+  field: { readonly before: unknown; readonly after: unknown },
+  noted: readonly string[] | undefined,
+  actor: WorkActor,
+): readonly string[] | undefined {
+  if (!hasWords(field.after)) return undefined;
+  if (wordsOf(field.after) === wordsOf(field.before)) return noted;
+  const earlier = hasWords(field.before) ? (noted ?? []) : [];
+  return writtenInOf([...earlier, ...(writtenBy(actor) ?? [])]);
+}
+
+/** Whether a field holds any text: a list does when one of its entries does. */
+function hasWords(value: unknown): boolean {
+  if (typeof value === "string") return value.trim() !== "";
+  if (Array.isArray(value)) return value.some(hasWords);
+  return value !== undefined && value !== null;
+}
+
+/** The text of `current` with what `actor` sets, and who each field is noted as written by. */
+function editedText(
+  current: WorkRevision,
+  set: Pick<WorkPatch, "title" | "goal" | "acceptance">,
+  assessment: WorkRevision["assessment"],
+  actor: WorkActor,
+): EditedText {
+  const words = {
+    ...(set.title !== undefined ? { title: oneLine(set.title) } : {}),
+    ...(set.goal !== undefined ? { goal: set.goal } : {}),
+    ...(set.acceptance !== undefined ? { acceptance: [...set.acceptance] } : {}),
+    ...(assessment !== undefined ? { assessment } : {}),
+  };
+  const fieldOrigins: Partial<Record<WorkTextField, WorkOrigin>> = { ...current.fieldOrigins };
+  const writtenIn: Partial<Record<WorkTextField, readonly string[]>> = { ...current.writtenIn };
+  for (const field of Object.keys(words) as (keyof typeof words)[]) {
+    fieldOrigins[field] = originOfRole(actor.role);
+    const set = { before: current[field], after: words[field] };
+    const by = writersAfter(set, writtenIn[field], actor);
+    if (by !== undefined) writtenIn[field] = by;
+    else delete writtenIn[field];
+  }
+  const isNoted = Object.keys(writtenIn).length > 0;
+  return { words, fieldOrigins, writtenIn: isNoted ? { writtenIn } : {} };
+}
+
 /**
  * A revision as every reader takes it: `fieldOrigins` keeps the known text fields only,
  * each at {@link clampOrigin}'s reading (a missing, array or non-object `fieldOrigins` is
  * empty, so every field reads at `memory`), and each note's and delivery's origin is
- * clamped the same way. A stored origin outside the set the store writes reads at `memory`.
+ * clamped the same way. A stored origin outside the set the store writes reads at `memory`,
+ * and a `writtenIn` it does not write reads as a conversation nobody can name.
  */
 function withClampedOrigins(body: WorkRevision): WorkRevision {
   const raw: unknown = (body as { fieldOrigins?: unknown }).fieldOrigins;
@@ -622,20 +729,23 @@ function withClampedOrigins(body: WorkRevision): WorkRevision {
     }
   }
   const notes = Array.isArray(body.notes)
-    ? body.notes.map((note) => ({ ...note, origin: clampOrigin(note?.origin) }))
+    ? body.notes.map((note) => ({ ...note, origin: clampOrigin(note?.origin), ...writtenOf(note) }))
     : undefined;
   const delivered = Array.isArray(body.delivered)
-    ? body.delivered.map((d) => ({ ...d, origin: clampOrigin(d?.origin) }))
+    ? body.delivered.map((d) => ({ ...d, origin: clampOrigin(d?.origin), ...writtenOf(d) }))
     : undefined;
+  const writtenIn = clampedWriters((body as { writtenIn?: unknown }).writtenIn, body);
   const {
     notes: _notes,
     delivered: _delivered,
     fieldOrigins: _origins,
+    writtenIn: _writtenIn,
     ...rest
   } = body as WorkRevision & { notes?: unknown; delivered?: unknown };
   return {
     ...rest,
     fieldOrigins,
+    ...(writtenIn !== undefined ? { writtenIn } : {}),
     ...(notes !== undefined ? { notes } : {}),
     ...(delivered !== undefined ? { delivered } : {}),
   };
@@ -800,7 +910,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
       by: actor.by,
       notes: [
         ...(current.notes ?? []),
-        { by: actor.by, at, text: note, origin: originOfRole(actor.role) },
+        { by: actor.by, at, text: note, origin: originOfRole(actor.role), ...writtenNote(actor) },
       ],
     };
     return fitProblem(revision, { note: true, delivery: false, budget: true }) ?? revision;
@@ -812,6 +922,9 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
     }
     if (actor.run !== undefined && !CANONICAL_RUN_ID_RE.test(actor.run)) {
       return refusal("invalid", "invalid_actor", "A run is named by its canonical id (run_…).");
+    }
+    if (actor.session !== undefined && !isWriterId(actor.session)) {
+      return refusal("invalid", "invalid_actor", "A conversation is named by its id (sess_…).");
     }
     return undefined;
   }
@@ -847,14 +960,22 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
     actor: WorkActor,
     origin: WorkOrigin,
     assessment: WorkRevision["assessment"],
-    excerpt?: string,
+    adopted: {
+      readonly excerpt?: string | undefined;
+      /** Who wrote the words, where that is not `actor`. */
+      readonly sessions?: readonly string[] | undefined;
+    } = {},
   ): WorkRevision {
+    const { excerpt, sessions } = adopted;
     const origins: Partial<Record<WorkTextField, WorkOrigin>> = { title: origin };
     if (input.goal !== undefined) origins.goal = origin;
     if (input.acceptance !== undefined) origins.acceptance = origin;
     if (assessment !== undefined) origins.assessment = origin;
     if (source.ref !== undefined || source.url !== undefined) origins.source = origin;
     if (excerpt !== undefined) origins.excerpt = origin;
+    const by = sessions !== undefined ? writtenInOf(sessions) : writtenBy(actor);
+    const fields = Object.keys(origins) as WorkTextField[];
+    const writtenIn = by && Object.fromEntries(fields.map((field) => [field, by]));
     return {
       v: 1,
       wi,
@@ -870,6 +991,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
       source,
       ...(assessment !== undefined ? { assessment } : {}),
       fieldOrigins: origins,
+      ...(writtenIn !== undefined ? { writtenIn } : {}),
       ...(excerpt !== undefined ? { sourceExcerpt: excerpt.slice(0, SOURCE_EXCERPT_MAX) } : {}),
     };
   }
@@ -1217,37 +1339,30 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           );
         }
         const origin = originOfRole(actor.role);
-        const origins: Partial<Record<WorkTextField, WorkOrigin>> = { ...current.fieldOrigins };
+        const { writtenIn: _before, ...kept } = current;
+        const edited = editedText(current, fields, assessment, actor);
         const next: Record<string, unknown> = {
-          ...current,
+          ...kept,
           rev: item.rev + 1,
           at: stampNow(),
           by: actor.by,
+          ...edited.words,
+          fieldOrigins: edited.fieldOrigins,
+          ...edited.writtenIn,
         };
-        if (fields.title !== undefined) {
-          next["title"] = oneLine(fields.title);
-          origins.title = origin;
-        }
-        if (fields.goal !== undefined) {
-          next["goal"] = fields.goal;
-          origins.goal = origin;
-        }
-        if (fields.acceptance !== undefined) {
-          next["acceptance"] = [...fields.acceptance];
-          origins.acceptance = origin;
-        }
-        if (assessment !== undefined) {
-          next["assessment"] = assessment;
-          origins.assessment = origin;
-        }
         for (const key of ["kind", "basis", "parent"] as const) {
           if (fields[key] !== undefined) next[key] = fields[key];
         }
         if (note !== undefined) {
-          const added: WorkNote = { by: actor.by, at: stampNow(), text: note, origin };
+          const added: WorkNote = {
+            by: actor.by,
+            at: stampNow(),
+            text: note,
+            origin,
+            ...writtenNote(actor),
+          };
           next["notes"] = [...(current.notes ?? []), added];
         }
-        next["fieldOrigins"] = origins;
         const revision = next as WorkRevision;
         const fit = fitProblem(revision, {
           note: note !== undefined,
@@ -1448,34 +1563,28 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
             );
           }
           const origin = originOfRole(actor.role);
-          const origins: Partial<Record<WorkTextField, WorkOrigin>> = { ...current.fieldOrigins };
+          const { writtenIn: _before, ...kept } = current;
+          const edited = editedText(current, fields, assessment, actor);
           const next: Record<string, unknown> = {
-            ...current,
+            ...kept,
             rev: item.rev + 1,
             at: stampNow(),
             by: actor.by,
+            ...edited.words,
+            fieldOrigins: edited.fieldOrigins,
+            ...edited.writtenIn,
           };
-          if (fields.title !== undefined) {
-            next["title"] = oneLine(fields.title);
-            origins.title = origin;
-          }
-          if (fields.goal !== undefined) {
-            next["goal"] = fields.goal;
-            origins.goal = origin;
-          }
-          if (fields.acceptance !== undefined) {
-            next["acceptance"] = [...fields.acceptance];
-            origins.acceptance = origin;
-          }
-          if (assessment !== undefined) {
-            next["assessment"] = assessment;
-            origins.assessment = origin;
-          }
           for (const key of ["kind", "basis", "parent"] as const) {
             if (fields[key] !== undefined) next[key] = fields[key];
           }
           if (note !== undefined) {
-            const added: WorkNote = { by: actor.by, at: stampNow(), text: note, origin };
+            const added: WorkNote = {
+              by: actor.by,
+              at: stampNow(),
+              text: note,
+              origin,
+              ...writtenNote(actor),
+            };
             next["notes"] = [...(current.notes ?? []), added];
           }
           if (deliver !== undefined) {
@@ -1484,10 +1593,10 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
               ref: deliver.ref,
               at: stampNow(),
               origin,
+              ...writtenNote(actor),
             };
             next["delivered"] = [...(current.delivered ?? []), added];
           }
-          next["fieldOrigins"] = origins;
           revision = next as WorkRevision;
           const fit = fitProblem(revision, {
             note: note !== undefined,
@@ -1693,6 +1802,7 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           ref: delivery.ref,
           at: stampNow(),
           origin: originOfRole(actor.role),
+          ...writtenNote(actor),
         };
         const revision: WorkRevision = {
           ...current,
@@ -1747,7 +1857,10 @@ export function openWorkStore(harnessDir: string, options: WorkStoreOptions = {}
           ...(text.url !== undefined ? { url: text.url } : {}),
         };
         return {
-          revision: firstRevision(wi, input, adopted, actor, text.origin, undefined, text.excerpt),
+          revision: firstRevision(wi, input, adopted, actor, text.origin, undefined, {
+            excerpt: text.excerpt,
+            sessions: text.sessions,
+          }),
           opened: openedLine(wi, "open", input, adopted, actor, digest),
         };
       });

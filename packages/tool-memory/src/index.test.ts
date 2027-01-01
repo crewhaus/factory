@@ -4,7 +4,7 @@
  * surface (schemas, execute outputs, flags).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryStore } from "@crewhaus/memory-store";
@@ -196,6 +196,27 @@ describe("createMemoryTools — MemoryForget (v2)", () => {
     expect(forget.destructive).toBe(true);
     expect(forget.requireJustification).toBe(true);
     expect(forget.readOnly).toBe(false);
+  });
+
+  test("names the conversation it forgot in, and says so when the run can't tell", async () => {
+    const { remember, forget, store } = createMemoryTools({ specName: "s", rootDir: tmp });
+    const session = "sess_00000000000000a1";
+    for (const ctx of [
+      { runContext: { sessionId: session } },
+      { bridge: { runContext: { sessionId: session } } },
+      undefined,
+    ]) {
+      const said = String(await remember.execute({ text: "a fact" }));
+      const id = /mem_[0-9a-f]{16}/.exec(said)?.[0] as string;
+      await forget.execute({ id, reason: "stale" }, ctx as never);
+    }
+    const lines = readFileSync(store.path(), "utf8").trim().split("\n");
+    const forgotten = lines.map((line) => JSON.parse(line)).filter((line) => line.tombstone);
+    expect(forgotten.map((line) => [line.reason, line.session])).toEqual([
+      ["stale", session],
+      ["stale", session],
+      ["stale", "sess_unnamed"],
+    ]);
   });
 
   test("forgets by exact id and echoes the reason", async () => {

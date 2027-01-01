@@ -57,7 +57,7 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { callerLeftOut, leavesConversation, touchedForLogsIn } from "@crewhaus/control-records";
+import { callerLeftOut, conversationsLeftOut } from "@crewhaus/control-records";
 import {
   DEFAULT_SPLIT_SPEC,
   type LintFinding,
@@ -1391,32 +1391,27 @@ export const datasetMine: RegisteredTool = buildTool({
 
     // Nothing is learned from a conversation that used a person's profile, nor from one it
     // started; when which ones did can't be told, from none.
-    const people = touchedForLogsIn(sessionsDir, process.cwd(), process.env);
+    const people = conversationsLeftOut(sessionsDir, process.cwd(), process.env);
     const leftOut = new Set<string>();
-    const usedProfile = (id: string): void => {
-      leftOut.add(id);
-      const reason = people.undetermined ? "it may have used a person's profile" : USED_PROFILE;
-      skipped.push({ session: id, reason });
-    };
 
     const raw: ReturnType<typeof mineSession> = [];
     let malformedLines = 0;
     let sidecarsPresent = 0;
     let scanned = 0;
     for (const id of ids) {
-      if (leavesConversation(people, id)) {
-        usedProfile(id);
+      // Read before they are asked about: what is learned is then no newer than the answer.
+      const ask = (text: string) => people.why(`${id}.jsonl`, text);
+      const events = readJsonl(toolName, sessionRel(sessionsDir, id), MAX_RECORDS_PER_FILE, ask);
+      const trace = readJsonl(toolName, traceRel(sessionsDir, id), MAX_RECORDS_PER_FILE, ask);
+      const why = people.why(`${id}.jsonl`);
+      if (why !== undefined) {
+        leftOut.add(id);
+        const reason = why === "used" ? USED_PROFILE : "it may have used a person's profile";
+        skipped.push({ session: id, reason });
         continue;
       }
-      const events = readJsonl(toolName, sessionRel(sessionsDir, id), MAX_RECORDS_PER_FILE);
       if (!events.ok) {
         skipped.push({ session: id, reason: events.message });
-        continue;
-      }
-      const trace = readJsonl(toolName, traceRel(sessionsDir, id), MAX_RECORDS_PER_FILE);
-      // Either of its files may say it, and then both are left out.
-      if (events.value.usedProfile || (trace.ok && trace.value.usedProfile)) {
-        usedProfile(id);
         continue;
       }
       malformedLines += events.value.malformed;

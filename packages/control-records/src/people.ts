@@ -31,7 +31,12 @@ import {
   withControlLock,
 } from "./io";
 import { controlPaths, runsLedger } from "./paths";
-import { PEOPLE_MARKER, isGone, sessionFoldersWithin } from "./session-folders";
+import {
+  PEOPLE_MARKER,
+  isGone,
+  sessionFoldersWithin,
+  summaryFoldersWithin,
+} from "./session-folders";
 import { readPage } from "./tail";
 
 /** The most of `touched.jsonl` read; past it, the answer says it is truncated. */
@@ -178,6 +183,8 @@ export function touchedUndetermined(
 export type TouchedAnswer = {
   readonly sessions: ReadonlySet<string>;
   readonly undetermined: boolean;
+  /** Those of `sessions` that could not be placed; absent when each was. */
+  readonly untold?: readonly string[];
 };
 
 /**
@@ -193,8 +200,26 @@ export function touchedAnswerOf(
   return {
     sessions: new Set([...sessions, ...untold]),
     undetermined: touchedUndetermined({ unread, truncated }),
+    ...(untold.length > 0 ? { untold } : {}),
   };
 }
+
+/**
+ * Whether what is on no record may have been on one that was lost. A record that is not there
+ * says that there never was one only where it can be told which conversations used a profile, of
+ * each one (`untold`): a harness that lost that answer may have lost other records with it, by the same hand or the
+ * same copy. Then a copy does what it does where it can't read one: what depends on it goes, and
+ * the place is named. The one answer for the standing rules, the decisions, the approval
+ * requests, the claims and who wrote the working state, which is asked of each file.
+ *
+ * First consumers: harness-lifecycle's copies of a state directory, the filter of
+ * `@crewhaus/knowledge-index/erasure`, `crewhaus state restore`, and a work item adopted from a
+ * goal.
+ */
+export const mayHaveLostRecords = ({
+  undetermined,
+  untold = [],
+}: Pick<TouchedAnswer, "undetermined" | "untold">): boolean => undetermined || untold.length > 0;
 
 const isRunId = (value: unknown): value is string =>
   typeof value === "string" && classifyRunId(value).family !== "unknown";
@@ -305,6 +330,26 @@ export function readTouchedSessions(
     readonly summariesMaxBytes?: number;
   } = {},
 ): TouchedSessions {
+  const { ties: _, ...read } = readTouched(root, options);
+  return read;
+}
+
+/** One run of a touched conversation, as a row of `touched.jsonl` can say it. */
+type RunTie = {
+  /** The conversation it ran in, or the nearest that started it when no record says that. */
+  readonly session: string;
+  readonly run: string;
+  /** From when on it can hold something of a profile; not a number when that can't be told. */
+  readonly at: number;
+  /** What started it, and the runs above that up to one of these conversations' own. */
+  readonly startedBy: readonly string[];
+};
+
+/** {@link readTouchedSessions}, and every run of its answer tied to its conversation. */
+function readTouched(
+  root: string,
+  options: NonNullable<Parameters<typeof readTouchedSessions>[1]>,
+): TouchedSessions & { readonly ties: () => readonly RunTie[] } {
   const layout = options.layout ?? "harness";
   const sessionRoot = options.sessionRoot ?? usualSessions(root, layout);
   // The marker in the session folder and the harness's people directory are both there before
@@ -391,7 +436,8 @@ export function readTouchedSessions(
   unread += projected.unread + saved.unread;
   truncated ||= projected.truncated;
   if (sessions.size === 0) {
-    return { sessions: [], runs: [], rowless: [], unread, truncated, lastUsed: new Map() };
+    const nobody = { sessions: [], runs: [], rowless: [], lastUsed: new Map() };
+    return { ...nobody, unread, truncated, ties: () => [] };
   }
 
   const startKey = (run: string | undefined, parent: string | undefined): string =>
@@ -512,6 +558,8 @@ export function readTouchedSessions(
   // started; a log names the sub-agents of its own conversation. What one of them finds, the
   // others go on from, until none finds more.
   const walked = newWalk();
+  /** The runs the logs name as a sub-agent's. */
+  const childRuns: ChildRun[] = [];
   let grew = true;
   for (let depth = 0; grew && depth < TOUCHED_CHILD_DEPTH; depth += 1) {
     const before = sessions.size + runs.size + started.size;
@@ -520,6 +568,7 @@ export function readTouchedSessions(
     unread += children.unread;
     truncated ||= children.truncated;
     for (const [child, at] of children.startedAt) newer(dated, child, at);
+    childRuns.push(...children.runs);
     for (const { run, parent } of children.runs) {
       runs.add(run);
       if (parent !== undefined && !parents.has(run)) startSaid(run, parent);
@@ -554,17 +603,39 @@ export function readTouchedSessions(
   unread += apart.unread;
   truncated ||= apart.truncated;
   const inRows = new Set(rows.flatMap(({ id, session }) => [id, session]));
-  const above = startersOf(
-    runs,
-    [
+  const by = startsBy([
+    ...rows,
+    ...[...projected.stamps.values()].flat().map(({ run, parent }) => ({ id: run, parent })),
+    ...[...parents].flatMap(([id, by]) => [...(by ?? [])].map((parent) => ({ id, parent }))),
+    // A row that names no run says what started the conversation.
+    ...touched.rows.map(({ session, run, parent }) => ({ id: run ?? session, parent })),
+  ]);
+  const isTheirs = (run: string): boolean => runs.has(run);
+  const above = startersOf([...runs, ...sessions], by, isTheirs).sort();
+  const ties = (): readonly RunTie[] => {
+    const ranIn = new Map<string, Set<string>>();
+    for (const { id, session } of [
       ...rows,
-      ...[...projected.stamps.values()].flat().map(({ run, parent }) => ({ id: run, parent })),
-      ...[...parents].flatMap(([id, by]) => [...(by ?? [])].map((parent) => ({ id, parent }))),
-      // A row that names no run says what started the conversation.
-      ...touched.rows.map(({ session, run, parent }) => ({ id: run ?? session, parent })),
-    ],
-    sessions,
-  );
+      ...[...projected.stamps].flatMap(([session, stamps]) =>
+        stamps.map(({ run }) => ({ id: run, session })),
+      ),
+      ...[...touched.rows, ...childRuns].map(({ run, session }) => ({ id: run, session })),
+    ]) {
+      if (id === undefined || session === undefined || !sessions.has(session)) continue;
+      ranIn.set(id, (ranIn.get(id) ?? new Set()).add(session));
+    }
+    return [...runs].sort().flatMap((run) => {
+      // One whose records name no conversation is here since another of these runs started it.
+      const from = [run, ...startersOf([run], by, () => false)].find((id) => ranIn.has(id)) ?? run;
+      const startedBy = [...new Set([...(by.get(run) ?? []), ...startersOf([run], by, isTheirs)])];
+      return [...(ranIn.get(from) ?? [])].map((session) => ({
+        session,
+        run,
+        at: used.get(run) ?? firstOf(session),
+        startedBy,
+      }));
+    });
+  };
   return {
     sessions: [...sessions].sort(),
     runs: [...runs].sort(),
@@ -589,6 +660,7 @@ export function readTouchedSessions(
         .map(([session, at]) => [session, Math.max(at, rowTimes.get(session) ?? at)]),
     ),
     ...(apart.untold.length > 0 ? { untold: apart.untold } : {}),
+    ties,
   };
 }
 
@@ -644,15 +716,10 @@ function untoldFrom(known: {
   return { untold: [...untold].sort(), unread, truncated };
 }
 
-/**
- * The runs that started one of `runs` or of `sessions`, and what started those, that are not
- * in `runs`, sorted, by records that each say what started one run or conversation.
- */
-function startersOf(
-  runs: ReadonlySet<string>,
+/** What started each run or conversation, by records that each say one start. */
+function startsBy(
   records: readonly { readonly id?: string; readonly parent?: string }[],
-  sessions: ReadonlySet<string>,
-): readonly string[] {
+): ReadonlyMap<string, ReadonlySet<string>> {
   const by = new Map<string, Set<string>>();
   for (const { id, parent } of records) {
     if (id === undefined || parent === undefined) continue;
@@ -660,18 +727,30 @@ function startersOf(
     if (held === undefined) by.set(id, new Set([parent]));
     else held.add(parent);
   }
+  return by;
+}
+
+/**
+ * The runs that started one of `from`, and what started those, the nearest first. One that
+ * `isEnd` names is not among them, and nothing above it is asked for.
+ */
+function startersOf(
+  from: readonly string[],
+  by: ReadonlyMap<string, ReadonlySet<string>>,
+  isEnd: (run: string) => boolean,
+): string[] {
   const found = new Set<string>();
-  let level: readonly string[] = [...runs, ...sessions];
+  let level = from;
   while (level.length > 0) {
     level = level
       .flatMap((id) => [...(by.get(id) ?? [])])
       .filter((parent) => {
-        if (runs.has(parent) || found.has(parent)) return false;
+        if (isEnd(parent) || found.has(parent)) return false;
         found.add(parent);
         return true;
       });
   }
-  return [...found].sort();
+  return [...found];
 }
 
 /** The folder a harness keeps its session logs in unless it names another. */
@@ -721,6 +800,9 @@ export type StartedSubAgent = {
   readonly parent?: string;
 };
 
+/** A sub-agent's run, as a log names it. */
+type ChildRun = { readonly run: string; readonly parent?: string; readonly session?: string };
+
 /**
  * The conversations the sub-agents of `from` ran in, and theirs, depth-bounded: each log's
  * `sub_agent_start` lines, by validated id only, each with the run the first line that names it
@@ -729,7 +811,8 @@ export type StartedSubAgent = {
  * none, and does not count against the cap. `walked` holds the conversations asked before and
  * how many logs that took: a conversation is asked once, and the cap is one for every call with
  * the same `walked`. `startedAt` says when the newest line that starts each one was written,
- * and `runs` each run such a line names, with the run that started it when that can be told.
+ * and `runs` each run such a line names, with the run that started it when that can be told, and
+ * its conversation, which is the one whose log has the line when that names no other.
  */
 function childSessionsOf(
   sessionRoot: SessionRoots,
@@ -739,13 +822,13 @@ function childSessionsOf(
   readonly started: ReadonlyMap<string, StartedSubAgent>;
   /** Epoch ms, by conversation: the newest line that starts it. */
   readonly startedAt: ReadonlyMap<string, number>;
-  readonly runs: readonly { readonly run: string; readonly parent?: string }[];
+  readonly runs: readonly ChildRun[];
   readonly unread: number;
   readonly truncated: boolean;
 } {
   const roots = rootsIn(sessionRoot).filter(mayBeThere);
   const startedAt = new Map<string, number>();
-  const runs: { readonly run: string; readonly parent?: string }[] = [];
+  const runs: ChildRun[] = [];
   if (roots.length === 0) {
     return { started: new Map(), startedAt, runs, unread: 0, truncated: false };
   }
@@ -774,7 +857,7 @@ function childSessionsOf(
         walked.read += 1;
         unread += scanned.unread;
         truncated ||= scanned.truncated;
-        runs.push(...scanned.runs);
+        runs.push(...scanned.runs.map((each) => ({ ...each, session: each.session ?? id })));
         for (const { at, ...child } of scanned.children) {
           newer(startedAt, child.session, at);
           const held = started.get(child.session);
@@ -1170,17 +1253,18 @@ function subAgentsIn(
 ): {
   readonly children: readonly (StartedSubAgent & { readonly at: number })[];
   /** Each run a line names as a sub-agent's. */
-  readonly runs: readonly { readonly run: string; readonly parent?: string }[];
+  readonly runs: readonly ChildRun[];
   readonly unread: number;
   readonly truncated: boolean;
   readonly absent: boolean;
 } {
   const children: (StartedSubAgent & { readonly at: number })[] = [];
-  const runs: { readonly run: string; readonly parent?: string }[] = [];
+  const runs: ChildRun[] = [];
   const { unread, truncated, absent } = scanStarts(sessionRoot, rel, (line) => {
     if (line.kind !== "child") return;
     const { session, run, parent, at } = line;
-    if (run !== undefined) runs.push({ run, ...(parent !== undefined ? { parent } : {}) });
+    const by = parent !== undefined ? { parent } : {};
+    if (run !== undefined) runs.push({ run, ...by, ...(session !== undefined ? { session } : {}) });
     if (session === undefined) return;
     children.push({
       session,
@@ -1602,9 +1686,12 @@ function sessionLogsIn(sessionRoot: SessionRoots): {
  * order, read in chunks inside the session root with no link followed, until one answers
  * true. A line that does not parse counts unread, unless `damaged` answers true for it; a log
  * past its byte cap is truncated; an absent log is none. `file` is which file was read to its
- * end, as {@link fileIdentity} says it, when it was the same before and after.
+ * end, as {@link fileIdentity} says it, when it was the same before and after. `cutOff` is a
+ * last line that has no end and does not parse: it is not handed to `visit`.
+ *
+ * @internal For this package's other readers of a log.
  */
-function scanLog(
+export function scanLog(
   sessionRoot: string,
   rel: string,
   needles: readonly string[],
@@ -1619,6 +1706,7 @@ function scanLog(
   readonly truncated: boolean;
   readonly absent: boolean;
   readonly file?: string;
+  readonly cutOff?: string;
 } {
   const opened = openRecordFd(sessionRoot, rel, "in-parts");
   if (!opened.ok) {
@@ -1641,6 +1729,7 @@ function scanLog(
     done = visit(value as { kind?: unknown; payload?: unknown; ts?: unknown }) === true;
   };
   let file: string | undefined;
+  let cutOff: string | undefined;
   try {
     const before = descriptorIdentity(opened.fd);
     scanChunk ??= Buffer.alloc(LOG_CHUNK_BYTES);
@@ -1672,6 +1761,7 @@ function scanLog(
         take(text);
       } catch {
         // Torn: not yet a line.
+        cutOff = text;
       }
     }
     if (!done && descriptorIdentity(opened.fd) === before) file = before;
@@ -1680,7 +1770,13 @@ function scanLog(
   } finally {
     closeSync(opened.fd);
   }
-  return { unread, truncated: false, absent, ...(file !== undefined ? { file } : {}) };
+  return {
+    unread,
+    truncated: false,
+    absent,
+    ...(file !== undefined ? { file } : {}),
+    ...(cutOff !== undefined ? { cutOff } : {}),
+  };
 }
 
 /** One row of `touched.jsonl`: ids, counts and a keyed pseudonym; never a note. */
@@ -1822,6 +1918,88 @@ async function appendTouchedLines(
   } catch {
     return false;
   }
+}
+
+/**
+ * Add what another state directory knows of who used a profile to the harness's own
+ * `touched.jsonl`, for a caller that brings files of it in here: each row of its own that is
+ * not here, and, for each conversation it knows of in another way, by a log, a summary or a
+ * run, one for each run its records tie to it that no row names, or one for itself when that is
+ * none. The run ledger and the logs over there may not come in, so each row also names what
+ * started the run. Where it can't say them all, a line says that here too, so which ones used a
+ * profile is untold from then on. Asked again, it adds nothing. Answers whether all of it is on
+ * record; without that, nothing of it is to be brought in. Writes nothing when `fromState` holds
+ * no people records, unless the caller knows that the record of them is missing there
+ * (`isMissing`): then which ones used a profile is untold here.
+ *
+ * First consumers: `crewhaus state restore`, before it brings a file in.
+ */
+export async function appendTouchedFrom(
+  harnessDir: string,
+  fromState: string,
+  { isMissing = false }: { readonly isMissing?: boolean } = {},
+): Promise<boolean> {
+  const found = sessionFoldersWithin(fromState);
+  const places = {
+    layout: "state",
+    sessionRoot: [
+      usualSessions(fromState, "state"),
+      ...found.folders.map((rel) => join(fromState, rel)),
+    ],
+  } as const;
+  if (!isMissing && !found.marked && !holdsPeopleRecords(fromState, places)) return true;
+  const there = readTouched(fromState, {
+    ...places,
+    summaries: () => summaryFoldersWithin(fromState, found),
+    summariesMaxBytes: Number.POSITIVE_INFINITY,
+  });
+  const theirs = readTouchedRows(fromState, "state").rows;
+  const isUntold = isMissing || there.unread > 0 || there.truncated || found.closed.length > 0;
+  const since = new Map(there.rowless.map((each) => [each.id, each]));
+  const ties = there.ties();
+  const tied = new Set(ties.map(({ session }) => session));
+  // A time that can't be told, or that no date has, leaves every run of it one that carried a
+  // use on.
+  const timed = (at = Number.NaN): string => {
+    const date = new Date(at);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+  };
+  const keyOf = (session: string, run: string, parent = "") => `${session} ${run} ${parent}`;
+  const sessionRoot = usualSessions(harnessDir, "harness");
+  return appendTouchedLines(harnessDir, sessionRoot, () => {
+    const here = readTouchedRows(harnessDir, "harness");
+    const known = new Set(here.rows.map((row) => JSON.stringify(row)));
+    const rows = [...here.rows, ...theirs];
+    const named = new Set(rows.map(({ session }) => session));
+    const told = new Set(
+      rows.flatMap(({ session, run, parent }) =>
+        run === undefined ? [] : [keyOf(session, run), keyOf(session, run, parent)],
+      ),
+    );
+    const unnamed = [...new Set([...there.sessions, ...(there.untold ?? [])])]
+      .filter((session) => !named.has(session))
+      // Its runs say it, unless one of them is not known.
+      .filter((session) => !tied.has(session) || since.get(session)?.unstamped === true)
+      .map((session) => ({ v: 1, at: timed(since.get(session)?.used), session }));
+    const ran = ties.flatMap(({ session, run, at, startedBy }) =>
+      (startedBy.length > 0 ? startedBy : [undefined])
+        .filter((parent) => !told.has(keyOf(session, run, parent)))
+        .map((parent) => ({
+          v: 1,
+          at: timed(at),
+          session,
+          run,
+          ...(parent !== undefined ? { parent } : {}),
+        })),
+    );
+    return [
+      // One line that can't be used is enough, whatever it was.
+      ...(isUntold && here.unread === 0 ? [ROWS_LOST_LINE] : []),
+      ...theirs.filter((row) => !known.has(JSON.stringify(row))),
+      ...unnamed,
+      ...ran,
+    ];
+  });
 }
 
 /**

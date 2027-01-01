@@ -40,6 +40,8 @@ import {
   type WorkUpdateRequest,
 } from "@crewhaus/control-contract";
 import { foldStates, readConnectionBindings, runsLedger } from "@crewhaus/control-records";
+import { readHarnessEnvFiles } from "@crewhaus/harness-supervisor";
+import { harnessSessionRoots } from "@crewhaus/session-store";
 import {
   type AdoptRead,
   DECLINE_REASON_SKIPPED,
@@ -733,7 +735,9 @@ export function workCommands(ports: WorkSourcePorts = {}) {
             field: "source",
           });
         }
-        read = continuityGoalSource(head.harnessDir, head.specName, id);
+        read = continuityGoalSource(head.harnessDir, head.specName, id, () =>
+          harnessSessionRoots(head.harnessDir, readHarnessEnvFiles(head.harnessDir).vars),
+        );
       }
       return {
         ok: true,

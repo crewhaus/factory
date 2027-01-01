@@ -208,6 +208,42 @@ describe("each work command writes one receipt and one line naming it", () => {
     expect("ok" in read ? undefined : read.revision?.fieldOrigins.title).toBe("memory");
   });
 
+  test("an adopted goal nobody is on record for is asked about in every folder the harness keeps logs in", async () => {
+    for (const [chats, isMarked, isHeld] of [
+      ["chats", false, false],
+      ["chats", true, true],
+      // One outside the harness that isn't there can't be asked: a person's own goal stays theirs
+      // where no profile was ever used.
+      ["../elsewhere/chats", false, false],
+      ["../elsewhere/chats", true, true],
+    ] as const) {
+      const r = rig();
+      const goal = await createContinuityStore({
+        specName: "notes",
+        rootDir: join(r.harness, ".crewhaus", "state"),
+      }).writeGoal({ title: "Reduce open bugs" });
+      // The logs are elsewhere by a setting, with the mark of a harness that used profiles.
+      writeFileSync(join(r.harness, ".env"), `CREWHAUS_SESSION_DIR=${chats}\n`);
+      const marked = chats === "chats" ? "chats" : ".crewhaus/sessions";
+      mkdirSync(join(r.harness, marked), { recursive: true });
+      if (isMarked) writeFileSync(join(r.harness, marked, ".people"), "");
+      const plan = workCommands().adopt(
+        { ...headOf(r), specName: "notes" },
+        PERSON,
+        `continuity-goal:${goal.id}`,
+      );
+      await submit(r, "work.adopt", HARNESS_TARGET, await plan);
+      const id = String(workLines(r.harness).at(-1)?.["id"]);
+      const read = openWorkStore(r.harness).get(id);
+      const by = "ok" in read ? undefined : read.revision?.writtenIn?.title;
+      expect([chats, isMarked, by]).toEqual([
+        chats,
+        isMarked,
+        isHeld ? ["sess_unnamed"] : undefined,
+      ]);
+    }
+  });
+
   test("a refusal writes neither a receipt nor a line, and says why", async () => {
     const r = rig();
     const work = workCommands();

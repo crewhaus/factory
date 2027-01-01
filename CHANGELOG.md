@@ -773,17 +773,37 @@ these on: they reach every harness that uses what each one names.
 - **Default copies leave out what a conversation that used a profile saved.** A
   default `crewhaus state backup` and the archive `crewhaus retire` keeps leave
   out what such a conversation saved: facts, wiki versions, a conversation's own
-  working state, trash snapshots, the words a work item quotes from it, ratings,
-  review entries, run inputs, spilled tool results and the incidents that name
-  it, and with one there, the output captured from the harness's runs and what
-  its rehearsals showed. `--include-people` keeps them. What was left out is
-  counted. A conversation whose log is gone is known by its saved summary, and
-  while who started one can't be read, a copy leaves out what names any
-  conversation, and a retire refuses. A file that can't be copied at all stops a
-  backup. What a filter can't read in the copy is left out, counted and named, and
-  so is each file that no filter reads and that is not known to be free of such
-  words, among them what `KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost`
-  and `CheckpointSave` wrote.
+  working state, the focus, plans and goals of a shared one that it wrote, with
+  the handoff made from them, trash snapshots, the words of a work item that it
+  wrote or that the item quotes from it, its reasons for forgetting a fact,
+  standing rules made from a call of its, the question a run was started with, the
+  drafts of the spec that runs left, ratings, review entries, run inputs, spilled
+  tool results and the incidents that name it, and with one there, the output
+  captured from the harness's runs and what its rehearsals showed.
+  `--include-people` keeps them. What was left out is counted, and the work items
+  that lost words are named. A harness notes which conversation wrote each of
+  those files and texts, by id, and a copy goes by these notes: a file or a text
+  stays with everyone who wrote it until it is cleared or emptied, a restore and a
+  merge bring the notes along, and the note of the files stays out of such a copy.
+  `crewhaus state restore --merge` also notes which conversations of the archive
+  used a profile before it brings a file in; where an archive can't say that for
+  certain, as one made with `--include-people` and without a record a copy goes
+  by, a restore and a merge note and say that it can't be told. In every
+  harness, `--merge all` brings standing rules in only with the archive's
+  `settings.json`, and leaves out settings that allow a call for good when the
+  archive has no record of its standing rules; the command says how to take the
+  entries over by hand. A new branch for a work item has no word of a title that
+  a run wrote, only the item's id. A conversation whose log is gone is known by
+  its saved summary, and while who started one can't be read, a copy leaves out
+  what names any conversation, and a retire refuses. A record of the standing
+  rules that isn't there then counts as lost, and so does who wrote a shared
+  focus, plan or goals that nobody is on record for: each allowed call no rule
+  names, and that spec's working state, is left out and the place named. A file
+  that can't be copied at all stops a backup. What a filter can't read in the
+  copy is left out, counted and named, and so is each file that no filter reads
+  outside the places a copy keeps whole, where a person, a verb or Home writes,
+  among them what `KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost` and
+  `CheckpointSave` wrote.
   Locks and what an operating system leaves beside the stores' files and the
   session logs are left out without being named. Where a backup names something,
   `crewhaus retire` refuses before it changes anything, a dry run too, and says

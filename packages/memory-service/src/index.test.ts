@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAX_TITLE_CHARS } from "@crewhaus/continuity-store";
+import { MAX_TITLE_CHARS, UNNAMED_SESSION, writersOf } from "@crewhaus/continuity-store";
 import type { HandoffInput, RunChatLoopOptions } from "@crewhaus/runtime-core";
 import { buildTenant } from "@crewhaus/tenancy";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -523,6 +523,37 @@ describe("wireMemory — seams behavior", () => {
     expect(String(result)).toContain("goal-0001");
     const goals = await wired.stores.continuity?.listGoals();
     expect(goals?.map((g) => g.title)).toEqual(["[gap] EU CSV quirks"]);
+    // The goals are noted as written by the conversation that logged the gap.
+    const dir = wired.stores.continuity?.dir() ?? "";
+    expect(writersOf(dir, "goals")).toEqual([UNNAMED_SESSION]);
+    const from = { runContext: { sessionId: "sess_00000000000000a1" } };
+    for (const ctx of [from, { bridge: from }]) {
+      await wired.stores.continuity?.clear("goals");
+      await logGap?.execute({ topic: "Dates" }, ctx as never);
+      expect(writersOf(dir, "goals")).toEqual(["sess_00000000000000a1"]);
+    }
+  });
+
+  test("a failed exam's gaps are noted as written by the conversation that sat it", async () => {
+    const { deps: d, catalog } = deps({
+      examRunner: async () => ({
+        total: 1,
+        passed: 0,
+        failed: 1,
+        passRate: 0,
+        outcomes: [{ sampleId: "s1", input: "How long?", passed: false }],
+      }),
+    });
+    const exam = { dataset: "/d.jsonl", graders: "/g.yaml" };
+    const wired = await wireMemory(
+      { specName: "seam-exam", continuity: {}, learning: { domain: "coffee", exam } },
+      d,
+    );
+    const tool = catalog.registered.find((t) => t.name === "run_exam");
+    const bridge = { runContext: { sessionId: "sess_00000000000000a1" } };
+    await tool?.execute({}, { bridge } as never);
+    const dir = wired.stores.continuity?.dir() ?? "";
+    expect(writersOf(dir, "goals")).toEqual(["sess_00000000000000a1"]);
   });
 
   test("a gap topic past the store's title cap is clipped, not refused — the gap still lands (design/0.8.0 §6.3)", async () => {
@@ -779,6 +810,16 @@ describe("0.6.0 §7.4 — a guide plan lands in the continuity plan store (PR 9d
     expect(active?.steps.map((s) => s.text)).toEqual(["a", "b"]);
     const tail = await wired?.continuity.loadPlan();
     expect(tail).toContain("Guide plan");
+    // The plan and the focus that points at it are noted as the run's, by its conversation
+    // when it is named.
+    const wrote = () => writersOf(wired?.store.dir() ?? "", "plan-0001");
+    expect(wrote()).toEqual([UNNAMED_SESSION]);
+    await wired?.continuity.savePlan?.("Second plan", { sessionId: "sess_00000000000000a1" });
+    expect(writersOf(wired?.store.dir() ?? "", "plan-0002")).toEqual(["sess_00000000000000a1"]);
+    expect(writersOf(wired?.store.dir() ?? "", "focus")).toEqual([
+      "sess_00000000000000a1",
+      UNNAMED_SESSION,
+    ]);
     const noPlan = wireContinuity({ specName: "gran-noplan", continuity: { plan: false } }, d);
     expect(noPlan?.continuity.savePlan).toBeUndefined();
   });

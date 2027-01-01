@@ -4,7 +4,6 @@
   "references": [
     { "path": "../control-records" },
     { "path": "../errors" },
-    { "path": "../event-log" },
     { "path": "../spec" },
     { "path": "../compiler" },
     { "path": "../preflight" },

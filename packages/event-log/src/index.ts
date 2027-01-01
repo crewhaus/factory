@@ -968,8 +968,11 @@ export function isPeopleTouched(events: ReadonlyArray<{ readonly kind?: unknown 
   return events.some((event) => event.kind === "people_projected");
 }
 
-/** The kinds that say a person's profile was used: the log's own, and the trace's. */
-const PEOPLE_USE_KINDS: readonly string[] = ["people_projected", "people_context"];
+/**
+ * The kinds that say a person's profile was used: the log's own, and the trace's. The one
+ * reader that asks a log on disk, control-records' `logMaySayUse`, has the same list.
+ */
+export const PEOPLE_USE_KINDS: readonly string[] = ["people_projected", "people_context"];
 
 /**
  * Whether the text of a session log, or of the trace beside it, says that a person's profile
@@ -977,7 +980,8 @@ const PEOPLE_USE_KINDS: readonly string[] = ["people_projected", "people_context
  * so with a `people_projected` line, and a trace with the `people_context` of each model call
  * that carried the notes. A line that may be one and does not parse counts as one.
  *
- * First consumers: the learning verbs, and the tools that hand on what is in session logs.
+ * First consumers: the tests of what a run writes to its log. A reader of a log on disk asks
+ * control-records' `logMaySayUse`, which also answers for one that can't be read whole.
  */
 export function saysPeopleUse(text: string): boolean {
   const mayBeOne = (part: string): boolean => PEOPLE_USE_KINDS.some((kind) => part.includes(kind));

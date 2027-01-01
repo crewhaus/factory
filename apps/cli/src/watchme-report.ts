@@ -43,7 +43,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { TouchedAnswer } from "@crewhaus/control-records";
+import {
+  type TouchedAnswer,
+  ownFilesLeaveOut,
+  peopleHeldInHarness,
+} from "@crewhaus/control-records";
 import type {
   CandidateProvider,
   CapabilityRequirement,
@@ -60,7 +64,6 @@ import {
 } from "@crewhaus/cost-tracker";
 import type { Sample } from "@crewhaus/eval-dataset";
 import type { GradeResult, Grader, RunResult, ToolCall } from "@crewhaus/eval-grader";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import type { AdviceFinding } from "@crewhaus/harness-advice/advise-rules";
 import { buildSuggestionsFile } from "@crewhaus/harness-advice/advise-rules";
 import type { ArmStats, Scoreboard } from "@crewhaus/routing-store";
@@ -1750,6 +1753,7 @@ async function runLocked(
   // A conversation that used a person's profile, or was started by one that did, is never
   // observed; when which ones did can't be told, none is.
   const people = deps.touched();
+  const held = () => peopleHeldInHarness(opts.crewhausDir, [sessionsDir], "state");
   /** Those found on the way: its own log says so, or could not be read. */
   const skipped = new Set<string>();
   const leaves = (sessionId: string): boolean =>
@@ -1815,7 +1819,7 @@ async function runLocked(
     }
     const sibling = deps.fs.readOwnFile(opts.crewhausDir, `${own}.events.jsonl`);
     // Its own files are asked too: the answer above can be older than they are.
-    if (saysPeopleUse(read.text) || (sibling.ok && saysPeopleUse(sibling.text))) {
+    if (ownFilesLeaveOut(opts.crewhausDir, own, held) !== undefined) {
       skipped.add(c.sessionId);
       continue;
     }

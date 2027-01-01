@@ -30,7 +30,7 @@ import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { z } from "zod";
 import { inManagedTenant } from "./tenant";
-import { workDirOf } from "./work-items/index";
+import { sessionOfCall, workDirOf } from "./work-items/index";
 import type { AcceptanceJudge } from "./workspace/acceptance";
 import {
   acceptanceIntent,
@@ -106,6 +106,7 @@ function actorOf(rc: RunContext | undefined): EngineActor {
     via: "tool",
     role: "harness",
     ...(run !== undefined && /^run_[a-z0-9]{26}$/i.test(run) ? { run } : {}),
+    session: sessionOfCall(rc?.sessionId),
   };
 }
 

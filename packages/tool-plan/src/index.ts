@@ -102,6 +102,7 @@ import {
   isProvenVerified,
   renderLadderStatus,
   renderUnverifiedRef,
+  writingAs,
 } from "@crewhaus/continuity-store";
 import type {
   ActionProofEventPayload,
@@ -560,6 +561,8 @@ export function createPlanTools(opts: CreatePlanToolsOptions): PlanToolBundle {
       ...(opts.now !== undefined ? { now: opts.now } : {}),
       // The store's handoff.md counts `proven` as these tools do (§6.3).
       proofMode,
+      // Every write here is a run's.
+      forRun: true,
     });
 
   async function emit(event: ContinuityEvent): Promise<void> {
@@ -570,6 +573,12 @@ export function createPlanTools(opts: CreatePlanToolsOptions): PlanToolBundle {
     return ctx?.runContext?.sessionId ?? opts.sessionId;
   }
 
+  /** The run context of a call: its own, else the one on the bridge the runtime threads on
+   *  every tool execute. */
+  function runContextOf(ctx?: ToolExecuteContext): RunContext | undefined {
+    return ctx?.runContext ?? (ctx?.bridge as { runContext?: RunContext } | undefined)?.runContext;
+  }
+
   /** v0.3.0 §7.1 — attribution: stamp the acting run context's identity
    *  (e.g. `subagent=researcher`) into emitted event payloads so a plan
    *  mutation made from inside a sub-agent records WHO acted. Mirrors
@@ -577,8 +586,7 @@ export function createPlanTools(opts: CreatePlanToolsOptions): PlanToolBundle {
    *  to the opaque bridge's runContext (the field the runtime threads on
    *  every tool execute). Empty for top-level runs. */
   function identityOf(ctx?: ToolExecuteContext): { agentIdentity: string } | Record<string, never> {
-    const rc =
-      ctx?.runContext ?? (ctx?.bridge as { runContext?: RunContext } | undefined)?.runContext;
+    const rc = runContextOf(ctx);
     return rc?.agentIdentity !== undefined
       ? { agentIdentity: formatAgentIdentity(rc.agentIdentity) }
       : {};
@@ -1050,29 +1058,24 @@ export function createPlanTools(opts: CreatePlanToolsOptions): PlanToolBundle {
     },
   });
 
-  const all = [
-    focusRead,
-    focusWrite,
-    planRead,
-    planUpdate,
-    planComplete,
-    goalWrite,
-    goalUpdate,
-    goalList,
-    memoryClear,
-  ];
+  /** A tool that writes, with its caller noted as the writer. */
+  const asCaller = (tool: RegisteredTool): RegisteredTool => ({
+    ...tool,
+    execute: (input, ctx) =>
+      writingAs(runContextOf(ctx)?.sessionId ?? opts.sessionId, () => tool.execute(input, ctx)),
+  });
 
-  return {
+  const tools = {
     focusRead,
-    focusWrite,
+    focusWrite: asCaller(focusWrite),
     planRead,
-    planUpdate,
-    planComplete,
-    goalWrite,
-    goalUpdate,
+    planUpdate: asCaller(planUpdate),
+    planComplete: asCaller(planComplete),
+    goalWrite: asCaller(goalWrite),
+    goalUpdate: asCaller(goalUpdate),
     goalList,
-    memoryClear,
-    all,
-    store,
+    memoryClear: asCaller(memoryClear),
   };
+
+  return { ...tools, all: Object.values(tools), store };
 }

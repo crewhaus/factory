@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 /**
  * What the four tools actually DO, asserted against the filesystem and the
  * returned document rather than against the shape of the code.
@@ -904,6 +904,12 @@ describe("SpecAdvise", () => {
     const out = await run(specAdvise, {});
     expect([out["sessionIds"], out["complete"]]).toEqual([[plain], false]);
     expect((out["incomplete"] as string[]).join(" ")).toContain("1 session log(s) were left out");
+    // One that can't be read whole goes too, and is mined where no profile was used.
+    seedSessions({ [`${plain}.events.jsonl`]: '{"ts":' });
+    expect((await run(specAdvise, {}))["sessionIds"]).toEqual([]);
+    rmSync(people, { recursive: true });
+    expect((await run(specAdvise, {}))["sessionIds"]).toContain(plain);
+    mkdirSync(people, { recursive: true });
     writeFileSync(join(people, "touched.jsonl"), "not a row\n");
     expect(await run(specAdvise, {})).toMatchObject({ sessionsMined: 0, findingCount: 0 });
   });
@@ -930,6 +936,32 @@ describe("SpecAdvise", () => {
     // Two files are read: the approvals, and the trace of one whose log says it.
     const capped = await run(specAdvise, { maxFiles: 2 });
     expect([capped["sessionIds"], capped["sessionsMined"]]).toEqual([[], 0]);
+  });
+
+  it("goes by no conversation whose first use is recorded while the logs are read, nor by its sub-agents", async () => {
+    const [used, child, plain] = ["a1", "c1", "f1"].map((end) => `sess_00000000000000${end}`);
+    const log = fx.jsonl(fx.recoveryLines("MaxTokensError", "continue", 3));
+    const start = { kind: "sub_agent_start", payload: { childSessionId: child } };
+    seedSessions({
+      [`${used}.jsonl`]: log + fx.jsonl([start]),
+      [`${child}.jsonl`]: log,
+      [`${plain}.jsonl`]: log,
+    });
+    const people = join(workspace, ".crewhaus", "run", "control", "people");
+    const row = { v: 1, at: "2026-11-20T00:00:00.000Z", session: used };
+    const parse = JSON.parse;
+    const spy = spyOn(JSON, "parse").mockImplementation((...args) => {
+      if (!existsSync(people)) {
+        mkdirSync(people, { recursive: true });
+        writeFileSync(join(people, "touched.jsonl"), `${JSON.stringify(row)}\n`);
+      }
+      return parse(...args);
+    });
+    try {
+      expect((await run(specAdvise, {}))["sessionIds"]).toEqual([plain]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("a missing sessions directory is reported, not returned as a clean bill of health", async () => {

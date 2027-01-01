@@ -218,6 +218,49 @@ export function readOutcomes(harnessDir: string): ReadonlyMap<string, OutcomeLin
   return out;
 }
 
+/**
+ * A branch's name without the words after the item's id: what comes before its last part, and
+ * that part up to its first dash.
+ */
+export function branchWithoutWords(branch: string): string {
+  const at = branch.lastIndexOf("/") + 1;
+  const dash = branch.indexOf("-", at);
+  return dash === -1 ? branch : branch.slice(0, dash);
+}
+
+/**
+ * A line of the workspace or the publish records without the title's words in its branch,
+ * unless the item's title stays (`keeps`). The same object when nothing goes.
+ *
+ * First consumer: the knowledge index's filter for a copy of a state directory.
+ */
+export function withoutTitleWords<T extends object>(line: T, keeps: (wi: string) => boolean): T {
+  const { id, wi, branch } = line as Readonly<Record<string, unknown>>;
+  if (branch === undefined) return line;
+  const item = wi ?? id;
+  if (typeof item === "string" && keeps(item)) return line;
+  const cut = typeof branch === "string" ? branchWithoutWords(branch) : "";
+  return cut === branch ? line : { ...line, branch: cut };
+}
+
+/**
+ * A line of the work log without the reason code a run gave in its own words, when `goes`
+ * picks the run, `undefined` for a line that names none. A person's and the runtime's own
+ * reasons are codes of a closed set, and stay. The same object when nothing goes.
+ *
+ * First consumer: the knowledge index's filter for a copy of a state directory.
+ */
+export function withoutReasonCode<T extends object>(
+  line: T,
+  goes: (run: string | undefined) => boolean,
+): T {
+  const { via, run, reasonCode } = line as Readonly<Record<string, unknown>>;
+  if (reasonCode === undefined || via !== "tool") return line;
+  if (!goes(typeof run === "string" ? run : undefined)) return line;
+  const { reasonCode: _reasonCode, ...rest } = line as T & { readonly reasonCode?: unknown };
+  return rest as T;
+}
+
 /** An item's workspace: its newest line, and the results recorded for each head SHA. */
 export type FoldedWorkspace = {
   readonly id: string;

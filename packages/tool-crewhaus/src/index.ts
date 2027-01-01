@@ -46,8 +46,7 @@ import {
   verify as verifyAuditChain,
 } from "@crewhaus/audit-log";
 import { type CompileWarning, compile, expandSpecToolCategories } from "@crewhaus/compiler";
-import { conversationsLeftOut } from "@crewhaus/control-records";
-import { saysPeopleUse } from "@crewhaus/event-log";
+import { type LeftOutWhy, conversationsLeftOut } from "@crewhaus/control-records";
 import {
   type PreflightItem,
   collectSpecModels,
@@ -327,6 +326,16 @@ type LoadedEvents = {
 const PEOPLE_UNTOLD =
   "which conversations used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs), so nothing was read";
 
+/** Why a session that is asked for by name is not read. */
+const LEFT_OUT_WORDS: Readonly<Record<LeftOutWhy, string>> = {
+  undetermined: PEOPLE_UNTOLD,
+  used: "that conversation used a person's profile, or one that did may have started it, so its log is not read here",
+  unnamed:
+    "a conversation here used a person's profile, and whose log this is can't be told by its name, so it is not read here",
+  untold:
+    "that log, or the trace beside it, can't be read whole, so whether the conversation used a person's profile can't be told, and it is not read here",
+};
+
 /**
  * Read one session log, or every `*.jsonl` under the sessions directory, in
  * sorted filename order so the same directory always parses the same way.
@@ -365,35 +374,20 @@ function loadSessionEvents(
   const skipped: string[] = [];
   let malformedLines = 0;
   let truncated = false;
-  // The last file read is kept: the one asked about is the one read next.
-  let last: { readonly name: string; readonly read: Loaded<string> } | undefined;
-  const readLog = (name: string): Loaded<string> => {
-    if (last?.name !== name) {
-      const rel = toPosix(path.join(dirRel, name));
-      last = { name, read: readContained(toolName, rel, MAX_LOG_BYTES) };
-    }
-    return last.read;
-  };
   const people =
-    handsOn === "numbers"
-      ? undefined
-      : conversationsLeftOut(dirRel, workspaceRoot(), process.env, (name) => {
-          const read = readLog(name);
-          return read.ok && saysPeopleUse(read.value);
-        });
+    handsOn === "numbers" ? undefined : conversationsLeftOut(dirRel, workspaceRoot(), process.env);
   for (const name of names) {
     if (events.length >= maxEvents) {
       truncated = true;
       break;
     }
-    if (people?.leaves(name) === true) {
+    // Read before it is asked about: what is handed on is then no newer than the answer.
+    const read = readContained(toolName, toPosix(path.join(dirRel, name)), MAX_LOG_BYTES);
+    const why = people?.why(name, read.ok ? read.value : undefined);
+    if (why !== undefined) {
       if (sessionId === undefined) continue;
-      const message = people.undetermined
-        ? PEOPLE_UNTOLD
-        : "that conversation used a person's profile, or one that did may have started it, so its log is not read here";
-      return { ok: false, message, code: "refused" };
+      return { ok: false, message: LEFT_OUT_WORDS[why], code: "refused" };
     }
-    const read = readLog(name);
     if (!read.ok) {
       if (sessionId !== undefined) return read;
       skipped.push(`${name}: ${read.message}`);

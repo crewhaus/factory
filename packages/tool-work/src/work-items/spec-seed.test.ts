@@ -130,16 +130,16 @@ describe("a continuity goal, read for an adoption", () => {
       specName: "notes",
       rootDir: join(dir, ".crewhaus", "state"),
     }).writeGoal({ title: "Reduce open bugs" });
-    expect(await continuityGoalSource(dir, "notes", goal.id)()).toEqual({
+    expect(await continuityGoalSource(dir, "notes", goal.id, () => [])()).toEqual({
       title: "Reduce open bugs",
       kind: "request",
       origin: "memory",
     });
-    expect(await continuityGoalSource(dir, "notes", "goal-9999")()).toMatchObject({
+    expect(await continuityGoalSource(dir, "notes", "goal-9999", () => [])()).toMatchObject({
       ok: false,
       code: "not_found",
     });
-    expect(await continuityGoalSource(dir, undefined, goal.id)()).toMatchObject({
+    expect(await continuityGoalSource(dir, undefined, goal.id, () => [])()).toMatchObject({
       ok: false,
       code: "not_found",
     });

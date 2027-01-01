@@ -93,7 +93,7 @@ import {
   SCHEDULE_LANES_CORPUS,
   SCHEDULE_OBJECT_CORPUS,
 } from "../packages/compiler/src/schedule-corpus";
-import { createContinuityStore } from "../packages/continuity-store/src/index";
+import { createContinuityStore, writingAs } from "../packages/continuity-store/src/index";
 import {
   DECISION_LOG_KEYS,
   EXIT_FOR_ERROR,
@@ -285,6 +285,7 @@ import { runToEnd } from "../packages/tool-safety/src/streams/run-to-end";
 import { stateImport } from "../packages/tool-state/src/index";
 import { factCrossCheck } from "../packages/tool-verify/src/index";
 import { createWikiTools } from "../packages/tool-wiki/src/index";
+import { openWorkStore } from "../packages/tool-work/src/work-items/index";
 import { type TraceEvent, TraceEventBus } from "../packages/trace-event-bus/src/index";
 
 const ROOT = dirname(import.meta.dir);
@@ -2878,11 +2879,14 @@ describe("the release notes name what the knowledge stores do by default", () =>
         specName: "s",
         rootDir: join(cwd, ".crewhaus", "state"),
       }).storeFiles();
-      // The names a person edits by hand; the lock, the Thredz goal map and the
-      // session directory ride along without a name of their own.
+      // The names a person edits by hand; the lock, the Thredz goal map, the record of who
+      // wrote them and the session directory ride along without a name of their own.
       const named = files
         .map((f) => basename(f))
-        .filter((n) => !n.startsWith(".") && n !== "sessions" && n !== "thredz-goals.json");
+        .filter(
+          (n) =>
+            !n.startsWith(".") && !["sessions", "thredz-goals.json", "writers.jsonl"].includes(n),
+        );
       expect(named).toEqual(["focus.md", "goals.yaml", "plans", "handoff.md"]);
       const floor = bullets.find((b) => b.includes("`.crewhaus/knowledge.json`")) ?? "";
       expect(floor).toContain("`.crewhaus/state/<spec>/`");
@@ -4849,9 +4853,12 @@ describe("the release notes name where profile data is left out by default", () 
   });
 
   test("a default backup and a retired archive leave out what a conversation that used one saved", async () => {
-    const { createStateBackup, leaveOutConversationLines, leaveOutConversations } = await import(
-      "../apps/cli/src/state-backup"
-    );
+    const {
+      createStateBackup,
+      leaveOutConversationLines,
+      leaveOutConversations,
+      mergeAllFromArchive,
+    } = await import("../apps/cli/src/state-backup");
     const { createMemoryStore } = await import("../packages/memory-store/src/index");
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "crewhaus-default-on-saved-")));
     try {
@@ -4873,7 +4880,45 @@ describe("the release notes name where profile data is left out by default", () 
       for (const sessionId of [used, plain] as string[]) {
         await facts.remember(`said in ${sessionId}`, [], { provenance: { sessionId } });
       }
-      const left = { facts: 1, ratings: 1 };
+      // The focus one wrote last, a plan of each, and a work item the first proposed.
+      const working = createContinuityStore({ specName: "bot", rootDir: join(stateDir, "state") });
+      const items = openWorkStore(dir);
+      for (const sessionId of [plain, used] as string[]) {
+        await writingAs(sessionId, async () => {
+          await working.writeFocus(`focus of ${sessionId}`);
+          await working.createPlan({ title: `plan of ${sessionId.slice(-2)}` });
+        });
+      }
+      const proposed = await items.propose(
+        { title: `work of ${used}`, kind: "fix", basis: "speculative" },
+        { by: "sys:runtime", via: "tool", role: "harness", session: used as string },
+      );
+      if (!proposed.ok) throw new Error(proposed.message);
+      // A call of each allowed for good, and a fact the first forgot for a reason of its own.
+      const requests = [used, plain].map((sessionId, n) => ({ id: `appr_${n}`, sessionId }));
+      const standing = requests.map(({ id }, n) => ({
+        id: `rule_${n}`,
+        tool: "Bash",
+        pattern: `Bash(echo ${n === 0 ? used : plain})`,
+        derivedFrom: id,
+        state: "active",
+      }));
+      for (const [rel, rows] of [
+        ["sessions/approvals.jsonl", requests],
+        ["run/control/standing-rules.jsonl", standing],
+      ] as const) {
+        put(rel, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+      }
+      const { id: old } = await facts.remember("the old price", []);
+      await facts.forget(old, { reason: `said ${used}`, session: used as string });
+      const left = {
+        facts: 1,
+        forgetReasons: 1,
+        ratings: 1,
+        rules: 1,
+        workingMemory: 2,
+        workItems: [proposed.item.id],
+      };
       // The backup, by its file list, its bytes and its counts.
       const outFile = join(dir, "b.tar.gz");
       const backup = await createStateBackup({ stateDir, outFile, crewhausVersion: "test" });
@@ -4883,8 +4928,20 @@ describe("the release notes name where profile data is left out by default", () 
       const packed = await new Response(tar.stdout).text();
       expect(await tar.exited).toBe(0);
       expect(packed).toContain(`said in ${plain}`);
+      expect(packed).toContain("plan of b2");
+      expect(packed).not.toContain("plan of a1");
+      expect(packed).not.toContain('"file":"plan-');
       expect(packed).not.toContain(used as string);
       // A copied state, as a retire filters the one it keeps.
+      // A merge takes settings that allow a call for good only with the record of their rules.
+      const from = join(dir, "by-hand", ".crewhaus");
+      mkdirSync(from, { recursive: true });
+      const allows = { permissions: { rules: [{ type: "alwaysAllow", pattern: "Bash(ls)" }] } };
+      writeFileSync(join(from, "settings.json"), JSON.stringify(allows));
+      const archiveFile = join(dir, "by-hand.tar.gz");
+      await createStateBackup({ stateDir: from, outFile: archiveFile, crewhausVersion: "test" });
+      const merged = await mergeAllFromArchive({ archiveFile, intoDir: join(dir, "into") });
+      expect([merged.copied, merged.heldBack]).toEqual([[], ["settings.json"]]);
       const copy = join(dir, "crewhaus-state");
       cpSync(stateDir, copy, { recursive: true });
       const touched = { sessions: new Set([used as string]), undetermined: false };
@@ -4906,6 +4963,19 @@ describe("the release notes name where profile data is left out by default", () 
       "`crewhaus state backup`",
       "the archive `crewhaus retire` keeps",
       "facts, wiki versions, a conversation's own working state",
+      "the focus, plans and goals of a shared one that it wrote",
+      "the words of a work item that it wrote",
+      "the work items that lost words are named",
+      "its reasons for forgetting a fact",
+      "standing rules made from a call of its",
+      "the question a run was started with",
+      "the drafts of the spec that runs left",
+      "A new branch for a work item has no word of a title that a run wrote",
+      "A harness notes which conversation wrote each of those files and texts, by id",
+      "leaves out settings that allow a call for good when the archive has no record of its standing rules",
+      "A record of the standing rules that isn't there then counts as lost",
+      "who wrote a shared focus, plan or goals that nobody is on record for",
+      "a restore and a merge note and say that it can't be told",
       "ratings, review entries, run inputs",
       "`KvSet`, `NoteWrite`, `JournalAppend`, `BlackboardPost` and `CheckpointSave` wrote",
       "the incidents that name it",

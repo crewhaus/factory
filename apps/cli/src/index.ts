@@ -1705,6 +1705,7 @@ import {
   conversationsLeftOutLines,
   createStateBackup,
   defaultBackupFileName,
+  heldBackLines,
   mergeAllFromArchive,
   mergeFeedbackFromArchive,
   parseExcludeGlobs,
@@ -18516,8 +18517,9 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         "  --include-people  keeps the files under .crewhaus/run/control/people/\n" +
         "              and the files of a conversation that used a person's\n" +
         "              profile, with what it saved: facts, wiki versions,\n" +
-        "              its own working state, ratings, review entries, run\n" +
-        "              inputs, incidents, captured output and what rehearsals\n" +
+        "              its own working state, what it wrote in the shared one\n" +
+        "              and in work items, ratings, review entries, standing\n" +
+        "              rules made from its calls, run inputs, incidents, captured output and what rehearsals\n" +
         "              showed. A backup leaves these out by default. With such\n" +
         "              a conversation there, it also leaves out, and names, what\n" +
         "              could not be read and what may hold its words. Erasing\n" +
@@ -18534,7 +18536,11 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
         "                     closes the deployed-bot feedback transport gap\n" +
         "  --merge all        additive per-file copy: only files that don't\n" +
         "                     exist locally are written; existing files are\n" +
-        "                     skipped (and reported)\n" +
+        "                     skipped (and reported). Standing rules come in\n" +
+        "                     only with the archive's settings.json, and\n" +
+        "                     settings that allow a call for good only with\n" +
+        "                     the record of its standing rules; the command\n" +
+        "                     names what stays out and what to do about it\n" +
         "\n" +
         "out of scope (by design): S3/R2 upload — sync the tarball with your\n" +
         "  own tooling (aws s3 cp, rclone, …); scheduled backups — pair with\n" +
@@ -18617,6 +18623,7 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
   try {
     if (merge === "feedback") {
       const r = await mergeFeedbackFromArchive({ archiveFile, intoDir });
+      for (const w of r.warnings) process.stderr.write(`[state] warning: ${w}\n`);
       process.stdout.write(
         `[state] ${r.archivedRecords} archived feedback record(s): ` +
           `${r.added} new, ${r.updated} updated fold(s), ${r.unchanged} already present (deduped)\n`,
@@ -18628,8 +18635,12 @@ async function runState(args: ParsedArgs, action: "backup" | "restore"): Promise
       }
     } else if (merge === "all") {
       const r = await mergeAllFromArchive({ archiveFile, intoDir });
+      for (const w of r.warnings) process.stderr.write(`[state] warning: ${w}\n`);
       for (const rel of r.skipped) {
         process.stdout.write(`[state] skipped ${rel} (exists locally — kept)\n`);
+      }
+      for (const text of heldBackLines(r.heldBack, archiveFile)) {
+        process.stdout.write(`[state] ${text}\n`);
       }
       process.stdout.write(
         `merged ${r.copied.length} new file(s) into ${r.stateDir} ` +
@@ -19291,8 +19302,9 @@ async function runRetire(args: ParsedArgs): Promise<void> {
         "  ./retired-<spec>-<date>. The backup and the archived state leave out\n" +
         "  the people records and the conversations that used a person's profile,\n" +
         "  with what they saved: facts, wiki versions, their own working state,\n" +
-        "  ratings, review entries, run inputs, incidents, captured output and what\n" +
-        "  rehearsals showed. Where it can't be told what they left, it refuses before\n" +
+        "  what they wrote in the shared one and in work items,\n" +
+        "  ratings, review entries, standing rules made from their calls, run inputs,\n" +
+        "  incidents, captured output and what rehearsals showed. Where it can't be told what they left, it refuses before\n" +
         "  it changes anything and names the places. --include-people keeps all of it,\n" +
         "  and erasing that person then names the archive.\n",
     );

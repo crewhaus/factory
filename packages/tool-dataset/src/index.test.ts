@@ -848,9 +848,16 @@ describe("DatasetMine", () => {
         ).toEqual([USED, CHILD]);
         expect(JSON.stringify(result)).not.toMatch(/the used one|the child/);
       }
+      // One whose trace can't be read whole goes too, and is mined where no profile was used.
+      const cut = path.join(tmp, ".crewhaus", "sessions", `${PLAIN}.events.jsonl`);
+      writeFileSync(cut, '{"ts":');
+      const untold = await ok(datasetMine, { sessions: [PLAIN] });
+      expect([said(untold), untold.conversationsLeftOut]).toEqual([[], 1]);
+      expect(JSON.stringify(untold.sessionsSkipped)).toContain("it may have used");
       // One whose own log says it, where no record is kept.
       rmSync(path.join(tmp, RECORDS), { recursive: true });
       rmSync(path.join(tmp, ".crewhaus", "sessions", ".people"));
+      expect(said(await ok(datasetMine, { sessions: [PLAIN] }))).toEqual(["where is the shop"]);
       const copied = path.join(tmp, "copied");
       mkdirSync(copied);
       const lines = [...struggled("the used one"), { kind: "people_projected", payload: {} }];

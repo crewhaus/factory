@@ -22,7 +22,11 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -602,6 +606,28 @@ describe("a conversation that used a person's profile, and one it started", () =
     [incidentBundle, { runId: "run_u", out: "b.json", overwrite: true }],
   ];
 
+  test("is left out by what its log says, kept elsewhere in the workspace behind a link, with no people records", async () => {
+    rmSync(people(), { recursive: true });
+    rmSync(path.join(sessions, ".people"));
+    const log = path.join(sessions, `${USED}.jsonl`);
+    const kept = path.join(tmp, "kept.jsonl");
+    writeFileSync(
+      kept,
+      jsonl([...said("run_u", WORDS), { kind: "people_projected", payload: {} }]),
+    );
+    for (const name of [log, path.join(sessions, `${CHILD}.jsonl`)]) rmSync(name);
+    symlinkSync(kept, log);
+    for (const [tool, args] of readers) {
+      const swept = await run(tool, args);
+      const bundle = tool === incidentBundle ? readFileSync(path.join(tmp, "b.json"), "utf8") : "";
+      expect([tool.name, `${JSON.stringify(swept)}${bundle}`.includes(WORDS)]).toEqual([
+        tool.name,
+        false,
+      ]);
+      expect(await run(tool, { ...args, sessionId: USED })).toContain("used a person's profile");
+    }
+  });
+
   test("is in no answer of a tool that hands on what the logs say, and is counted", async () => {
     for (const [tool, args] of readers) {
       const swept = await run(tool, args);
@@ -650,9 +676,43 @@ describe("a conversation that used a person's profile, and one it started", () =
     expect([read.files, read.matched, read.conversationsLeftOut]).toEqual([2, 9, 2]);
   });
 
+  test("leaves out a log that can't be read whole or that no name ties to one, and says which it was", async () => {
+    writeFileSync(path.join(sessions, `${PLAIN}.events.jsonl`), '{"ts":');
+    put("older.jsonl", said("run_o", "about the shop"));
+    const read = await run(eventQuery, {});
+    expect([read.files, read.conversationsLeftOut]).toEqual([0, 4]);
+    const named = async (sessionId: string) => run(eventQuery, { sessionId });
+    expect(await named(PLAIN)).toContain("can't be read whole");
+    expect(await named("older")).toContain("whose log this is can't be told");
+    // Where no profile was ever used, both are read as they are.
+    rmSync(people(), { recursive: true });
+    rmSync(path.join(sessions, ".people"));
+    expect([(await named(PLAIN)).files, (await named("older")).files]).toEqual([1, 1]);
+  });
+
+  test("a log past every limit is left out by a first line that says a use, or where one was recorded", async () => {
+    const log = path.join(sessions, `${PLAIN}.jsonl`);
+    const named = async () => run(eventQuery, { sessionId: PLAIN });
+    truncateSync(log, 256 * 1024 * 1024 + 1);
+    // Who started whom can't be told without it either, so no log is read.
+    expect(await named()).toContain("could not be read whole");
+    // Where no profile was ever used, the tool gives its own reason, as for any large log.
+    rmSync(people(), { recursive: true });
+    rmSync(path.join(sessions, ".people"));
+    expect(await named()).toContain("limit");
+    writeFileSync(log, jsonl([{ kind: "people_projected", payload: {} }]));
+    truncateSync(log, 256 * 1024 * 1024 + 1);
+    expect(await named()).toContain("used a person's profile");
+  }, 60_000); // looks through 256 MiB of nothing twice
+
   test("writes no event into another conversation's log, and does into its own", async () => {
     const event = { name: "note", message: WORDS, tsMs: T0 };
-    const by = (sessionId: string) => ({ runContext: { runId: "run_1", sessionId } });
+    // The runtime names the folder it keeps this run's logs in, and guards it.
+    const guarded = [realpathSync(sessions)];
+    const by = (sessionId: string, bridge: object = { protectedRoots: guarded }) => ({
+      runContext: { runId: "run_1", sessionId },
+      bridge,
+    });
     for (const caller of [USED, CHILD]) {
       for (const sessionId of [PLAIN, `${PLAIN}.jsonl`]) {
         const out = await run(emitTraceEvent, { ...event, sessionId }, by(caller));
@@ -662,6 +722,26 @@ describe("a conversation that used a person's profile, and one it started", () =
     }
     const plain = readFileSync(path.join(sessions, `${PLAIN}.jsonl`), "utf8");
     expect(plain).not.toContain(WORDS);
+    // Its own id in another folder is another log. By a link its own is reached, where the
+    // floor keeps every tool from writing into the runtime's folder.
+    const elsewhere = { ...event, dir: "elsewhere", create: true };
+    mkdirSync(path.join(tmp, "elsewhere"));
+    expect(await run(emitTraceEvent, elsewhere, by(USED))).toContain("nothing was written");
+    expect(readdirSync(path.join(tmp, "elsewhere"))).toEqual([]);
+    symlinkSync(sessions, path.join(tmp, "by-a-link"));
+    const linked = { ...event, dir: "by-a-link" };
+    expect(await run(emitTraceEvent, linked, by(USED))).toContain("EmitTraceEvent: refused");
+    // Its own log is a link to another's, or the runtime does not say where it is.
+    const [own, kept] = [`${USED}.jsonl`, "kept.txt"].map((name) => path.join(sessions, name));
+    renameSync(own as string, kept as string);
+    symlinkSync(path.join(sessions, `${PLAIN}.jsonl`), own as string);
+    expect(await run(emitTraceEvent, event, by(USED))).toContain("nothing was written");
+    rmSync(own as string);
+    renameSync(kept as string, own as string);
+    for (const bridge of [{}, { sessionRootDir: "elsewhere", protectedRoots: guarded }]) {
+      expect(await run(emitTraceEvent, event, by(USED, bridge))).toContain("nothing was written");
+    }
+    expect(readFileSync(path.join(sessions, `${PLAIN}.jsonl`), "utf8")).toBe(plain);
     // An ordinary conversation may write into another's.
     const created = { ...event, sessionId: "sess_00000000000000f2", create: true };
     expect((await run(emitTraceEvent, created, by(PLAIN))).appended).toBe(true);

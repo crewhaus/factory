@@ -77,8 +77,10 @@ export {
   PEOPLE_MARKER,
   appendCarriedRun,
   appendTouchedChildren,
+  appendTouchedFrom,
   appendTouchedRow,
   holdsPeopleRecords,
+  mayHaveLostRecords,
   readTouchedConversation,
   readTouchedSessions,
   isOwnRunId,
@@ -91,9 +93,13 @@ export {
 } from "./people";
 export {
   type ConversationsLeftOut,
+  type LeftOutWhy,
   callerLeftOut,
   conversationsLeftOut,
   leavesConversation,
+  logMaySayUse,
+  ownFilesLeaveOut,
+  peopleHeldInHarness,
   touchedForLogsIn,
   touchedInHarness,
 } from "./people-folders";

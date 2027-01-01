@@ -122,6 +122,7 @@ describe("storeFiles + listScopes", () => {
         "handoff.md",
         "sessions",
         "thredz-goals.json",
+        "writers.jsonl",
         ".lock",
       ].map((n) => join(spec, n)),
     );

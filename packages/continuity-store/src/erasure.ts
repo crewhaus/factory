@@ -9,6 +9,8 @@
  *   asked for, and the frozen proof excerpts that quote them, and the rendered `handoff.md`
  *   of each scope it changed (the store renders it again). A step proven by such an excerpt
  *   keeps its status and has no proof on record.
+ * - {@link purgeWrittenState} removes the files that the named conversations wrote, each
+ *   whole, by the record of who wrote them, and what is made out of those.
  *
  * {@link stateConversations} says which conversations a spec's working memory names, and
  * removes nothing.
@@ -26,7 +28,7 @@ import {
   rmSync,
   unlinkSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { SESSION_ID_PATTERN, SESSION_ID_RE } from "@crewhaus/control-contract";
 import { type ErasureGrant, erasureTargets } from "@crewhaus/control-contract/knowledge";
 import { openForReadSync, resolveContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
@@ -43,6 +45,16 @@ import {
   parseTrashTimestamp,
   withLock,
 } from "./index";
+import {
+  UNNAMED_SESSION,
+  type WritersRead,
+  allWriters,
+  currentWriters,
+  isWritersRecord,
+  isWritersUntold,
+  readWriters,
+  writtenFileOf,
+} from "./writers";
 
 /** The store a session purge acts on: the state root (`.crewhaus/state`) and a spec. */
 export type ContinuityErasureAt = { readonly rootDir: string; readonly specName: string };
@@ -190,7 +202,7 @@ function lookIn(
   }
   if (stats.isFile()) {
     const text = readText(root, rel);
-    if (text === undefined) return { holds, unread: 1 };
+    if (text === undefined || isUntoldRecord(root, rel)) return { holds, unread: 1 };
     return { holds: holds || sessions.some((id) => text.includes(id)), unread: 0 };
   }
   const entries = entriesOf(root, rel);
@@ -204,6 +216,12 @@ function lookIn(
     unread += seen.unread;
   }
   return { holds, unread };
+}
+
+/** Whether `rel` is the record of who wrote a snapshot's files, and can't be gone by. */
+function isUntoldRecord(root: string, rel: string): boolean {
+  const inSnapshot = rel.split("\\").join("/");
+  return isWritersRecord(inSnapshot) && isWritersUntold(readWriters(join(root, dirname(rel))));
 }
 
 // ---------------------------------------------------------------------------
@@ -442,10 +460,19 @@ export function stateUnread(at: ContinuityErasureAt, sessions: readonly string[]
 
 /** The conversations a spec's working memory names, and what of it could not be read. */
 export type StateConversations = {
-  /** Every one with a state of its own, a requirement, a frozen proof or a handoff here, sorted. */
+  /**
+   * Every one with a state of its own, a requirement, a frozen proof or a handoff here, and
+   * every one the record of who wrote the files names, sorted.
+   */
   readonly sessions: readonly string[];
   /** How many of its files are not in the form the store writes, so what they say can't be told. */
   readonly unread: number;
+  /**
+   * Whether what its conversations share has a file that nobody is on record for as it is now: a
+   * focus, the goals or a plan. The rendered handoff, which has no row of its own, is one where
+   * the record names nobody at all.
+   */
+  readonly isUnrecorded: boolean;
 };
 
 /** Whether a text of the store has its marker; an empty one says nothing. */
@@ -505,12 +532,15 @@ function isGoalMap(text: string): boolean {
  */
 export function stateConversations(at: ContinuityErasureAt): StateConversations {
   const specDir = specDirOf(at);
-  if (!existsSync(specDir)) return { sessions: [], unread: 0 };
+  if (!existsSync(specDir)) return { sessions: [], unread: 0, isUnrecorded: false };
   const scopes = scopeDirs(specDir);
   const named = new Set<string>(scopes.sessions);
   let unread = 0;
   for (const dir of scopes.dirs) {
     const scope = join(specDir, dir);
+    const writers = readWriters(scope);
+    if (isWritersUntold(writers)) unread += 1;
+    for (const id of allWriters(rowsOf(writers))) if (id !== UNNAMED_SESSION) named.add(id);
     // Each as the store writes it: nobody can say of another text whose it is.
     const focus = readText(scope, "focus.md") ?? "";
     const handoff = readText(scope, "handoff.md") ?? "";
@@ -538,17 +568,112 @@ export function stateConversations(at: ContinuityErasureAt): StateConversations 
     // The store writes a handoff out of the rest, in words: an id in it is one it names.
     for (const [id] of handoff.matchAll(SESSION_IDS_RE)) named.add(id);
   }
-  return { sessions: [...named].sort(), unread };
+  return { sessions: [...named].sort(), unread, isUnrecorded: hasUnrecorded(specDir) };
 }
 
-/** Remove what these conversations left in this spec's working memory. */
-export async function purgeSessions(
+/** Whether a file of this scope has nobody on record ({@link StateConversations.isUnrecorded}). */
+function hasUnrecorded(scope: string): boolean {
+  const rows = rowsOf(readWriters(scope));
+  const now = currentWriters(rows);
+  return filesInScope(scope).some((rel) => {
+    const file = writtenFileOf(rel);
+    if (file === undefined) return false;
+    const wrote = file === "handoff" ? allWriters(rows) : now.get(file);
+    return wrote === undefined || wrote.size === 0;
+  });
+}
+
+const rowsOf = (read: WritersRead) => (read.state === "read" ? read.rows : []);
+
+/** The store's files in one scope, by path in it, slash-separated: each that is there. */
+function filesInScope(scope: string): readonly string[] {
+  const plans = found(scope, "plans");
+  const names = plans?.stats.isDirectory() === true ? readdirSync(plans.real).sort() : [];
+  return [
+    ...["focus.md", "goals.yaml", "handoff.md", THREDZ_GOAL_MAP_FILE].filter(
+      (name) => found(scope, name) !== undefined,
+    ),
+    ...names.filter((name) => PLAN_FILE_RE.test(name)).map((name) => `plans/${name}`),
+  ];
+}
+
+/** Which files of one scope `wrote` picks, by who wrote each as it is now. */
+function writtenInScope(scope: string, wrote: (session: string) => boolean): readonly string[] {
+  const rows = rowsOf(readWriters(scope));
+  const now = currentWriters(rows);
+  const there = filesInScope(scope);
+  const own = there.filter((rel) => {
+    const file = writtenFileOf(rel);
+    return file !== undefined && [...(now.get(file) ?? [])].some(wrote);
+  });
+  const going = new Set(own);
+  // The ids in it are those of the goals that go.
+  if (going.has("goals.yaml")) going.add(THREDZ_GOAL_MAP_FILE);
+  // It is rendered out of the rest, as the rest was when it was written.
+  if (going.size > 0 || [...allWriters(rows)].some(wrote)) going.add("handoff.md");
+  return there.filter((rel) => going.has(rel));
+}
+
+/**
+ * The files of this spec's working memory that one of these conversations wrote, relative to
+ * the spec's directory, sorted: focus, a plan or the goals when the record names one of them
+ * for the file as it is now, the goals with their map of Thredz ids, and a scope's handoff with
+ * any of its files, or when the record names one of them at all. With `unnamed`, a file that a
+ * run wrote without saying which conversation it was counts as theirs. A file the record says
+ * nothing of is none of them. The state of a conversation in `sessions` itself is
+ * {@link purgeSessions}' to take whole. Reads only.
+ */
+export function stateWrittenBy(
   at: ContinuityErasureAt,
-  ids: readonly string[],
-  grant: ErasureGrant,
-): Promise<ContinuityErasure> {
-  const root = resolve(at.rootDir);
+  sessions: readonly string[],
+  options: { readonly unnamed: boolean },
+): readonly string[] {
   const specDir = specDirOf(at);
+  if (!existsSync(specDir)) return [];
+  const wanted = new Set(sessions);
+  const wrote = (id: string) => wanted.has(id) || (options.unnamed && id === UNNAMED_SESSION);
+  return scopeDirs(specDir)
+    .dirs.filter((dir) => !wanted.has(dir.slice("sessions/".length)))
+    .flatMap((dir) => {
+      const under = dir === "" ? "" : `${dir.split("\\").join("/")}/`;
+      return writtenInScope(join(specDir, dir), wrote).map((rel) => `${under}${rel}`);
+    })
+    .sort();
+}
+
+/** Remove what {@link stateWrittenBy} names, each scope under its lock. Answers how many files. */
+export async function purgeWrittenState(
+  at: ContinuityErasureAt,
+  sessions: readonly string[],
+  grant: ErasureGrant,
+  options: { readonly unnamed: boolean },
+): Promise<number> {
+  assertCovers(at, sessions, grant);
+  const specDir = specDirOf(at);
+  const scopeOf = (rel: string): string => /^sessions\/[^/]+/.exec(rel)?.[0] ?? "";
+  let removed = 0;
+  for (const scope of new Set(stateWrittenBy(at, sessions, options).map(scopeOf))) {
+    await withLock(join(specDir, scope, ".lock"), async () => {
+      for (const rel of stateWrittenBy(at, sessions, options)) {
+        if (scopeOf(rel) !== scope) continue;
+        const file = found(specDir, rel);
+        if (file === undefined) continue;
+        if (!file.stats.isFile()) {
+          throw new ContinuityStoreError(
+            `continuity-store: refusing to erase ${rel}: it is not a regular file`,
+          );
+        }
+        unlinkSync(file.real);
+        removed += 1;
+      }
+    });
+  }
+  return removed;
+}
+
+/** Refuse a grant that is not for this store, or does not name each of these conversations. */
+function assertCovers(at: ContinuityErasureAt, ids: readonly string[], grant: ErasureGrant): void {
+  const root = resolve(at.rootDir);
   const targets = erasureTargets(grant, {
     store: "continuity",
     spec: at.specName,
@@ -566,6 +691,16 @@ export async function purgeSessions(
       );
     }
   }
+}
+
+/** Remove what these conversations left in this spec's working memory. */
+export async function purgeSessions(
+  at: ContinuityErasureAt,
+  ids: readonly string[],
+  grant: ErasureGrant,
+): Promise<ContinuityErasure> {
+  assertCovers(at, ids, grant);
+  const specDir = specDirOf(at);
   const wanted = new Set(ids);
   // The spec's directory may itself be a link (state kept on another disk); what is
   // contained is everything below it.

@@ -485,6 +485,7 @@ describe("reading a change", () => {
   test("a worktree is named by its branch's last part", () => {
     expect(worktreeNameOf("crewhaus/01abc-fix-it")).toBe("01abc");
     expect(worktreeNameOf("a/b/01abc")).toBe("01abc");
+    expect(worktreeNameOf("my-bot/01abc-fix-it")).toBe("01abc");
   });
 });
 

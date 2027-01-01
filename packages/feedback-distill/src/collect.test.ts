@@ -192,6 +192,16 @@ describe("a conversation that used a person's profile", () => {
     expect([read.records, read.peopleLeftOut, read.filesLeftOut]).toEqual([[], 2, 0]);
   });
 
+  test("may be one whose trace can't be read whole, where the harness holds people records", () => {
+    const { root, sessions } = harness();
+    writeFileSync(join(sessions, `${SECOND}.jsonl`), talk("three"));
+    writeFileSync(join(sessions, `${SECOND}.events.jsonl`), '{"ts":');
+    expect(collect(root).turns.map((turn) => turn.input)).toEqual(["three"]);
+    touched(root, row);
+    const read = collect(root);
+    expect([read.turns, read.peopleLeftOut]).toEqual([[], 1]);
+  });
+
   test("when which ones did can't be told, no rating is collected, and none counts as read", () => {
     const { root, sessions, feedback } = harness();
     writeFileSync(join(sessions, `${GOOD}.jsonl`), talk("one"));

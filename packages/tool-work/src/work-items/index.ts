@@ -28,6 +28,7 @@ export {
   isHypothesis,
   parseAssessment,
   withoutEvidenceQuotes,
+  withoutWordsOf,
 } from "./assessment";
 export { type WorkConfig, WorkConfigError, parseWorkConfig } from "./config";
 export {
@@ -42,6 +43,7 @@ export {
   type OutcomeLine,
   type PublishLine,
   type WorkspaceLine,
+  branchWithoutWords,
   checkSetDigest,
   heldOutKey,
   outcomesLedger,
@@ -50,6 +52,8 @@ export {
   readDeliveryFacts,
   readOutcomes,
   readWorkspaces,
+  withoutReasonCode,
+  withoutTitleWords,
   workspacesLedger,
 } from "./delivery";
 export { type EvidenceContext, type Proposer, verifiedObservedEvidence } from "./evidence";
@@ -98,6 +102,7 @@ export {
   itemDirOf,
   originOfRole,
   revisionRelOf,
+  sessionOfCall,
   workDirOf,
   workLedger,
 } from "./records";

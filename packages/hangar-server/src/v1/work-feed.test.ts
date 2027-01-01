@@ -188,6 +188,12 @@ describe("the Work feed", () => {
     expect(tree(workDir)).toEqual(before);
     const got = await home.call("GET", `/api/v1/work/${h.id}/work/${String(item["id"])}`);
     expect(got.body["content"]).toMatchObject({ goal: "All of them." });
+    // A run may have written the task, and nobody can say which: the click makes it no person's.
+    const revision = JSON.parse(
+      readFileSync(join(workDir, "items", String(item["id"]), "1.json"), "utf8"),
+    );
+    expect(revision.writtenIn).toMatchObject({ title: ["sess_unnamed"], goal: ["sess_unnamed"] });
+    expect(JSON.stringify(got.body)).not.toContain("sess_unnamed");
   });
 
   test("Thredz is read with the key in the harness's own .env, and only with that", async () => {

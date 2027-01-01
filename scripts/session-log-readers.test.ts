@@ -12,6 +12,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { PEOPLE_USE_KINDS } from "../packages/event-log/src/index";
 
 const PACKAGES = join(import.meta.dir, "..", "packages");
 
@@ -33,11 +34,11 @@ const ASKS: Readonly<Record<string, string>> = {
   "tool-approvals/src/lib/sessions.ts": "PermissionsSuggest",
   "tool-crewhaus/src/index.ts": "SessionSummarize, TraceQuery; CostSummarize adds up numbers",
   "tool-dataset/src/index.ts": "DatasetMine",
-  "tool-dataset/src/lib/sessions.ts": "reads a file for DatasetMine and says if it tells of a use",
   "tool-evalops/src/lib/coverage.ts": "EvalCoverage",
   "tool-obs/src/index.ts":
     "EventQuery, EventCounts, ToolCallStats, ErrorCluster, RunTimeline, IncidentBundle; CostReport adds up numbers",
   "tool-specops/src/index.ts": "SpecAdvise",
+  "tool-work/src/work-items/seed.ts": "the adoption of a goal that nobody is on record for",
 };
 
 /** Files that need not ask, each with why. */
@@ -55,6 +56,8 @@ const NEED_NOT: Readonly<Record<string, string>> = {
   "control-service/src/retire.ts": "lets a retired harness's open requests expire",
   "control-service/src/revocation.ts": "reads and ends what a revoked approval let through",
   "control-service/src/runs.ts": "reads the requests a run waits for",
+  "control-service/src/work.ts":
+    "hands the folders to the adoption of a goal, which asks who used a profile",
   "control-service/src/workspaces.ts": "says where a request over a limit is kept",
   "creation-engine/src/interview.ts": "reads back the interview it has just held",
   "crew-orchestrator/src/index.ts": "writes the log of its own run",
@@ -94,6 +97,7 @@ const NEED_NOT: Readonly<Record<string, string>> = {
   "target-managed/src/index.ts": "looks whether the conversation a person rates has a log",
   "tool-approvals/src/index.ts": "says where the logs are; `lib/sessions.ts` reads them",
   "tool-approvals/src/lib/approvals.ts": "reads the requests that wait for a person",
+  "tool-dataset/src/lib/sessions.ts": "reads a file for DatasetMine, which asks",
   "tool-evalops/src/index.ts": "says where the logs are; `lib/coverage.ts` reads them",
   "tool-evalops/src/lib/read.ts": "lists the logs for `lib/coverage.ts`",
   "tool-lifecycle/src/index.ts": "copies the sessions that harness-lifecycle's export names",
@@ -121,7 +125,7 @@ const PLACE =
 const FOLDER =
   /\b(?:containedSessionRoot|resolveHarnessSessionRoot|closedSessionRoot|harnessSessionRoots|harnessSessionPlaces)\(/;
 const ASKING =
-  /\b(?:conversationsLeftOut|touchedForLogsIn|touchedForSummaries|touchedForCopy|touchedOf|touchedInHarness|readTouchedSessions|readTouched|saysPeopleUse|isPeopleTouched)\(/;
+  /\b(?:conversationsLeftOut|touchedForLogsIn|touchedForSummaries|touchedForCopy|touchedOf|touchedInHarness|readTouchedSessions|readTouched|logMaySayUse|isPeopleTouched)\(/;
 
 /** The sources of a package, no test among them, relative to it. */
 function sourcesIn(pkg: string, rel = "src"): readonly string[] {
@@ -138,8 +142,14 @@ function sourcesIn(pkg: string, rel = "src"): readonly string[] {
 const codeOf = (text: string): string =>
   text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 
+/** How a tool asks which files of a folder of logs it leaves out, whatever it calls the folder. */
+const LEAVES_OUT = /\bconversationsLeftOut\(/;
+
 const reads = (pkg: string, code: string): boolean =>
-  LOG.test(code) || FOLDER.test(code) || (pkg.startsWith("tool-") && PLACE.test(code));
+  LEAVES_OUT.test(code) ||
+  LOG.test(code) ||
+  FOLDER.test(code) ||
+  (pkg.startsWith("tool-") && PLACE.test(code));
 
 test("each package file that names session logs asks which conversations used a profile, or need not", () => {
   const readers = new Map<string, string>();
@@ -158,6 +168,18 @@ test("each package file that names session logs asks which conversations used a 
   );
   const silent = Object.keys(ASKS).filter((file) => !ASKING.test(readers.get(file) ?? ""));
   expect(silent).toEqual([]);
+});
+
+test("the kinds that say a profile was used are the same where a log is asked and where it is written", () => {
+  const listIn = (file: string, name: string): readonly string[] => {
+    const text = codeOf(readFileSync(join(PACKAGES, file), "utf8"));
+    const list = new RegExp(`const ${name}[^=]*= \\[([^\\]]*)\\]`).exec(text)?.[1] ?? "";
+    return [...list.matchAll(/"([^"]+)"/g)].map(([, kind]) => kind as string).sort();
+  };
+  const written = listIn("event-log/src/index.ts", "PEOPLE_USE_KINDS");
+  expect(written).toEqual([...PEOPLE_USE_KINDS].sort());
+  expect(written).toEqual(["people_context", "people_projected"]);
+  expect(listIn("control-records/src/people-folders.ts", "USE_KINDS")).toEqual(written);
 });
 
 test("a new reader is noticed, however it opens a log", () => {

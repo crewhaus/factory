@@ -983,6 +983,21 @@ describe("runWatchmeReport", () => {
     expect(seen).not.toContain(traced);
   });
 
+  test("a conversation whose trace can't be read whole is observed only where no profile was used", async () => {
+    for (const held of [false, true]) {
+      const harness = makeHarness();
+      const id = freshSessionId();
+      const turn = [userMsg("What is the refund window?"), assistantMsg("Refunds take 14 days.")];
+      writeFileSync(join(harness.sessionsDir, `${id}.jsonl`), jsonl(turn));
+      writeFileSync(join(harness.sessionsDir, `${id}.events.jsonl`), '{"ts":');
+      if (held)
+        mkdirSync(join(harness.crewhausDir, "run", "control", "people"), { recursive: true });
+      await runWatchmeReport(baseOpts(harness), makeDeps(harness));
+      const seen = harness.store.readObservations().map((o) => o.sessionId);
+      expect([held, seen]).toEqual([held, held ? [] : [id]]);
+    }
+  });
+
   /** A harness whose conversations and ratings each say `word`, and a judge that counts. */
   function judged(words: readonly string[]) {
     const harness = makeHarness();

@@ -16,9 +16,8 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { isBesideLogs, leavesConversation, touchedForLogsIn } from "@crewhaus/control-records";
+import { conversationsLeftOut, isBesideLogs } from "@crewhaus/control-records";
 import type { CoverageSample } from "@crewhaus/eval-ops";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type Loaded,
   compareStrings,
@@ -95,32 +94,19 @@ export function loadSessions(
   const chosen = names.slice(0, wanted);
   // Nothing is learned from a conversation that used a person's profile, nor from one it
   // started; when which ones did can't be told, from none.
-  const people = touchedForLogsIn(dirRel, process.cwd(), process.env);
-  let conversationsLeftOut = 0;
+  const people = conversationsLeftOut(dirRel, process.cwd(), process.env);
   const sessions: LoadedSession[] = [];
   const skipped: Array<{ file: string; reason: string }> = [];
   let malformedLines = 0;
   let truncated = false;
   for (const name of chosen) {
     const sessionId = name.replace(/\.jsonl$/, "");
-    if (leavesConversation(people, sessionId)) {
-      conversationsLeftOut += 1;
-      continue;
-    }
     const rel = joinRel(dirRel, name);
+    // Read before it is asked about: what is counted is then no newer than the answer.
     const read = readContained(toolName, rel, limits.maxFileBytes);
+    if (people.leaves(name, read.ok ? read.value.text : undefined)) continue;
     if (!read.ok) {
       skipped.push({ file: name, reason: read.message });
-      continue;
-    }
-    // Its log or the trace beside it may say it.
-    const trace = readContained(
-      toolName,
-      joinRel(dirRel, `${sessionId}.events.jsonl`),
-      limits.maxFileBytes,
-    );
-    if (saysPeopleUse(read.value.text) || (trace.ok && saysPeopleUse(trace.value.text))) {
-      conversationsLeftOut += 1;
       continue;
     }
     const parsed = parseJsonlObjects(read.value.text, limits.maxEventsPerFile);
@@ -137,7 +123,7 @@ export function loadSessions(
       sessions,
       available: names.length,
       skipped: skipped.sort((a, b) => compareStrings(a.file, b.file)),
-      conversationsLeftOut,
+      conversationsLeftOut: people.count(),
       malformedLines,
       unorderable: listing.unstatable,
       truncated,

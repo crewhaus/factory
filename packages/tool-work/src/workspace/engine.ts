@@ -139,7 +139,7 @@ export class WorkspaceError extends Error {
 }
 
 /** Who asks, as the records keep it. */
-export type EngineActor = Pick<WorkActor, "by" | "via" | "role" | "run" | "cmd">;
+export type EngineActor = Pick<WorkActor, "by" | "via" | "role" | "run" | "session" | "cmd">;
 
 export type WorkspaceRefusal = {
   readonly ok: false;
@@ -352,6 +352,14 @@ function slugOf(title: string): string {
     .slice(0, SLUG_MAX)
     .replace(/-+$/g, "");
   return slug === "" ? "change" : slug;
+}
+
+/**
+ * What a new branch's name has after the item's id: the title's words when a person gave all
+ * of them, and nothing when a run wrote any, since the name stays in records of ids and codes.
+ */
+function branchWordsOf({ title, writtenIn }: WorkRevision): string {
+  return writtenIn?.title === undefined ? `-${slugOf(title)}` : "";
 }
 
 /** A digest of what a change adds and removes, without its line numbers. */
@@ -1137,7 +1145,7 @@ export function createWorkspaceEngine(deps: EngineDeps): WorkspaceEngine {
           ? ulid
           : short;
     const branch =
-      ws?.branch ?? `${binding.branchPrefix}${name}-${slugOf(accepted.revision.title)}`;
+      ws?.branch ?? `${binding.branchPrefix}${name}${branchWordsOf(accepted.revision)}`;
     const paths = pathsFor(binding, name);
     const guarded = await entryGuard(paths.repoDir, binding);
     if (guarded !== undefined) return guarded;

@@ -18,6 +18,8 @@ package — everything is deterministic infrastructure.
   goals.yaml                # {id, title, status, target?, current?, unit?}
   handoff.md                # deterministic teardown render (same inputs →
                             # identical bytes)
+  writers.jsonl             # which conversation wrote each of these files, by id;
+                            # a person's write names nobody
   .lock                     # advisory single-writer lock
 ```
 
@@ -123,11 +125,27 @@ Updating an existing id requires the identical text — paraphrase attempts are
 rejected. The ledger is byte-capped (16 KB) with oldest-first eviction and a
 `[ledger truncated]` marker.
 
+## Who wrote a file
+
+`writers.jsonl` holds one row for each file and conversation, ids only, written
+before the file is. `writingAs(sessionId, fn)` names the conversation for every
+write in `fn`, also through a store that wraps this one; without it a write is
+the `sessionId`'s the store was made with. A store made with `forRun: true`
+notes a write nobody is named for as `sess_unnamed`, and any other notes
+nothing: a person wrote it. A file made again after a clear begins anew, a
+cleared file takes its rows into the snapshot, and a restore brings them back.
+A copy of a state directory goes by these rows when it leaves out what
+conversations that used a person's profile wrote, and holds none of them then, in
+the trash neither. If the row can't be written, neither is the file. What brings a
+file in from elsewhere, a restore from the trash or a merge of an archive, adds who
+wrote it there first, under the scope's lock.
+
 ## Clearing (§2.6): trash + undo, never hard-delete
 
 `clear("focus" | "plans" | "goals" | "all")` moves files to
 `.crewhaus/trash/<ISO-ts>/…` preserving relative paths; `restore(ts)` puts
-them back (fail-closed on conflicts); `listTrash()` enumerates snapshots.
+them back (fail-closed on conflicts, a live plan with the same id among them);
+`listTrash()` enumerates snapshots.
 The `moveToTrash(paths, crewhausDir)` helper is exported for other `.crewhaus`
 stores to adopt the same clearing story.
 

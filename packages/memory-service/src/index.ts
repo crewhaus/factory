@@ -95,6 +95,7 @@ import {
   countsAsProven,
   createContinuityStore,
   renderLadderStatus,
+  writingAs,
 } from "@crewhaus/continuity-store";
 import {
   DEFAULT_COMMANDS,
@@ -127,11 +128,12 @@ import { SESSIONS_INDEX_DIRNAME } from "@crewhaus/session-store";
 import { type LoadedSkill, type SkillRef, discoverSkills } from "@crewhaus/skills-registry";
 import { type SlashCommand, loadCommands } from "@crewhaus/slash-commands";
 import type { Tenant } from "@crewhaus/tenancy";
-import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { createMemoryTools } from "@crewhaus/tool-memory";
 import { type ContinuityEvent, createPlanTools } from "@crewhaus/tool-plan";
 import { appendContained } from "@crewhaus/tool-safety/fs";
 import {
+  type CreateWikiToolsOptions,
   type KnowledgeGap,
   type WikiEvent,
   createWikiReadLedger,
@@ -698,8 +700,9 @@ export type ContinuitySeam = {
   readonly ledger?: boolean;
   readonly onHandoff?: (input: HandoffSeamInput) => Promise<void>;
   /** 0.6.0 §7.4 — a guide-produced plan (`strategy.guide`, `every:
-   *  first_turn`) written into the plan store; see {@link guidePlanToStore}. */
-  readonly savePlan?: (planText: string) => Promise<void>;
+   *  first_turn`) written into the plan store; see {@link guidePlanToStore}.
+   *  `from` is the conversation it was made in, which the store notes. */
+  readonly savePlan?: (planText: string, from?: { readonly sessionId?: string }) => Promise<void>;
   /**
    * The continuity store's own files (`ContinuityStore.storeFiles()`): the
    * runtime keeps every tool but the store's own from writing them. Absent
@@ -1212,6 +1215,8 @@ export function wireContinuity(
     ...(deps.now !== undefined ? { now: deps.now } : {}),
     // handoff.md counts `proven` the way the tools do (design/0.8.0 §6.3).
     ...(cont.proof !== undefined ? { proofMode: cont.proof } : {}),
+    // A harness's own runs write through it, never a person.
+    forRun: true,
   });
 
   // v0.3.0 Goal 3 (§4.4) — the Thredz goal mirror. SPEC scope only (§14.5
@@ -1280,11 +1285,12 @@ export function wireContinuity(
     // (only when plans are on; `plan: false` keeps the store plan-free).
     ...(plan
       ? {
-          savePlan: async (planText: string) => {
-            const { title, steps } = guidePlanToStore(planText);
-            const record = await store.createPlan({ title, steps });
-            await store.setActivePlan(record.id);
-          },
+          savePlan: (planText: string, from?: { readonly sessionId?: string }) =>
+            writingAs(from?.sessionId, async () => {
+              const { title, steps } = guidePlanToStore(planText);
+              const record = await store.createPlan({ title, steps });
+              await store.setActivePlan(record.id);
+            }),
         }
       : {}),
     ...(cont.handoff !== false
@@ -1309,21 +1315,25 @@ export function wireContinuity(
  * Log a knowledge gap as a `[gap]` goal in the plan store (§3.2) — the one
  * local sink `log_knowledge_gap` and run_exam's failure log share. The title
  * is clipped to the store's cap (see {@link gapGoalTitle}); `note` tells the
- * model when it was, since GoalList will then show a shortened topic.
+ * model when it was, since GoalList will then show a shortened topic. The goal is
+ * noted as written by the conversation of the call `ctx` is from.
  */
 async function logGapAsGoal(
   store: ContinuityStore,
   gap: KnowledgeGap,
+  ctx: ToolExecuteContext | undefined,
 ): Promise<{ readonly id: string; readonly note: string }> {
   const { title, clipped } = gapGoalTitle(gap.topic);
-  const goal = await store.writeGoal({ title });
+  const bridge = ctx?.bridge as Pick<ToolExecuteContext, "runContext"> | undefined;
+  const session = (ctx?.runContext ?? bridge?.runContext)?.sessionId;
+  const goal = await writingAs(session, () => store.writeGoal({ title }));
   return { id: goal.id, note: clipped ? " (the goal title keeps a shortened topic)" : "" };
 }
 
 export type WireWikiExtras = {
   /** Gap sink override — `wireMemory` routes gaps into the plan store when
    *  continuity is wired; standalone callers may supply their own. */
-  readonly logGap?: (gap: KnowledgeGap) => string | Promise<string>;
+  readonly logGap?: CreateWikiToolsOptions["logGap"];
 };
 
 /**
@@ -1610,8 +1620,8 @@ export async function wireMemory(
   const wiki = wireWiki(fragment, deps, {
     ...(continuity !== null
       ? {
-          logGap: async (gap: KnowledgeGap): Promise<string> => {
-            const { id, note } = await logGapAsGoal(continuity.store, gap);
+          logGap: async (gap: KnowledgeGap, ctx?: ToolExecuteContext): Promise<string> => {
+            const { id, note } = await logGapAsGoal(continuity.store, gap, ctx);
             return `logged knowledge gap "${gap.topic}" → ${id} (priority ${gap.priority})${note} — it is now a goal in the plan store; aim the next study pass at it`;
           },
         }
@@ -1703,7 +1713,9 @@ export async function wireMemory(
       thredzConfigured(fragment) && deps.thredz !== null && deps.thredz !== undefined
         ? deps.thredz
         : null;
-    const examGapSink: ((gap: KnowledgeGap) => Promise<string>) | undefined =
+    const examGapSink:
+      | ((gap: KnowledgeGap, ctx?: ToolExecuteContext) => Promise<string>)
+      | undefined =
       thredzLive !== null
         ? async (gap: KnowledgeGap): Promise<string> => {
             // Redact-on-write (§4.3): exam text leaving the machine for
@@ -1723,8 +1735,8 @@ export async function wireMemory(
             return `logged knowledge gap "${gap.topic}" to Thredz (tag knowledge-gap) — the next study pass picks it up`;
           }
         : continuity !== null
-          ? async (gap: KnowledgeGap): Promise<string> => {
-              const { id, note } = await logGapAsGoal(continuity.store, gap);
+          ? async (gap: KnowledgeGap, ctx?: ToolExecuteContext): Promise<string> => {
+              const { id, note } = await logGapAsGoal(continuity.store, gap, ctx);
               return `logged knowledge gap "${gap.topic}" → ${id}${note} — the next study pass picks it up`;
             }
           : undefined;
@@ -1880,6 +1892,7 @@ function buildDreamEngine(
         ...(fragment.continuity?.proof !== undefined
           ? { proofMode: fragment.continuity.proof }
           : {}),
+        forRun: true,
       })
     : undefined;
   // v0.3.0 Goal 2 (§3.3 study.on_dream, PR 17): with learning on, the model

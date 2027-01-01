@@ -24,6 +24,7 @@ import {
   touchedUndetermined,
 } from "@crewhaus/control-records";
 import { type ReviewQueueEntry, quotedConversationOf } from "@crewhaus/feedback-distill";
+import { callsLeftOut, leaveOutCalls } from "./copy-calls";
 import { outOfPlaceIn, storeBases } from "./copy-places";
 import {
   addAll,
@@ -518,14 +519,23 @@ export type LeftOutLines = {
   /** Ratings, comments, corrections, and the records that join a reply to its conversation. */
   readonly ratings: number;
   readonly reviews: number;
+  /** Standing rules that name a call of theirs, and requests for one. */
+  readonly rules: number;
+  /** Questions of theirs that a start was given. */
+  readonly questions: number;
+  /** Drafts of the spec that a run left, whoever it was. */
+  readonly drafts: number;
   /** The files in which lines went that nobody could read, and any that went whole, sorted. */
   readonly damaged: readonly string[];
 };
 
 /**
  * Take the lines about these conversations out of a state directory that is a copy: their
- * approval requests in whatever folder of session files, their ratings and joins, and their
- * review entries ({@link withoutConversationLines}). A file that can't be read goes whole.
+ * approval requests in whatever folder of session files, their ratings and joins, their
+ * review entries ({@link withoutConversationLines}), the standing rules and starts that hold a
+ * call or a question of theirs, and the drafts of the spec that runs left ({@link callsLeftOut}).
+ * A file that can't be read goes whole. `live` is the state directory the copy was made of, for
+ * a copy whose harness is still there: which rules those are is asked of it too.
  * With `unreadPart: "refuse"`, for a copy that is the only one left, it throws at such a file,
  * and at one with a line nobody can read, before it writes. Never for a live one: a writer
  * could append meanwhile. Throws a `StateDirectoryError` when `stateCopy` is a link, or no
@@ -536,12 +546,18 @@ export type LeftOutLines = {
 export function leaveOutConversationLines(
   stateCopy: string,
   touched: TouchedAnswer,
-  options: { readonly unreadPart?: "leave-out" | "refuse" } = {},
+  options: { readonly unreadPart?: "leave-out" | "refuse"; readonly live?: string } = {},
 ): LeftOutLines {
   const count = { approvals: 0, ratings: 0, reviews: 0 };
   const damaged: string[] = [];
-  if (!stateDirectoryAt(stateCopy) || !leavesOut(touched)) return { ...count, damaged };
+  if (!stateDirectoryAt(stateCopy) || !leavesOut(touched)) {
+    return { ...count, rules: 0, questions: 0, drafts: 0, damaged };
+  }
   const files = lineFilesIn(stateCopy);
+  // While the approval requests are all there: they say whose call a rule names.
+  const calls = callsLeftOut(stateCopy, touched, options.live);
+  const [unreadable] = options.unreadPart === "refuse" ? calls.damaged : [];
+  if (unreadable !== undefined) throw new Error(`${unreadable} could not be read`);
   for (const { rel, damaged: lines } of options.unreadPart === "refuse"
     ? files.map((file) => ({ ...file, damaged: filtered(stateCopy, file, touched)?.damaged ?? 1 }))
     : []) {
@@ -557,7 +573,9 @@ export function leaveOutConversationLines(
     }
     if (left === undefined || left.damaged > 0) damaged.push(file.rel);
   }
-  return { ...count, damaged: damaged.sort() };
+  leaveOutCalls(stateCopy, calls);
+  const { rules, questions, drafts } = calls;
+  return { ...count, rules, questions, drafts, damaged: [...damaged, ...calls.damaged].sort() };
 }
 
 /**
@@ -576,6 +594,7 @@ export function undecidedIn(stateDir: string, touched: CopyAnswer): readonly str
   const damaged = lineFilesIn(stateDir)
     .filter((file) => (filtered(stateDir, file, touched)?.damaged ?? 1) > 0)
     .map(({ rel }) => rel);
+  damaged.push(...callsLeftOut(stateDir, touched).damaged);
   const { closed } = sessionFoldersWithin(stateDir);
   return [...new Set([...unplaced, ...unread, ...damaged, ...closed])].sort();
 }

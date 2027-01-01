@@ -77,6 +77,27 @@ export function namesIn(root: string, rel: string): string[] {
   }
 }
 
+/**
+ * Whether nothing is at `rel` under `root`, or what is expected there: a regular file, or a
+ * folder that can be listed. Anything else says nothing about what it may hold: a link on the
+ * way to it, another kind of entry, or one that can't be looked at.
+ */
+export function isOpenOrAbsent(root: string, rel: string, kind: "file" | "folder"): boolean {
+  const parts = rel.split("/");
+  try {
+    for (const depth of parts.keys()) {
+      const st = lstatSync(join(root, parts.slice(0, depth + 1).join("/")));
+      const isLast = depth === parts.length - 1;
+      if (isLast && kind === "file") return st.isFile();
+      if (!st.isDirectory()) return false;
+      if (isLast) readdirSync(join(root, rel));
+    }
+    return true;
+  } catch (cause) {
+    return (cause as { code?: unknown } | null)?.code === "ENOENT";
+  }
+}
+
 /** `name` in the folder `rel`, both relative to the state directory (`""` is itself). */
 export const within = (rel: string, name: string): string => (rel === "" ? name : `${rel}/${name}`);
 

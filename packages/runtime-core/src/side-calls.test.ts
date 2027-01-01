@@ -215,7 +215,7 @@ describe("guide (§7.4)", () => {
   test("runs ONCE per strategy turn — an evaluation retry inside the turn does not re-plan; first_turn writes the plan store", async () => {
     const adapter = textAdapter("anthropic", ["draft", "revised"]);
     let guideRuns = 0;
-    const saved: string[] = [];
+    const saved: (readonly [string, boolean])[] = [];
     let grades = 0;
     const result = await runChatLoop(
       base(
@@ -233,8 +233,8 @@ describe("guide (§7.4)", () => {
         {
           continuity: {
             loadPlan: async () => null,
-            savePlan: async (text: string) => {
-              saved.push(text);
+            savePlan: async (text, from) => {
+              saved.push([text, /^sess_[0-9a-f]{16}$/.test(from.sessionId)]);
             },
           },
           evaluation: {
@@ -250,7 +250,8 @@ describe("guide (§7.4)", () => {
     expect(result).toBe("revised");
     expect(adapter.requests).toHaveLength(2);
     expect(guideRuns).toBe(1);
-    expect(saved).toEqual(["the plan"]);
+    // With the conversation it was made in, which the store notes.
+    expect(saved).toEqual([["the plan", true]]);
     // The block stays for the re-run (plan-execute: plan once, execute).
     for (const req of adapter.requests) {
       expect(req.system.some((b) => b.text === "<guide>\nthe plan\n</guide>")).toBe(true);
