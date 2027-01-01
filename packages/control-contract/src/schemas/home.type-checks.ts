@@ -25,4 +25,6 @@ export type HomeSchemaTypeChecks = [
   Expect<Same<z.input<typeof S.assistantAskRequest>, T.AssistantAskRequest>>,
   Expect<Same<z.infer<typeof S.assistantAnswer>, T.AssistantAnswer>>,
   Expect<Same<z.input<typeof S.assistantSettingsRequest>, T.AssistantSettingsRequest>>,
+  Expect<Same<z.input<typeof S.assistantActRequest>, T.AssistantActRequest>>,
+  Expect<Same<z.infer<typeof S.assistantActed>, T.AssistantActed>>,
 ];

@@ -70,6 +70,21 @@ export function freshAccess(ctx: V1Context): RequestAccess {
   return requestAccessFor(ctx.access.caller, view);
 }
 
+/** Refuse whoever may not use the assistant on this harness. */
+export function requireAsk(access: RequestAccess, harness: string): void {
+  const verdict = access.authorize(ASK_PERMISSION, { harness });
+  if (verdict.allow) return;
+  const refusal = permissionRefusal(access.caller, ASK_PERMISSION, verdict.role, "harness");
+  throw new V1Error({
+    status: refusal.status,
+    code: refusal.code,
+    reason: refusal.reason,
+    message: refusal.message,
+    needs: ASK_PERMISSION,
+    role: verdict.role,
+  });
+}
+
 /** The one harness an inbox item names, from its own answer; `undefined` for none or several. */
 function harnessOfItem(body: unknown): string | undefined {
   const item = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
@@ -108,19 +123,7 @@ export async function scopeOf(
   }
   const resolved = await ctx.invoke({ operation: "refs.resolve", params: { ref: about }, ...read });
   if (!resolved.ok) throw resolved.status === 501 ? notHere() : missing();
-  const access = freshAccess(ctx);
-  const verdict = access.authorize(ASK_PERMISSION, { harness });
-  if (!verdict.allow) {
-    const refusal = permissionRefusal(access.caller, ASK_PERMISSION, verdict.role, "harness");
-    throw new V1Error({
-      status: refusal.status,
-      code: refusal.code,
-      reason: refusal.reason,
-      message: refusal.message,
-      needs: ASK_PERMISSION,
-      role: verdict.role,
-    });
-  }
+  requireAsk(freshAccess(ctx), harness);
   return {
     ref: about,
     kind: parsed.kind,

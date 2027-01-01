@@ -7,7 +7,7 @@ import type { AssistantState } from "@crewhaus/control-contract";
 import type { AssistantSettings } from "../settings";
 import { type Conversations, createConversations } from "./conversations";
 import type { AgreedConnection, AssistantModelPort } from "./port";
-import { ASSISTANT_RELEASED } from "./release";
+import { ASSISTANT_ACT_RELEASED, ASSISTANT_RELEASED } from "./release";
 import { type UsageLedger, openUsageLedger } from "./usage";
 
 /** What the one who starts Home hands it: a way to reach a model, and in a test the switch. */
@@ -15,6 +15,8 @@ export type AssistantOptions = {
   readonly model?: AssistantModelPort;
   /** Only a test passes it: see {@link ASSISTANT_RELEASED}. */
   readonly released?: boolean;
+  /** Only a test passes it: see {@link ASSISTANT_ACT_RELEASED}. */
+  readonly actReleased?: boolean;
 };
 
 /** The owner's setting, as Home's settings file holds it: read there each time, never remembered. */
@@ -40,6 +42,8 @@ export type Assistant = {
    * connection is the one the question was asked under. Asked before every model call.
    */
   stillAgreed(to: AgreedConnection): boolean;
+  /** Whether this release lets it carry out what a member confirms: both switches are on. */
+  readonly actsReleased: boolean;
   readonly model: AssistantModelPort | undefined;
   readonly settings: AssistantSettingsPort;
   readonly conversations: Conversations;
@@ -57,6 +61,7 @@ export function createAssistant(deps: {
   const released = options?.released ?? ASSISTANT_RELEASED;
   const model = options?.model;
   const assistant: Assistant = {
+    actsReleased: released && (options?.actReleased ?? ASSISTANT_ACT_RELEASED),
     model,
     settings,
     conversations: createConversations(deps.now),

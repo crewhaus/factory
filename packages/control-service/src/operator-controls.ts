@@ -206,13 +206,21 @@ async function daemonEffect(
       effect: {
         kind: "daemon",
         status: "skipped",
-        note: "recorded, not enforced: rebuild to apply it",
+        note: NOT_ENFORCED_NOTE,
       },
       answer: "not-enforced",
     };
   }
   return soon;
 }
+
+/**
+ * What a control's `daemon` effect says when the harness's build takes no operator record: the
+ * control is on record, and nothing enforces it until the harness is rebuilt.
+ *
+ * First consumer beside this module: Home, which words how a confirmed action ended.
+ */
+export const NOT_ENFORCED_NOTE = "recorded, not enforced: rebuild to apply it";
 
 const OVERTAKEN = "a later disable was recorded after this command was accepted";
 

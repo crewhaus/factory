@@ -40,6 +40,7 @@ import {
 import type { HarnessSupervisor } from "@crewhaus/harness-supervisor";
 import { type AgreementApprovalPort, finishAgreementApprovals } from "./agreement-approvals";
 import { AREA_RUNTIMES, compositionProblems, delegatedActions } from "./areas";
+import { type AssistantRules, createAssistantRules } from "./assistant-rules";
 import {
   type Commands,
   type SettleAnswer,
@@ -173,6 +174,12 @@ export type ControlDeps = {
   readonly observeExternal?: (receipt: CommandReceipt) => Promise<Reconciliation>;
   /** What else a finished job's receipt says was done, beside the job itself. */
   readonly jobEffects?: ControlCore["jobEffects"];
+  /**
+   * Whether Home's assistant may carry anything out now: this release lets it, and it is on.
+   * Asked before a command a member confirmed for it starts, beside the owner's rule. Without
+   * it, the rule alone is asked.
+   */
+  readonly assistantMayAct?: () => boolean;
 };
 
 export type ControlService = {
@@ -183,6 +190,8 @@ export type ControlService = {
   readonly rules: Rules;
   /** An owner's delegation rules: turned on, applied, and ended. */
   readonly delegations: Delegations;
+  /** An owner's rules for what Home's assistant may carry out: Home's own, on no harness. */
+  readonly assistantRules: AssistantRules;
   /** The reader this service decides who may decide with, for every head surface that asks too. */
   readonly approvers: (harnessDir: string) => ApproverRead;
   readonly commands: Commands & {
@@ -259,7 +268,19 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
       return read.state === "present" ? read.snapshot.owner : undefined;
     },
   };
+  const audit = deps.audit ?? harnessAuditLog;
+  const harnessDirOf = deps.harnessDirOf ?? (() => undefined);
+  const assistantRules = createAssistantRules({
+    hangarRoot: deps.hangarRoot,
+    identity: deps.identity,
+    now,
+    ...(deps.authorizeActor !== undefined ? { authorizeActor: deps.authorizeActor } : {}),
+    ...(deps.assistantMayAct !== undefined ? { mayAct: deps.assistantMayAct } : {}),
+    harnessDirOf,
+    audit,
+  });
   const actorVerdict = (receipt: CommandReceipt, needed?: string): ActorVerdict => {
+    if (!assistantRules.allows(receipt)) return "refused";
     const verdict = receiptVerdict(receipt, needed, verdictDeps);
     if (verdict === "undecided" && !isCredentialed(receipt) && !warnedUndetermined) {
       warnedUndetermined = true;
@@ -271,9 +292,13 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   };
   const actorUntil = (receipt: CommandReceipt, needed?: string): number | undefined => {
     const read = loadAccessSnapshot(deps.hangarRoot);
-    return read.state === "present"
-      ? verdictEnds(receipt, needed, read.snapshot, now(), verdictDeps)
-      : undefined;
+    const ends = [
+      assistantRules.endOf(receipt),
+      read.state === "present"
+        ? verdictEnds(receipt, needed, read.snapshot, now(), verdictDeps)
+        : undefined,
+    ].filter((at) => at !== undefined);
+    return ends.length > 0 ? Math.min(...ends) : undefined;
   };
   const pid = deps.pid ?? process.pid;
   const host = deps.host ?? hostname();
@@ -285,7 +310,6 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
   const approvers = deps.approvers ?? readApproverProjection;
   // What an executor reads at its effect: the same source, never through a cache.
   const effectApprovers = deps.approvers ?? ((dir: string) => createApproverReader()(dir));
-  const audit = deps.audit ?? harnessAuditLog;
 
   const core: ControlCore = {
     mode: options.mode,
@@ -300,7 +324,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     reconcilers,
     unsupervised,
     workspaceKinds,
-    harnessDirOf: deps.harnessDirOf ?? (() => undefined),
+    harnessDirOf,
     harnessDirs: deps.harnessDirs ?? (() => []),
     supervisorFor: deps.supervisorFor,
     releaseSupervisor: deps.releaseSupervisor ?? (() => undefined),
@@ -308,6 +332,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     warn,
     checksActors: deps.authorizeActor !== undefined,
     actorVerdict,
+    ruleAllows: assistantRules.allows,
     actorUntil,
     approvers: effectApprovers,
     audit,
@@ -421,6 +446,7 @@ export function wireControl(deps: ControlDeps, options: WireOptions): ControlSer
     decisions,
     rules,
     delegations,
+    assistantRules,
     approvers,
     commands: {
       submit,

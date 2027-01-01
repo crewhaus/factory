@@ -18,7 +18,7 @@ The design is in [module brief 322](https://github.com/crewhaus/docs/blob/main/m
 |---|---|---|
 | `@crewhaus/control-contract` | ids, refs, `MACHINES`, permissions, `OPERATIONS`, twins, errors, lists, receipts, capabilities, events, cursors, `verifyDecision` | nothing |
 | `@crewhaus/control-contract/schemas` | one zod schema per shape, by name and in `SCHEMAS` | zod |
-| `@crewhaus/control-contract/delegation` | the pure half of a delegation rule: `effectiveRuleState`, `authorizeDelegated`, `renderConsequences`, `decidedByText`, `ruleTermsProblem`, the gate, watch and rollback types | nothing |
+| `@crewhaus/control-contract/delegation` | the pure half of a delegation rule: `effectiveRuleState`, `authorizeDelegated`, `renderConsequences`, `decidedByText`, `ruleTermsProblem`, what a rule may let Home's assistant carry out (`ASSISTANT_ELIGIBLE`, `assistantTermsProblem`), the gate, watch and rollback types | nothing |
 
 The main entry imports no package and no `node:` module, not even for types, and uses relative `.js`
 specifiers only. `./delegation` holds to the same rule and reaches only its own file and files the

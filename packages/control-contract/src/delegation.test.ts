@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   ACTION_CLAIMS,
+  ASSISTANT_CEILING,
+  ASSISTANT_ELIGIBLE,
   type AuthorizeInput,
   CONSEQUENCE_SECTIONS,
   CONSEQUENCE_TEMPLATES,
@@ -12,10 +15,13 @@ import {
   GATE_IDS,
   GATE_REASONS,
   type GateVerdict,
+  assistantEligible,
+  assistantTermsProblem,
   authorizeDelegated,
   commandLineOf,
   decidedByText,
   effectiveRuleState,
+  normalizeAssistantTerms,
   normalizeRuleTerms,
   renderConsequences,
   renderLine,
@@ -32,6 +38,7 @@ import {
   DELEGATION_RULE_STATES,
   type DelegationRuleState,
   MACHINES,
+  OPERATIONS,
   PERMISSION_DECLS,
   RECEIPT_AUTHORITY_KINDS,
   ROLE_PERMISSIONS,
@@ -39,6 +46,7 @@ import {
   SYSTEM_SUPERSEDE_REASONS,
   canTransition,
   encodeCursor,
+  isPermission,
   mintId,
   renderTwin,
 } from "./index.js";
@@ -640,6 +648,248 @@ describe("renderConsequences", () => {
   });
 });
 
+describe("what the assistant may carry out", () => {
+  test("the closed list: eight rows, each one that writes a receipt, under its row's permission", () => {
+    expect(Object.keys(ASSISTANT_ELIGIBLE)).toEqual([
+      "controls.pause",
+      "controls.resume",
+      "controls.drain",
+      "runs.cancel",
+      "runs.retry",
+      "runs.resume",
+      "quality.evals.run",
+      "attention.snooze",
+    ]);
+    for (const [id, needs] of Object.entries(ASSISTANT_ELIGIBLE)) {
+      const op = OPERATIONS.find((one) => one.id === id);
+      expect([id, op?.receipt === "none", op?.permission]).toEqual([id, false, needs.permission]);
+    }
+    expect(assistantEligible("runs.retry")).toEqual({
+      permission: "h.run.submit",
+      also: ["h.read.content"],
+    });
+    expect(Object.isFrozen(ASSISTANT_ELIGIBLE["runs.retry"])).toBe(true);
+    for (const id of ["constructor", "toString", "", undefined, 1]) {
+      expect(assistantEligible(id)).toBeUndefined();
+    }
+  });
+
+  test("what decides, deploys or changes a rule, a spec, access or a person is never on it", () => {
+    const byId = [
+      ...["resolve", "assign", "unassign", "defer", "undefer", "dismiss", "reopen"].map(
+        (act) => `attention.${act}`,
+      ),
+      "attention.acknowledge",
+      "attention.messages.add",
+      ...["resolve", "supersede", "defer"].map((act) => `decisions.${act}`),
+      ...["stop", "start", "restart", "disable", "enable", "retire", "wake"].map(
+        (act) => `controls.${act}`,
+      ),
+      "runs.create",
+      ...OPERATIONS.map((op) => op.id).filter((id) => id.startsWith("quality.baselines.")),
+    ];
+    const known = new Set(OPERATIONS.map((op) => op.id));
+    expect(byId.filter((id) => !known.has(id))).toEqual([]);
+    expect(byId.some((id) => id.startsWith("quality.baselines."))).toBe(true);
+    // Settling a graph's pause is a command kind with no row of its own.
+    expect(known.has("graphs.resume")).toBe(false);
+    expect([...byId, "graphs.resume"].filter((id) => assistantEligible(id))).toEqual([]);
+
+    const never = [
+      "h.decision.resolve",
+      "h.deploy",
+      "h.spec.edit",
+      "h.spec.edit.security",
+      "h.quality.edit",
+      "h.data.write",
+      "h.feedback.write",
+      "h.memory.write",
+      "h.secrets.write",
+      "h.settings.write",
+      "h.connection.manage",
+      "h.files.raw",
+      "h.registry.edit",
+      "h.registry.admin",
+      "h.retention.manage",
+      "h.standing-rule.manage",
+      "h.delegation.propose",
+      "h.delegation.suspend",
+      "h.retire",
+      "h.budget.extend",
+      "home.registry.manage",
+      "home.settings.manage",
+      "home.access.manage",
+    ];
+    expect(never.filter((id) => !isPermission(id))).toEqual([]);
+    const under = OPERATIONS.filter(
+      (op) => never.includes(op.permission) || op.permission.startsWith("people."),
+    );
+    expect(under.length).toBeGreaterThan(40);
+    expect(under.map((op) => op.id).filter((id) => assistantEligible(id))).toEqual([]);
+    const asked = Object.keys(ASSISTANT_ELIGIBLE).flatMap((id) => {
+      const needs = assistantEligible(id);
+      return [needs?.permission, ...(needs?.also ?? [])] as string[];
+    });
+    expect(asked.filter((id) => never.includes(id) || !isPermission(id))).toEqual([]);
+  });
+});
+
+describe("the terms of a rule for the assistant", () => {
+  const HRN = "hrn_0123456789abcdef";
+  const scope = { operations: ["controls.pause"], harnesses: [HRN], daily: 5 };
+  const many = (n: number) =>
+    Array.from({ length: n }, (_, i) => `hrn_${String(i).padStart(16, "0")}`);
+
+  test("operations, harnesses, a daily limit and a length, each inside its bounds", () => {
+    const ok = [
+      { scope },
+      { days: 1, scope },
+      { days: 90, scope },
+      { scope: { operations: Object.keys(ASSISTANT_ELIGIBLE), harnesses: many(20), daily: 1 } },
+      { scope: { ...scope, daily: 100 } },
+      { scope: { operations: scope.operations, harnesses: scope.harnesses } },
+    ];
+    for (const terms of ok) expect(assistantTermsProblem(terms)).toBeUndefined();
+  });
+
+  test("anything else is refused with a sentence", () => {
+    const refused: readonly (readonly [unknown, string])[] = [
+      [undefined, "Name the actions"],
+      [null, "set of named fields"],
+      [{}, "Name the actions"],
+      [{ scope: {} }, "Name the actions"],
+      [{ scope: { harnesses: [HRN] } }, "Name the actions"],
+      [{ scope: { operations: ["controls.pause"] } }, "Name the harnesses"],
+      [{ scope, maxUses: 3 }, "a daily limit, not a use cap"],
+      [{ scope, days: 0 }, "from 1 to 90 days"],
+      [{ scope, days: 91 }, "from 1 to 90 days"],
+      [{ scope, days: 1.5 }, "from 1 to 90 days"],
+      [{ scope, note: "x" }, "no term named"],
+      [{ scope: { ...scope, branches: ["main"] } }, "no scope field named"],
+      [{ scope: { ...scope, gates: ["scope"] } }, "cannot change which checks"],
+      [{ scope: { ...scope, operations: [] } }, "1 to 8 actions"],
+      [{ scope: { ...scope, operations: "controls.pause" } }, "1 to 8 actions"],
+      [{ scope: { ...scope, operations: ["controls.pause", "controls.pause"] } }, "once"],
+      [{ scope: { ...scope, operations: ["controls.stop"] } }, "not one a rule can name"],
+      [{ scope: { ...scope, operations: ["graphs.resume"] } }, "not one a rule can name"],
+      [{ scope: { ...scope, operations: ["constructor"] } }, "not one a rule can name"],
+      [{ scope: { ...scope, harnesses: [] } }, "1 to 20 harnesses"],
+      [{ scope: { ...scope, harnesses: many(21) } }, "1 to 20 harnesses"],
+      [{ scope: { ...scope, harnesses: [HRN, HRN] } }, "once"],
+      [{ scope: { ...scope, harnesses: ["support"] } }, "not one a rule can name"],
+      [{ scope: { ...scope, daily: 0 } }, "from 1 to 100"],
+      [{ scope: { ...scope, daily: 101 } }, "from 1 to 100"],
+      [{ scope: { ...scope, daily: 1.5 } }, "from 1 to 100"],
+      [{ scope: { ...scope, daily: "5" } }, "from 1 to 100"],
+    ];
+    for (const [terms, words] of refused) {
+      expect(`${JSON.stringify(terms)}: ${assistantTermsProblem(terms)}`).toContain(words);
+    }
+  });
+
+  test("two weeks and twenty a day, unless the terms say otherwise", () => {
+    expect(
+      normalizeAssistantTerms({ scope: { operations: ["runs.retry"], harnesses: [HRN] } }),
+    ).toEqual({ days: 14, scope: { operations: ["runs.retry"], harnesses: [HRN], daily: 20 } });
+    expect(normalizeAssistantTerms({ days: 90, scope })).toEqual({ days: 90, scope });
+  });
+
+  test("what a rule is bound to holds the list and its limits", () => {
+    expect(ASSISTANT_CEILING).toEqual({
+      v: 1,
+      eligible: ASSISTANT_ELIGIBLE,
+      maxDays: 90,
+      operationsMax: 5,
+    });
+  });
+});
+
+describe("the page of a rule for the assistant", () => {
+  const terms = {
+    days: 14,
+    scope: { operations: ["controls.pause", "runs.cancel"], harnesses: ["hrn_0123456789abcdef"] },
+  };
+  const drawn = renderConsequences(
+    page({
+      action: "assistant",
+      harness: { id: "home", name: "Home" },
+      terms,
+      requiredGates: [],
+      host: [
+        { template: "does.assistant.op.controls.pause" },
+        { template: "does.assistant.op.runs.cancel" },
+        { template: "does.assistant.harnesses", params: { harnesses: ["support", "billing-2"] } },
+        { template: "does.assistant.daily", params: { count: 5 } },
+      ],
+      digest: "e".repeat(64),
+    }),
+  );
+  const section = (id: string) => drawn.sections.find((one) => one.id === id);
+
+  test("says what it may carry out, where, how often, and what it needs each time", () => {
+    expect(section("does")).toEqual({
+      id: "does",
+      heading: "What it may carry out",
+      lines: [
+        "What a member confirms in a conversation, within that member's own access:",
+        "Pause new work.",
+        "Cancel a run.",
+        "Only on these harnesses: support, billing-2.",
+        "At most 5 actions a day (UTC) for each member.",
+      ],
+    });
+    expect(section("only-when")).toEqual({
+      id: "only-when",
+      heading: "Only when",
+      lines: [
+        "· the member who asked confirms that exact list, on a card Home draws",
+        "· that member could do each one without the assistant",
+      ],
+    });
+    expect(section("if-wrong")?.lines[0]).toContain("A cancelled run stays cancelled.");
+    expect(section("if-wrong")?.lines[0]).toContain("can cost money");
+    for (const word of ["Decisions", "deployments", "spec", "checks", "files", "rules", "people"]) {
+      expect(section("never-covered")?.lines[0]).toContain(word);
+    }
+    // Home keeps its own history of these rules, so the page never says that there is none.
+    expect(section("evidence")?.lines).toEqual([
+      "Home's settings show each earlier rule for the assistant, and how often it was used.",
+    ]);
+    expect(section("stop")?.lines).toEqual([
+      "Anyone who manages Home's settings can turn it off, at once. To change it, turn it off and on again.",
+    ]);
+    // Every operation a rule can name has its line.
+    for (const id of Object.keys(ASSISTANT_ELIGIBLE)) {
+      expect(renderLine({ template: `does.assistant.op.${id}` }).length).toBeGreaterThan(5);
+    }
+    expect(renderLine({ template: "does.assistant.op.quality.evals.run" })).toBe(
+      "Run the checks. What later checks are compared with stays as it is.",
+    );
+  });
+
+  test("is Home's, and its command sends a file", () => {
+    expect(drawn.material["harness"]).toBe("home");
+    expect(drawn.argv).toEqual(["api", "home.delegations.enable", "--body-file", "rule.json"]);
+    expect(drawn.text.trimEnd().split("\n").at(-1)).toBe(
+      "CLI: crewhaus api home.delegations.enable --body-file rule.json",
+    );
+  });
+
+  test("the other actions' pages hold the same bytes as ever", () => {
+    const digestOf = (action: "merge" | "rollout" | "adopt") => {
+      const { title, sections, argv, text, material } = renderConsequences(page({ action }));
+      return createHash("sha256")
+        .update(JSON.stringify([title, sections, argv, text, material]))
+        .digest("hex");
+    };
+    expect([digestOf("merge"), digestOf("rollout"), digestOf("adopt")]).toEqual([
+      "7be079661490a0710cc45ff6b2eab731d32be71e0a319ddadbdada063a66803f",
+      "6f18064f860140d6faef5f6e8b761a56f0c004f9dc780cdd886e83abd7a90f24",
+      "1cd9a9bcb1df178e70bf512d2fac2e10574e2796119136886bebcb2e43ca73d5",
+    ]);
+  });
+});
+
 describe("decidedByText", () => {
   test("a delegated decision names the rule and its revision, never the decider", () => {
     const text = decidedByText({
@@ -823,6 +1073,7 @@ describe("the area module", () => {
       { kind: "delegation", rule, revision: 0 },
       { kind: "delegation", rule: "rule_x", revision: 1 },
       { kind: "delegation", rule, revision: 1, clause: "always" },
+      { kind: "assistant-rule", rule: "rule_x", revision: 1 },
       { kind: "delegation", rule, revision: 1, note: "x" },
     ]) {
       expect(schema?.safeParse({ ...receipt, authority }).success).toBe(false);
@@ -887,6 +1138,11 @@ describe("the area module", () => {
         "delegations.resume",
         "delegations.update",
         "delegations.watches.keep",
+        "home.delegations.enable",
+        "home.delegations.get",
+        "home.delegations.list",
+        "home.delegations.preview",
+        "home.delegations.revoke",
       ].sort(),
     );
     for (const op of noTwin) expect(op.noTwinReason).toContain("crewhaus");

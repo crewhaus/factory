@@ -6,7 +6,8 @@
  * The transcript and the question being typed belong to the person who wrote them: each is
  * kept with that person's id, read back only for the same one, and dropped as soon as Home
  * says someone else is signed in ({@link forgetOthers}), however they came in. So does what
- * the actions of its suggestions came to, which is held once for the page ({@link suggested}).
+ * the actions of its suggestions and its plans came to, which is held once for the page
+ * ({@link suggested}).
  */
 
 import { inspectKind } from "../inspect/kinds.js";
@@ -245,8 +246,9 @@ function keepEntry({ principal, ref, conversation, turns }, opts) {
  * `{of, state, words}`, where `of` is the suggestion. Every card reads it here. It is written
  * into the conversation's entry too, and read from there only by a page that starts anew.
  *
- * `state`: `sending`; `made`; `refused`, known not to be made; or `unheard`, sent, and what
- * came of it is not known.
+ * `state`: `sending`; `made`; `stopped`, a plan of which not all was made; `refused`, known
+ * not to be made; `unheard`, sent, and what came of it is not known; or `ended`, not made and
+ * no longer to be had.
  */
 let held = { principal: null, actions: new Map() };
 const changes = new EventTarget();
@@ -269,11 +271,12 @@ function holdFor(principal, opts) {
 }
 
 /**
- * Suggestion `i` of an answer, for the card that offers it to `principal`:
+ * Suggestion `i` of an answer, or its `"plan"`, for the card that offers it to `principal`:
  * - `now()`: the action it was taken with, `{key, state, words}`, or null;
  * - `start(key)`: it is sent, with this key, before it is;
  * - `end(key, state, words)`: what it came to. Nothing is kept once it is no longer
  *   `principal` who is signed in, or the conversation is gone;
+ * - `drop(words)`: the person wants none of it: nothing was sent, and nothing will be;
  * - `watch(show, signal)`: `show` runs at each change, until the signal.
  */
 export function suggested(principal, answer, i, opts) {
@@ -299,6 +302,13 @@ export function suggested(principal, answer, i, opts) {
       if (before !== undefined) held.actions.delete(before[0]);
       note(key, "sending", "Sending…");
     },
+    drop(words) {
+      if (held.principal === null) holdFor(principal, opts);
+      if (held.principal !== principal) return;
+      const before = mine();
+      if (before !== undefined) held.actions.delete(before[0]);
+      note(`dropped/${of}`, "ended", words);
+    },
     end(key, state, words) {
       if (held.principal === principal && held.actions.has(key)) note(key, state, words);
     },
@@ -306,6 +316,19 @@ export function suggested(principal, answer, i, opts) {
       changes.addEventListener("change", show, { signal });
     },
   };
+}
+
+/**
+ * End the plans of a conversation's earlier answers that nobody pressed: Home drops a plan
+ * when the next question is asked. One that was sent keeps what came of it.
+ */
+export function endEarlierPlans(principal, turns, answer, words) {
+  for (const { answer: one } of turns) {
+    if (one === undefined || one === null || one.conversation !== answer.conversation) continue;
+    if (one.turn === answer.turn || !(one.plan?.operations?.length > 0)) continue;
+    const plan = suggested(principal, one, "plan");
+    if ([undefined, "refused"].includes(plan.now()?.state)) plan.drop(words);
+  }
 }
 
 /** The question `principal` was typing, or "". */

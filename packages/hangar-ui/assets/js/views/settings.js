@@ -38,6 +38,7 @@ import { signOut } from "../sign-in.js";
 import { fmtRelativeTime } from "../util.js";
 import { createAction, call as v1Call, wasMade, whyNotMade } from "../v1.js";
 import { renderYourAccess } from "./access.js";
+import { assistantActionsCard } from "./assistant-actions.js";
 import { HOME_WIDE, writeTwin } from "./control.js";
 
 /** kind → the sentence the rule row shows. Mirrors the server's KIND_LABELS;
@@ -160,7 +161,7 @@ export function notificationCards(state, groupsPayload, fleetPayload, reload) {
 
 /**
  * Home settings (`#/settings/home`): read-only mode, the model Home asks, and, where this
- * release has it, its assistant. Plugins have their own page.
+ * release has them, its assistant and what that may carry out. Plugins have their own page.
  */
 export async function renderHomeSettings(root) {
   clear(root).appendChild(skeleton(6));
@@ -176,6 +177,7 @@ export async function renderHomeSettings(root) {
   if (status !== null && status.state !== "unavailable") {
     const manages = me.ok === true && me.body?.can?.["home.settings.manage"] === true;
     root.appendChild(assistantCard(status, manages));
+    if (status.actsReleased === true) root.appendChild(await assistantActionsCard());
   }
 }
 

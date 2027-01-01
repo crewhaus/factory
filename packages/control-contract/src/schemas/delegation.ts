@@ -145,6 +145,7 @@ export const delegationDetail = z
         .passthrough(),
     ),
     truncated: truncated.optional(),
+    hidesHarnesses: z.literal(true).optional(),
   })
   .passthrough();
 
@@ -218,6 +219,12 @@ export const delegationResumeRequest = z
 
 export const delegationRevokeRequest = z.object({ expect: revision.optional() }).strict();
 
+export const homeDelegationPreviewRequest = z.object({ terms: termsRequest }).strict();
+
+export const homeDelegationEnableRequest = z
+  .object({ terms: termsRequest, consequencesDigest: digest, confirm: z.string().min(1).max(64) })
+  .strict();
+
 export const delegationPauseRequest = z
   .object({ reason: z.literal("paused-by-member").optional() })
   .strict();
@@ -235,4 +242,6 @@ export const DELEGATION_SCHEMAS = {
   delegationRevokeRequest,
   delegationRuleView,
   delegationUpdateRequest,
+  homeDelegationEnableRequest,
+  homeDelegationPreviewRequest,
 } as const;

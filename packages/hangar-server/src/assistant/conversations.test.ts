@@ -56,6 +56,58 @@ describe("whose a conversation is", () => {
   });
 });
 
+describe("a plan that waits", () => {
+  const plan = (number: number, digest = "a".repeat(64)) => ({
+    plan: number,
+    digest,
+    rule: mintId("rule"),
+    revision: 1,
+    operations: [],
+  });
+
+  test("is taken once, by its number and digest; what was taken stays recognizable", () => {
+    const all = createConversations(clock().now);
+    const ana = member();
+    const { id } = all.open(ana, about);
+    const one = plan(all.start(id));
+    all.hold(id, one);
+    expect(all.take(id, 2, one.digest)).toBeUndefined();
+    expect(all.take(id, 1, "b".repeat(64))).toBeUndefined();
+    expect(all.take(mintId("cnv"), 1, one.digest)).toBeUndefined();
+    expect(all.findOwn(ana, id)?.plan).toEqual(one);
+    expect(all.take(id, 1, one.digest)).toEqual(one);
+    expect(all.take(id, 1, one.digest)).toBeUndefined();
+    expect(all.findOwn(ana, id)).toMatchObject({ taken: one });
+    expect(all.findOwn(ana, id)?.plan).toBeUndefined();
+  });
+
+  test("the next question drops it, and so does the conversation's end", () => {
+    const { now, pass } = clock();
+    const all = createConversations(now);
+    const ana = member();
+    const { id } = all.open(ana, about);
+    const one = plan(all.start(id));
+    all.hold(id, one);
+    all.start(id);
+    expect(all.take(id, 1, one.digest)).toBeUndefined();
+    all.hold(id, plan(2));
+    pass(IDLE_MS);
+    expect(all.findOwn(ana, id)).toBeUndefined();
+    // Kept with no conversation, it is kept nowhere.
+    all.hold(id, plan(2));
+    expect(all.take(id, 2, one.digest)).toBeUndefined();
+  });
+
+  test("a conversation is found by its id alone only by whoever opened it, the way they did", () => {
+    const all = createConversations(clock().now);
+    const ana = member();
+    const { id } = all.open(ana, about);
+    expect(all.findOwn(ana, id)?.ref).toBe(about.ref);
+    expect(all.findOwn(member(), id)).toBeUndefined();
+    expect(all.findOwn(member(mintId("crd"), ana.principal), id)).toBeUndefined();
+  });
+});
+
 describe("when it ends", () => {
   test("after half an hour of nothing, counted from its last question", () => {
     const time = clock();

@@ -20,4 +20,6 @@ export type DelegationSchemaTypeChecks = [
   Expect<Same<z.infer<typeof S.delegationRevokeRequest>, T.DelegationRevokeRequest>>,
   Expect<Same<z.infer<typeof S.delegationRuleView>, T.DelegationRuleView>>,
   Expect<Same<z.infer<typeof S.delegationUpdateRequest>, T.DelegationUpdateRequest>>,
+  Expect<Same<z.infer<typeof S.homeDelegationEnableRequest>, T.HomeDelegationEnableRequest>>,
+  Expect<Same<z.infer<typeof S.homeDelegationPreviewRequest>, T.HomeDelegationPreviewRequest>>,
 ];

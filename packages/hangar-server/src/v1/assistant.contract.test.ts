@@ -142,7 +142,7 @@ describe("assistant.status", () => {
     });
     expect((await status(olga.secret)).body).toMatchObject({ provider: "anthropic", mayAsk: true });
     const viewer = (await status(vera.secret)).body;
-    expect(Object.keys(viewer).sort()).toEqual(["mayAsk", "note", "state"]);
+    expect(Object.keys(viewer).sort()).toEqual(["actsReleased", "mayAsk", "note", "state"]);
     expect(viewer["mayAsk"]).toBe(false);
     expect(JSON.stringify([owner, viewer])).not.toMatch(/API_KEY|keyVariable/);
   });
@@ -769,6 +769,7 @@ describe("before a release turns it on", () => {
       const res = await plain.call("GET", "/api/v1/assistant");
       fits("assistant.status", res.body);
       expect(res.body).toEqual({
+        actsReleased: false,
         state: "unavailable",
         mayAsk: true,
         note: "Not available in this release.",

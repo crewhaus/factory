@@ -413,6 +413,7 @@ import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
 import { indexedNow } from "./v1/knowledge-index-sweep";
+import { QUEUE_EXPIRY_SWEEP } from "./v1/recovery";
 import { createV1Router, daemonStateOf } from "./v1/router";
 import type { StreamTimings } from "./v1/stream";
 import { ensureStreamCursorKey } from "./v1/stream-cursor";
@@ -904,6 +905,18 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       warn: onWarn,
       thredzOf: thredzNames.of,
     });
+  const settings: SettingsStore = openSettingsStore(hangarRoot, { onWarn });
+  // Made before what may start a command: one confirmed for it runs only while it may act.
+  const assistant = createAssistant({
+    hangarRoot,
+    now,
+    onWarn,
+    settings: {
+      get: () => storedAssistant(settings.path),
+      set: (next) => settings.setAssistant(next),
+    },
+    ...(opts.assistant !== undefined ? { options: opts.assistant } : {}),
+  });
   const controlService = wireControl(
     {
       hangarRoot,
@@ -949,6 +962,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       authorizeActor,
       // A job's command is checked against its route's permission before the job starts.
       permissionOf: legacyKindPermission,
+      assistantMayAct: () => assistant.actsReleased && assistant.now().state === "on",
       // What a revocation sweeps: every registered harness, with its groups and shape.
       registeredHarnesses: () => harnessesToSweep(registry.list({ unreadable: "throw" })),
       domains: homeAccess.domains,
@@ -984,26 +998,26 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     { readonly doc: string; readonly csp: string; readonly expiry: number }
   >();
   /**
-   * The abort signal for a live run stream: the client going away, or, for a stream
-   * opened with a session, that session ending. The reason names the closing event.
-   * `dispose` ends the stream's re-check and its session listener; the stream calls it
-   * when it finishes, for every reason, and calling it again does nothing. `check`, present
-   * when the request was authorized, decides the request again on the access records as
-   * they stand now: `undefined` while it is allowed, else the event the stream closes with.
+   * What ends a request's own standing, whether or not its client still listens: the session
+   * it came in through ending, or the access records no longer allowing it. The reason names
+   * the closing event. `dispose` ends the re-check and the session listener; calling it again
+   * does nothing. `check`, present when the request was authorized, decides the request again
+   * on the access records as they stand now: `undefined` while it is allowed, else the event a
+   * stream closes with. `undefined`: nothing about this request can end.
    */
-  const streamSignal = (
+  const standingOf = (
     req: Request,
-  ): {
-    readonly signal: AbortSignal | undefined;
-    readonly dispose: () => void;
-    readonly check?: () => "auth.revoked" | "auth.expired" | undefined;
-  } => {
+  ):
+    | {
+        readonly ended: AbortSignal;
+        readonly dispose: () => void;
+        readonly check?: () => "auth.revoked" | "auth.expired" | undefined;
+      }
+    | undefined => {
     const who = callers.get(req);
     const sessionRef = who?.kind === "principal" ? who.sessionRef : undefined;
     const decided = authorized.get(req);
-    if (sessionRef === undefined && decided === undefined) {
-      return { signal: req.signal, dispose: () => undefined };
-    }
+    if (sessionRef === undefined && decided === undefined) return undefined;
     const ended = new AbortController();
     const stops: Array<() => void> = [];
     if (sessionRef !== undefined) {
@@ -1034,7 +1048,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       for (const s of stops) s();
     };
     ended.signal.addEventListener("abort", dispose, { once: true });
-    req.signal?.addEventListener("abort", dispose, { once: true });
     const check =
       decided === undefined
         ? undefined
@@ -1044,10 +1057,44 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             const scoped = decided.caller.scoped;
             return scoped !== undefined && view.now >= scoped.exp ? "auth.expired" : "auth.revoked";
           };
+    return { ended: ended.signal, dispose, ...(check !== undefined ? { check } : {}) };
+  };
+
+  /**
+   * The abort signal for a live run stream: the client going away, or what ends the
+   * request's own standing ({@link standingOf}). The stream calls `dispose` when it finishes,
+   * for every reason.
+   */
+  const streamSignal = (
+    req: Request,
+  ): {
+    readonly signal: AbortSignal | undefined;
+    readonly dispose: () => void;
+    readonly check?: () => "auth.revoked" | "auth.expired" | undefined;
+  } => {
+    const standing = standingOf(req);
+    if (standing === undefined) return { signal: req.signal, dispose: () => undefined };
+    const { ended, ...rest } = standing;
+    req.signal?.addEventListener("abort", rest.dispose, { once: true });
     return {
-      signal: req.signal === undefined ? ended.signal : AbortSignal.any([req.signal, ended.signal]),
-      dispose,
-      ...(check !== undefined ? { check } : {}),
+      signal: req.signal === undefined ? ended : AbortSignal.any([req.signal, ended]),
+      ...rest,
+    };
+  };
+
+  /** For work that goes on whether or not its client listens: whether the way in still holds. */
+  const requestStands = (
+    req: Request,
+  ): { readonly stands: () => boolean; readonly dispose: () => void } => {
+    const standing = standingOf(req);
+    if (standing === undefined) return { stands: () => true, dispose: () => undefined };
+    return {
+      stands: () => {
+        // Now, not at the next periodic check: a session's end is heard as it is asked.
+        signIn.checkSessions();
+        return !standing.ended.aborted && standing.check?.() === undefined;
+      },
+      dispose: standing.dispose,
     };
   };
 
@@ -1088,7 +1135,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const control: ControlClient = opts.controlClient ?? createControlClient();
 
   // ---- M4: settings, notifications, the lazy omnibox index, plugins -------
-  const settings: SettingsStore = openSettingsStore(hangarRoot, { onWarn });
   const readOnlyLocked = opts.readOnlyLocked === true;
   /**
    * The mode for THIS process, when a boot flag set it. Deliberately NOT
@@ -3787,16 +3833,6 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return env["USER"] ?? undefined;
     }
   };
-  const assistant = createAssistant({
-    hangarRoot,
-    now,
-    onWarn,
-    settings: {
-      get: () => storedAssistant(settings.path),
-      set: (next) => settings.setAssistant(next),
-    },
-    ...(opts.assistant !== undefined ? { options: opts.assistant } : {}),
-  });
   // The stream cursor key, made once here; a stream only reads what this resolved to.
   const streamCursorKey = ensureStreamCursorKey(hangarRoot);
   const v1Router = createV1Router({
@@ -3908,6 +3944,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         : { ok: false, detail: "a live daemon holds the runfile but was not adopted" };
     },
     streamSignal,
+    requestStands,
+    readOnlyNow,
     // The Work view's one read of a harness's Thredz tasks, under the harness's own session.
     thredzTasks: async (entry) => readThredzTasks(thredzContextOf(entry)),
     thredz,
@@ -3915,6 +3953,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     accessNow: (caller) => requestAccessFor(caller, accessView(signIn.snapshot())),
     viewNow: () => accessView(signIn.snapshot()),
     assistant,
+    endRefusedRuns: async () => {
+      await scheduler.runNow(QUEUE_EXPIRY_SWEEP.name);
+    },
     streamCursorKey: () => streamCursorKey,
     ...(opts.streamTimings !== undefined ? { streamTimings: opts.streamTimings } : {}),
   });
@@ -4263,6 +4304,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     revocations: { catchUp: () => controlService.revocations.catchUp() },
     mayStart: (harness, asker) => controlService.revocations.mayStart(harness.id, asker),
+    ruledOut: (harness, cmds) => controlService.assistantRules.ruledOut(harness, cmds),
     notifications: { ports: notifications.ports, state: notifications.state },
     delegations: controlService.delegations,
     submitMerge: (request, effect) => controlService.commands.submit(request, effect),

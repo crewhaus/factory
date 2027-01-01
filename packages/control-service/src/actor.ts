@@ -16,7 +16,13 @@ import {
   readLocalLink,
 } from "@crewhaus/access-control";
 import { STORED_LOCAL_ACTOR_RE } from "@crewhaus/control-contract";
-import { readApproverProjection, readDigestKey, storedLocalActor } from "@crewhaus/control-records";
+import {
+  readApproverProjection,
+  readDigestKey,
+  storedLocalActor,
+  storedLocalActorNow,
+} from "@crewhaus/control-records";
+import { WORKSPACE_DIGEST_KEY_FILE } from "./ledgers";
 
 /** This process's OS user, as access-control names a local actor. */
 export function currentLocalIdentity(): LocalIdentity {
@@ -92,6 +98,20 @@ export async function storedActorFor(
   return (
     linkedPrincipal(hangarRoot, harnessDir, identity) ??
     (await storedLocalActor(key, localActorOf(identity)))
+  );
+}
+
+/**
+ * What {@link storedActorFor} answers for this identity on Home's own records, told at once:
+ * no harness's file has a say in it. `undefined` where no member is linked and Home has no
+ * key to name one with.
+ *
+ * First consumer: the rules for Home's assistant, which count a person's uses under this name.
+ */
+export function homeActorNow(hangarRoot: string, identity: LocalIdentity): string | undefined {
+  return (
+    linkedPrincipal(hangarRoot, undefined, identity) ??
+    storedLocalActorNow(hangarRoot, localActorOf(identity), { file: WORKSPACE_DIGEST_KEY_FILE })
   );
 }
 

@@ -35,6 +35,7 @@ import {
   QUESTION_MAX,
   aboutHeading,
   costWords,
+  endEarlierPlans,
   footerWords,
   keepQuestion,
   keepTranscript,
@@ -48,6 +49,7 @@ import {
   usedWords,
   withheldWords,
 } from "./model.js";
+import { PLAN_COPY, actWithheld, planAnnounced, renderPlan } from "./plan.js";
 import { renderSuggestion } from "./suggestion.js";
 
 /** Below this width the panel is a full-screen dialog (the stylesheet's breakpoint). */
@@ -104,7 +106,8 @@ function evidence(answer) {
 }
 
 /**
- * One reply: its label, its text as text, what it was made from, its cost, its suggestions.
+ * One reply: its label, its text as text, what it was made from, its cost, its suggestions,
+ * and the plan it proposes.
  * `person` is who reads it, whose actions the cards show.
  */
 export function renderReply(answer, { person, ...opts } = {}) {
@@ -115,6 +118,14 @@ export function renderReply(answer, { person, ...opts } = {}) {
     ...suggestions.map((suggestion, i) =>
       renderSuggestion(suggestion, { ...opts, action: suggested(person, answer, i) }),
     ),
+    answer.plan !== null && typeof answer.plan === "object"
+      ? renderPlan(answer.plan, {
+          ...opts,
+          conversation: answer.conversation,
+          action: suggested(person, answer, "plan"),
+        })
+      : null,
+    answer.actWithheld === true ? actWithheld() : null,
     evidence(answer),
     el("p", { class: "muted small", text: costWords(answer.usage?.costUsdMicros) }),
   ]);
@@ -168,7 +179,17 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
   let transcript = readTranscript(ref, person);
   // Its cards hear what their actions came to until it closes.
   const shut = new AbortController();
-  const drawn = (turn) => renderTurn(turn, { harnessName: name, person, signal: shut.signal });
+  const shape = refShape(ref);
+  const drawn = (turn) =>
+    renderTurn(turn, {
+      harnessName: name,
+      // The one harness everything it proposes is on.
+      harness:
+        harness ??
+        (shape?.kind === "harness" ? shape.id : shape?.scope === "home" ? undefined : shape?.scope),
+      person,
+      signal: shut.signal,
+    });
   const turns = el("ol", { class: "assistant-turns" });
   const intro = el("p", { class: "muted", text: INTRO, hidden: true });
   const reading = el("p", { class: "muted assistant-reading", role: "status" });
@@ -285,6 +306,7 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
     else if (answer.error?.reason === "conversation_gone") transcript.conversation = null;
     transcript.turns.push(turn);
     keepTranscript(transcript);
+    if (answer.ok) endEarlierPlans(person, transcript.turns, answer.body, PLAN_COPY.superseded);
     add(drawn(turn));
     if (answer.ok && field.value.trim() === asked) {
       field.value = "";
@@ -292,7 +314,7 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
     }
     d.announce(
       answer.ok
-        ? `${replyLabel(answer.body)}: ${String(answer.body?.text ?? "")}`
+        ? `${replyLabel(answer.body)}: ${String(answer.body?.text ?? "")}${planAnnounced(answer.body)}`
         : String(answer.error?.message ?? "Home could not answer."),
     );
   };
