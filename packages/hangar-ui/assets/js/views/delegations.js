@@ -99,6 +99,7 @@ export const STATE_WORDS = Object.freeze({
 /** Why a paused rule is paused, in words. */
 export const SUSPEND_WORDS = Object.freeze({
   "paused-by-member": "paused by a maintainer",
+  "rollback-pending": "a change it made is being rolled back",
   "rolled-back": "a change it made was rolled back",
   "rollback-failed": "a rollback could not finish",
   "owner-authority-changed": "its owner is no longer an owner",

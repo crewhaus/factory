@@ -27,6 +27,10 @@ const SOURCE = readFileSync(
   join(import.meta.dir, "..", "assets", "js", "views", "delegations.js"),
   "utf8",
 );
+/** The contract's own list, read from its source: this package depends on no other. */
+const { SUSPEND_REASONS } = (await import(
+  join(import.meta.dir, "..", "..", "control-contract", "src", "areas", "delegation.ts")
+)) as { readonly SUSPEND_REASONS: readonly string[] };
 const EMBED = readFileSync(join(import.meta.dir, "embed", "delegation.ts"), "utf8");
 
 const RULE = "rule_01m76e6f05hp514w9j4v3qymka";
@@ -186,7 +190,7 @@ describe("the list", () => {
     expect(listModel({ items: [row()], ceiling: { present: true } }).rows[0]?.buttons).toEqual([]);
     for (const state of Object.keys(STATE_WORDS))
       expect(STATE_WORDS[state].word.length).toBeGreaterThan(2);
-    expect(Object.keys(SUSPEND_WORDS)).toHaveLength(8);
+    expect(Object.keys(SUSPEND_WORDS).sort()).toEqual([...SUSPEND_REASONS].sort());
   });
 });
 

@@ -10,7 +10,13 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { EXIT_FOR_ERROR, mintId } from "@crewhaus/control-contract";
-import { WORKSPACE_BINDINGS_FILE, writeHarnessIdentity } from "@crewhaus/control-records";
+import {
+  WORKSPACE_BINDINGS_FILE,
+  casAppend,
+  decisionsLedger,
+  readActionDecisions,
+  writeHarnessIdentity,
+} from "@crewhaus/control-records";
 import { readAttempts } from "@crewhaus/tool-work/work-items";
 import { NOT_ACTIVE_BINDINGS, NO_BINDINGS, writeBindings } from "@crewhaus/tool-work/workspace";
 // The package's own test set-up: a fake code host with a real git server half.
@@ -217,6 +223,7 @@ describe("crewhaus workspace", () => {
       };
       const ready = { state: "ready", decision, base: "main" };
       expect(await show()).toMatchObject({ said: [], merge: ready });
+      expect((await t.run(["show", t.wi])).lines.join("\n")).not.toContain("Approved");
       const at = new Date().toISOString();
       const gate = (name: string, reason: string) => ({
         gate: name,
@@ -249,6 +256,20 @@ describe("crewhaus workspace", () => {
       // A pass that asks no gate takes nothing back.
       await refuseMerge(t.harness, decision, rule, { event: "not-applied", gates: undefined });
       expect(await show()).toEqual(told);
+      // Approved by a person: until when it merges by itself.
+      const read = readActionDecisions(t.harness);
+      const row = read.state === "present" ? read.rows.find((r) => r.id === decision) : undefined;
+      const granted = {
+        ...row,
+        state: "granted",
+        decision: "grant",
+        decidedAt: at,
+        decidedByPrincipal: `local:#${"e".repeat(64)}`,
+      };
+      await casAppend(decisionsLedger(t.harness), decision, "pending", granted as never);
+      expect((await t.run(["show", t.wi])).lines.join("\n")).toContain(
+        "  Approved. It merges by itself once the code host allows it, until ",
+      );
     },
     SLOW,
   );

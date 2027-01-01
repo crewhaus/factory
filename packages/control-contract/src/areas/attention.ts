@@ -234,6 +234,7 @@ export const TITLE_TEMPLATES = deepFreeze([
   // what a merge rule's watch did.
   "merge-ready.pending",
   "why.merge-not-applied",
+  "delegation-alert.rollback-pending",
   "delegation-alert.rolled-back",
   "delegation-alert.rollback-failed",
   "delegation-alert.suspended",

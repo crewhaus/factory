@@ -31,8 +31,12 @@
  *   record. A delegated merge runs under the rule's claim; a person's consumes the person's
  *   grant once. A reconciler looks the pull request up after a crash.
  * - **The watch** reads the base's checks on the merge commit the host names for the pull
- *   request the rule merged; a regression reverts the merge (a revert pull request, merged
- *   when the host says it is ready) under the rule's rollback clause.
+ *   request the rule merged; a regression reverts the merge under the rule's rollback clause.
+ *   The revert is a pull request, and it waits for its own checks across passes: it merges at
+ *   the head it was opened at once the host says it is ready, and a person takes it when it
+ *   fails, or when its checks have not passed after {@link CHECKS_SETTLE_MS}. One whose checks
+ *   have passed is merged also later, when Home was off in between. A member keeps the merge
+ *   until that last step is claimed, and not after.
  *
  * No agent tool merges: the person path is `work.merge` (`crewhaus work merge`).
  */
@@ -66,11 +70,13 @@ import {
   type LedgerRecord,
   actionDecisionState,
   casAppend,
-  casAppendForLine,
+  casAppendForLineLocked,
   commitRefOf,
   createApproverReader,
   decisionsLedger,
+  endedWatches,
   foldStanding,
+  logComplete,
   moveRefusal,
   namedFromInside,
   openActionDecision,
@@ -79,6 +85,7 @@ import {
   readDelegations,
   readHarnessIdentity,
   refusingGateOf,
+  withLedgerLockOrRefusal,
 } from "@crewhaus/control-records";
 import { rollupConclusion } from "@crewhaus/deployment-controller/approval-gate";
 import { loadEnvChain } from "@crewhaus/harness-supervisor";
@@ -122,7 +129,7 @@ import {
   revertTitle,
   skipsChecks,
 } from "@crewhaus/tool-work/workspace";
-import { activeAgreement, higherClass, shipDecisionClass } from "./agreement";
+import { activeAgreement, decisionClassOf, higherClass, shipDecisionClass } from "./agreement";
 import type { Commands } from "./commands";
 import { receiptOf } from "./commands";
 import {
@@ -130,6 +137,8 @@ import {
   activeCeiling,
   delegatedExecutor,
   delegatedRollbackExecutor,
+  operatorHolds,
+  pendingRollbackOf,
   readReceipt,
   reask,
   withShipPolicy,
@@ -141,7 +150,9 @@ import type {
   Executor,
   ExecutorContext,
   GateContext,
+  PendingRollback,
   Reconciler,
+  RollbackState,
   Settlement,
 } from "./executor";
 import { homeLinkOf } from "./home-link";
@@ -157,6 +168,13 @@ export const MERGE_PROPOSER = "sys:outcomes";
 
 /** How long a gate's verdict is fresh: at most ten minutes. */
 const FRESH_MS = 10 * 60 * 1000;
+
+/**
+ * How long Home waits for a pull request's checks before a person takes over, for a rule's revert
+ * and for a merge a person approved early: longer than a slow run of them takes, and short enough
+ * that a person hears the same day. A rule's revert that is ready is merged whatever the time.
+ */
+export const CHECKS_SETTLE_MS = 2 * 60 * 60 * 1000;
 
 /** A merge's watch when neither the rule nor the ceiling says: a day. */
 const DEFAULT_WATCH_MS = 24 * 60 * 60 * 1000;
@@ -444,8 +462,6 @@ export type MergeDeps = {
   readonly homeUrl?: string;
   readonly now?: () => number;
   readonly engine?: Partial<EngineDeps>;
-  /** How long to wait between reads of a revert's mergeability. */
-  readonly sleep?: (ms: number) => Promise<void>;
 };
 
 /**
@@ -523,6 +539,60 @@ async function hostMergeOf(engine: WorkspaceEngine, item: HostItem): Promise<Hos
   if (!facts.pull.merged) return { state: "not-merged" };
   const { mergeSha } = facts.pull;
   return mergeSha === undefined ? { state: "unsaid" } : { state: "merged", mergeSha };
+}
+
+/** A revert's pull request, as it was opened: its number, and the commit it is at. */
+type OpenedRevert = { readonly pr: number; readonly headSha: string };
+
+/**
+ * What a revert's pull request reads as now, on the head it was opened at. It has failed, for
+ * a person to finish, when it is another pull request than the revert of `mergeSha`, was
+ * retargeted, moved or closed, when one of its checks failed, or when it conflicts. It is
+ * ready only when the host calls it clean and every check on that head was read and passed.
+ * Anything else waits: a check that runs, a host that has not said yet, a read that failed.
+ */
+async function revertStateOf(
+  engine: WorkspaceEngine,
+  item: HostItem,
+  opened: OpenedRevert,
+  mergeSha: string,
+): Promise<RollbackState> {
+  try {
+    const read = await engine.withHost(item.wi, "read", async (c, repo, binding) => {
+      const answer = await getPull(c, repo, opened.pr);
+      if (!answer.ok || !("pull" in answer)) return "wait" as const;
+      const { pull } = answer;
+      if (
+        // The branch `openRevert` makes for this merge, and no other.
+        pull.headRef !== `${binding.branchPrefix}revert-${mergeSha.slice(0, 10)}` ||
+        pull.baseRef !== binding.base ||
+        pull.headSha !== opened.headSha
+      ) {
+        return "failed" as const;
+      }
+      if (pull.merged) return "done" as const;
+      if (pull.state !== "open" || pull.mergeableState === "dirty") return "failed" as const;
+      const on = await commitChecks(c, repo, opened.headSha);
+      if (!on.ok) return "wait" as const;
+      const rollup = rollupConclusion(on.checks);
+      if (rollup === "failure") return "failed" as const;
+      const isReady = pull.mergeableState === "clean" && rollup === "success";
+      return isReady ? ("ready" as const) : ("wait" as const);
+    });
+    return isProblem(read) ? "wait" : read;
+  } catch {
+    return "wait";
+  }
+}
+
+/** {@link revertStateOf} for a rule's rollback, of the merge commit the host names now. */
+async function ruleRevertState(
+  engine: WorkspaceEngine,
+  item: HostItem,
+  opened: OpenedRevert,
+): Promise<RollbackState> {
+  const merge = await hostMergeOf(engine, item);
+  return merge.state === "merged" ? revertStateOf(engine, item, opened, merge.mergeSha) : "wait";
 }
 
 /** Every check on a commit, read now; `undefined` when the host could not say. */
@@ -682,7 +752,6 @@ export function createMergeAction(deps: MergeDeps = {}): {
       ...(homeUrl !== undefined ? { homeUrl } : {}),
       ...deps,
     });
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
   const verdict = (
     gate: GateId,
@@ -988,13 +1057,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const { item, engine } = got;
       const read = readDelegationLog(ctx.harnessDir);
       const lines = read.state === "present" ? read.lines : [];
-      const closed = new Set(
-        lines
-          .filter((l) =>
-            ["kept", "rolled-back", "rollback-failed", "superseded-by-person"].includes(l.event),
-          )
-          .map((l) => l.cmd),
-      );
+      const closed = endedWatches(lines);
       const settled = new Set(
         lines
           .filter((l) => l.event === "refused" && l.cmd !== undefined)
@@ -1013,6 +1076,10 @@ export function createMergeAction(deps: MergeDeps = {}): {
           continue;
         }
         if (acted.cmd === undefined || closed.has(acted.cmd)) continue;
+        // Being rolled back: no rule merges anything else into that base until the rollback ends.
+        if (pendingRollbackOf(lines, acted.cmd) !== undefined) {
+          return verdict("one_at_a_time", ctx, "pending");
+        }
         const earlier =
           acted.subject !== undefined
             ? ruleMergedItemOf(ctx.harnessDir, acted.subject.ref, plan.pr)
@@ -1022,10 +1089,8 @@ export function createMergeAction(deps: MergeDeps = {}): {
         if (merge.state !== "merged") return verdict("one_at_a_time", ctx, "pending");
         const checks = await checksOf(engine, item.wi, merge.mergeSha);
         const rollup = checks === undefined ? "pending" : rollupConclusion(checks);
-        // Waits until the earlier merge's first complete check result on the base.
-        if (rollup !== "success" && rollup !== "failure") {
-          return verdict("one_at_a_time", ctx, "pending");
-        }
+        // Only a base whose checks passed on the earlier merge takes the next one.
+        if (rollup !== "success") return verdict("one_at_a_time", ctx, "pending");
       }
       return verdict("one_at_a_time", ctx, "pass");
     },
@@ -1094,13 +1159,7 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const plans = plansOf(log);
       const mine = [...plans.entries()].reverse().find(([, p]) => p.ref === subject.ref)?.[1];
       const watched = new Set(log.filter((l) => l.event === "watch-started").map((l) => l.cmd));
-      const ended = new Set(
-        log
-          .filter((l) =>
-            ["kept", "rolled-back", "rollback-failed", "superseded-by-person"].includes(l.event),
-          )
-          .map((l) => l.cmd),
-      );
+      const ended = endedWatches(log);
       for (const line of log) {
         if (line.event !== "acted" || line.decision === undefined || line.cmd === undefined) {
           continue;
@@ -1145,6 +1204,12 @@ export function createMergeAction(deps: MergeDeps = {}): {
       const rollup = rollupConclusion(checks);
       // A success keeps watching for a later failure; no checks at all is never healthy.
       return rollup === "failure" ? "regression" : rollup === "success" ? "healthy" : "unknown";
+    },
+    async rollbackState(watch: Watch, pending: PendingRollback, ctx): Promise<RollbackState> {
+      const planned = watch.plan.kind === "revert" ? watch.plan.pr : undefined;
+      const item = ruleMergedItemOf(ctx.harnessDir, watch.subject.ref, planned);
+      if (item === undefined) return "wait";
+      return ruleRevertState(engineFor(ctx.harnessDir, ctx.hangarRoot), item, pending);
     },
     signalIds: ["base-checks"],
     watchMs(terms, _scope, ctx: DelegatedActionContext) {
@@ -1267,26 +1332,47 @@ export function createMergeAction(deps: MergeDeps = {}): {
   const delegatedMerge = delegatedExecutor(action, (ctx, row) => runMerge(ctx, row, "rule"));
 
   /**
+   * Whether a merge may go on a person's grant, by the approver list as it is now: whoever
+   * granted it may still decide it (else `revoked`), and so may whoever asks for the merge, unless
+   * Home hands the grant over itself (else `not-theirs`). `unknown` while the list can't be read.
+   */
+  const standingOf = (ctx: ExecutorContext, row: ActionDecisionRow): "holds" | Standing => {
+    const approvers: ApproverRead = (ctx.approvers ?? createApproverReader())(ctx.harnessDir);
+    if (approvers.state === "unreadable") return "unknown";
+    if (approvers.state !== "present") return "holds";
+    const { projection } = approvers;
+    const [needed, now] = [decisionClassOf(ctx.harnessDir, row), ctx.now()];
+    const may = (who: string): boolean => memberMayDecide(projection, who, needed, now);
+    if (!may(row.decidedByPrincipal as string)) return "revoked";
+    return isHandOver(ctx.receipt) || may(ctx.receipt.actor) ? "holds" : "not-theirs";
+  };
+
+  /**
    * A person's merge: the decision the receipt names (or the item's newest one) is granted
    * by a person, unspent and still within its time; it is consumed once (the first consume
-   * wins), then the merge runs.
+   * wins), then the merge runs. Whether that person may still decide it, and whoever asks for the
+   * merge may too, is asked first, and again in one step with the spend, after the host has
+   * answered. Home's own hand-over spends
+   * nothing that may not go by itself then ({@link mayGoByItself}).
    */
   const personMerge: Executor = async (ctx) => {
     const { receipt, harnessDir } = ctx;
-    const now = ctx.now();
-    const row = personGrantOf(harnessDir, receipt.target, now);
+    const row = personGrantOf(harnessDir, receipt.target, ctx.now());
     if (row === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
-    const approvers: ApproverRead = (ctx.approvers ?? createApproverReader())(harnessDir);
-    const needed = higherClass(row.requiredClass, shipDecisionClass(harnessDir));
-    if (approvers.state === "unreadable") {
-      return { state: "rejected", outcome: outcomeOf("forbidden") };
-    }
-    if (
-      approvers.state === "present" &&
-      !memberMayDecide(approvers.projection, row.decidedByPrincipal as string, needed, now)
-    ) {
-      return { state: "rejected", outcome: outcomeOf("forbidden") };
-    }
+    /**
+     * Refused, with why on its effect. A grant that is known not to be its maker's any more goes to
+     * somebody who may decide it.
+     */
+    const forbidden = async (standing: Standing): Promise<Settlement> => {
+      if (standing === "revoked") {
+        await reask(harnessDir, row, "decider-revoked", row.subject.revision, ctx.now());
+      }
+      const note = forbiddenWords(standing, decisionClassOf(harnessDir, row));
+      const effect = { kind: "work.merge", ref: row.subject.ref, status: "failed", note } as const;
+      return { state: "rejected", outcome: outcomeOf("forbidden"), effects: [effect] };
+    };
+    const standing = standingOf(ctx, row);
+    if (standing !== "holds") return forbidden(standing);
     // The grant is spent only on a merge the host says it can make now: one it would refuse
     // (a review required, checks not done) leaves the grant for when it can.
     const item = mergeItemOf(harnessDir, row.subject.ref);
@@ -1307,72 +1393,44 @@ export function createMergeAction(deps: MergeDeps = {}): {
     if (facts.pull.mergeableState !== "clean") {
       return { state: "rejected", outcome: outcomeOf("precondition_failed") };
     }
-    const consumed = await casAppendForLine(decisionsLedger(harnessDir), row.id, "granted", {
-      ...row,
-      state: "consumed",
-      consumedAt: new Date(now).toISOString(),
-    } as unknown as LedgerRecord);
-    if (!isSpent(consumed)) return notSpent(consumed, "work.merge", row.subject.ref);
+    // The host took its time: what holds now is read again, under the lock the spend takes.
+    const ledger = decisionsLedger(harnessDir);
+    const spend = await withLedgerLockOrRefusal(ledger, async () => {
+      const now = ctx.now();
+      const still = standingOf(ctx, row);
+      if (still !== "holds") return { stop: "forbidden", still } as const;
+      if (!isPersonGrant(row, now)) return { stop: "over" } as const;
+      if (isHandOver(receipt) && !mayGoByItself(harnessDir, row, now)) {
+        return { stop: "held" } as const;
+      }
+      return casAppendForLineLocked(ledger, row.id, "granted", {
+        ...row,
+        state: "consumed",
+        consumedAt: new Date(now).toISOString(),
+      } as unknown as LedgerRecord);
+    });
+    if ("stop" in spend) {
+      if (spend.stop === "forbidden") return forbidden(spend.still);
+      const code = spend.stop === "over" ? "not_found" : "precondition_failed";
+      return { state: "rejected", outcome: outcomeOf(code) };
+    }
+    if (!isSpent(spend)) return notSpent(spend, "work.merge", row.subject.ref);
     return runMerge(ctx, row, "person");
   };
 
   /**
-   * One read of an opened revert's readiness, on the head `openRevert` verified: `ready`
-   * only while the pull request is open, unmerged, on the binding's base, still at exactly
-   * that head, clean on the host, and every check on that head read and passed. `stop`
-   * when a person takes it from here (the head or base moved, it closed, the host will not
-   * merge it, or a check failed); `wait` when the host has not said yet.
+   * Open the revert of a merge. What the host is told says whose revert it is: only a rule's
+   * rollback names failing checks.
    */
-  const revertReadiness = async (
+  const openRevertOf = async (
     engine: WorkspaceEngine,
-    item: HostItem,
-    opened: { readonly pr: number; readonly headSha: string },
-  ): Promise<"ready" | "stop" | "wait"> => {
-    const read = await engine
-      .withHost(item.wi, "read", async (c, repo) => {
-        const pull = await getPull(c, repo, opened.pr);
-        if (!pull.ok || !("pull" in pull)) return undefined;
-        const p = pull.pull;
-        if (
-          p.state !== "open" ||
-          p.merged ||
-          p.baseRef !== item.binding.base ||
-          p.headSha !== opened.headSha
-        ) {
-          return "moved" as const;
-        }
-        const on = await commitChecks(c, repo, opened.headSha);
-        return { pull: p, rollup: on.ok ? rollupConclusion(on.checks) : "pending" };
-      })
-      .catch(() => undefined);
-    const state = read === undefined || isProblem(read) ? undefined : read;
-    if (state === "moved") return "stop";
-    if (state?.pull.mergeableState === "clean" && state.rollup === "success") return "ready";
-    // The host will not merge it, or one of its checks failed.
-    if (
-      state !== undefined &&
-      (state.rollup === "failure" ||
-        (state.pull.mergeableState !== undefined &&
-          state.pull.mergeableState !== "unknown" &&
-          state.pull.mergeableState !== "clean"))
-    ) {
-      return "stop";
-    }
-    return "wait";
-  };
-
-  /**
-   * Open the revert of a merge, and merge it when the host says it is ready. What the host
-   * is told says whose revert it is: only a rule's rollback names failing checks.
-   */
-  const runRevert = async (
-    ctx: ExecutorContext,
     item: HostItem,
     mergeSha: string,
     by: "rule" | "person",
-  ): Promise<Settlement> => {
-    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot, ctx.homeUrl);
-    const ref = `${item.harnessId}/work/${item.wi}`;
+  ): Promise<
+    | { readonly opened: OpenedRevert; readonly settle?: undefined }
+    | { readonly opened?: undefined; readonly settle: Settlement }
+  > => {
     const failing =
       by === "rule" ? failingNames((await checksOf(engine, item.wi, mergeSha)) ?? []) : [];
     const opened = await engine.openRevert(item.wi, {
@@ -1382,34 +1440,46 @@ export function createMergeAction(deps: MergeDeps = {}): {
       failing,
       actor: MERGE_ACTOR,
     });
-    if (opened.state === "unknown") return { state: "unknown", outcome: outcomeOf("unavailable") };
-    if (opened.state !== "opened") {
-      return {
+    if (opened.state === "opened") return { opened };
+    if (opened.state === "unknown") {
+      return { settle: { state: "unknown", outcome: outcomeOf("unavailable") } };
+    }
+    const ref = `${item.harnessId}/work/${item.wi}`;
+    return {
+      settle: {
         state: "failed",
         outcome: outcomeOf(opened.state === "conflict" ? "conflict" : "unavailable"),
         effects: [{ kind: "work.revert", ref, status: "failed" }],
-      };
-    }
-    const revertRef = { kind: "work.revert", ref, observed: String(opened.pr) } as const;
-    // Merged only when the host says it is ready and every one of its checks passed: a
-    // revert restores a state that was accepted before, so it runs no held-out checks.
-    let ready = false;
-    for (let tries = 0; tries < 3; tries += 1) {
-      const said = await revertReadiness(engine, item, opened);
-      if (said === "ready") {
-        ready = true;
-        break;
-      }
-      if (said === "stop") break;
-      await sleep(2000);
-    }
-    if (!ready) {
-      return {
-        state: "failed",
-        outcome: outcomeOf("precondition_failed"),
-        effects: [{ ...revertRef, status: "failed" }],
-      };
-    }
+      },
+    };
+  };
+
+  /** The effect that names a revert's pull request, in one state. */
+  const revertEffect = (
+    item: HostItem,
+    opened: OpenedRevert,
+    status: "done" | "failed" | "unknown",
+  ) =>
+    ({
+      kind: "work.revert",
+      ref: `${item.harnessId}/work/${item.wi}`,
+      observed: String(opened.pr),
+      status,
+    }) as const;
+
+  /**
+   * Merge a revert the host says is ready, at exactly the head it was opened at. A revert
+   * restores a state that was accepted before, so it runs no held-out checks. When the host
+   * does not make the merge, `look` reads the revert once more: somebody may have merged it
+   * meanwhile, and a rule's that can't be read then waits for the next pass.
+   */
+  const mergeRevert = async (
+    engine: WorkspaceEngine,
+    item: HostItem,
+    opened: OpenedRevert,
+    by: "rule" | "person",
+    look: () => Promise<RollbackState>,
+  ): Promise<Settlement> => {
     const merged = await engine.mergePullRequest(item.wi, {
       pr: opened.pr,
       headSha: opened.headSha,
@@ -1418,57 +1488,119 @@ export function createMergeAction(deps: MergeDeps = {}): {
       title: revertTitle(item.pr),
     });
     if (merged.state === "merged") {
-      return { state: "succeeded", effects: [{ ...revertRef, status: "done" }] };
+      return { state: "succeeded", effects: [revertEffect(item, opened, "done")] };
     }
     if (merged.state === "unknown") return { state: "unknown", outcome: outcomeOf("unavailable") };
+    const now = await look();
+    if (now === "done") {
+      return { state: "succeeded", effects: [revertEffect(item, opened, "done")] };
+    }
+    if (now === "wait" && by === "rule") {
+      return { state: "unknown", outcome: outcomeOf("unavailable") };
+    }
     return {
       state: "failed",
       outcome: outcomeOf("precondition_failed"),
-      effects: [{ ...revertRef, status: "failed" }],
+      effects: [revertEffect(item, opened, "failed")],
     };
   };
 
-  const delegatedRevert = delegatedRollbackExecutor(async (ctx, acted) => {
+  const delegatedRevert = delegatedRollbackExecutor(async (ctx, acted, pending, claim) => {
     const log = readDelegationLog(ctx.harnessDir);
     const plan =
       acted.decision !== undefined && log.state === "present"
         ? plansOf(log.lines).get(acted.decision)
         : undefined;
+    // The plan names the pull request: while it may be in a part of the log that can't be read,
+    // no other one is taken for it.
+    if (plan === undefined && !(log.state === "present" && logComplete(log.anomalies))) {
+      return { state: "unknown", outcome: outcomeOf("unavailable") };
+    }
     const item =
       acted.subject !== undefined
         ? ruleMergedItemOf(ctx.harnessDir, acted.subject.ref, plan?.pr)
         : undefined;
-    if (item === undefined) return { state: "failed", outcome: noItem(ctx.harnessDir) };
-    const merge = await hostMergeOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
+    if (item === undefined) {
+      return {
+        state: pending === undefined ? "failed" : "unknown",
+        outcome: noItem(ctx.harnessDir),
+      };
+    }
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot, ctx.homeUrl);
+    if (pending !== undefined) {
+      // Under way: this one is merged once it is ready, and no other is opened.
+      const look = () => ruleRevertState(engine, item, pending);
+      if ((await look()) !== "ready") {
+        return { state: "unknown", outcome: outcomeOf("unavailable") };
+      }
+      switch (await claim()) {
+        case "over":
+          // A member kept the merge while the host was asked: nothing is reverted.
+          return { state: "rejected", outcome: outcomeOf("conflict") };
+        case "unwritten":
+          return { state: "unknown", outcome: outcomeOf("unavailable") };
+        default:
+          return mergeRevert(engine, item, pending, "rule", look);
+      }
+    }
+    const merge = await hostMergeOf(engine, item);
     if (merge.state === "unsaid") return { state: "unknown", outcome: outcomeOf("unavailable") };
     if (merge.state === "not-merged") return { state: "failed", outcome: outcomeOf("conflict") };
-    return runRevert(ctx, item, merge.mergeSha, "rule");
+    const { opened, settle } = await openRevertOf(engine, item, merge.mergeSha, "rule");
+    if (opened === undefined) return settle;
+    return {
+      state: "unknown",
+      outcome: outcomeOf("unavailable"),
+      effects: [revertEffect(item, opened, "unknown")],
+      started: {
+        pr: opened.pr,
+        headSha: opened.headSha,
+        until: ctx.now() + CHECKS_SETTLE_MS,
+      },
+    };
   });
 
   /**
    * A person's revert of a merged pull request this harness opened: the target is its item.
    * A revert writes to the base as a merge does, so its actor holds the higher of the
-   * agreement's ship class and maintainer, checked before anything is written.
+   * agreement's ship class and maintainer, checked before anything is written, and again after
+   * the host was asked, before each step that writes there.
    */
   const personRevert: Executor = async (ctx) => {
-    const approvers: ApproverRead = (ctx.approvers ?? createApproverReader())(ctx.harnessDir);
-    const needed = higherClass(shipDecisionClass(ctx.harnessDir), "maintainer");
-    if (approvers.state === "unreadable") {
-      return { state: "rejected", outcome: outcomeOf("forbidden") };
-    }
-    if (
-      approvers.state === "present" &&
-      !memberMayDecide(approvers.projection, ctx.receipt.actor, needed, ctx.now())
-    ) {
-      return { state: "rejected", outcome: outcomeOf("forbidden") };
-    }
+    const mayRevert = (): boolean => {
+      const approvers: ApproverRead = (ctx.approvers ?? createApproverReader())(ctx.harnessDir);
+      if (approvers.state !== "present") return approvers.state === "absent";
+      const needed = higherClass(shipDecisionClass(ctx.harnessDir), "maintainer");
+      return memberMayDecide(approvers.projection, ctx.receipt.actor, needed, ctx.now());
+    };
+    const forbidden = { state: "rejected", outcome: outcomeOf("forbidden") } as const;
+    if (!mayRevert()) return forbidden;
     const item = mergeItemOf(ctx.harnessDir, ctx.receipt.target);
     if (item === undefined) return { state: "rejected", outcome: noItem(ctx.harnessDir) };
     // The commit reverted is the one the host says the pull request merged at.
-    const merge = await hostMergeOf(engineFor(ctx.harnessDir, ctx.hangarRoot), item);
+    const engine = engineFor(ctx.harnessDir, ctx.hangarRoot, ctx.homeUrl);
+    const merge = await hostMergeOf(engine, item);
     if (merge.state === "unsaid") return { state: "rejected", outcome: outcomeOf("unavailable") };
     if (merge.state === "not-merged") return { state: "rejected", outcome: outcomeOf("conflict") };
-    return runRevert(ctx, item, merge.mergeSha, "person");
+    if (!mayRevert()) return forbidden;
+    const { opened, settle } = await openRevertOf(engine, item, merge.mergeSha, "person");
+    if (opened === undefined) return settle;
+    const look = () => revertStateOf(engine, item, opened, merge.mergeSha);
+    // Merged now when its checks have passed; else it stays open, and asked again it is the
+    // same pull request that merges.
+    switch (await look()) {
+      case "done":
+        return { state: "succeeded", effects: [revertEffect(item, opened, "done")] };
+      case "ready":
+        if (!mayRevert()) return { ...forbidden, effects: [revertEffect(item, opened, "failed")] };
+        return mergeRevert(engine, item, opened, "person", look);
+      default:
+        return {
+          state: "failed",
+          outcome: outcomeOf("precondition_failed"),
+          effects: [revertEffect(item, opened, "failed")],
+        };
+    }
   };
 
   const executors: Record<string, Executor> = {
@@ -1496,9 +1628,19 @@ export function createMergeAction(deps: MergeDeps = {}): {
     return facts.pull.state === "open" ? "not-done" : "unknown";
   };
 
-  /** A revert is done when its pull request merged; anything else is not known. */
+  /**
+   * A rule's rollback is what the log says became of the watch it is for. A person's revert is
+   * done when its pull request merged; anything else is not known.
+   */
   const reconcileRevert: Reconciler = async (receipt, { harnessDir }) => {
     if (harnessDir === undefined) return "unknown";
+    const [, kind, cmd] = receipt.target.split("/");
+    if (kind === "cmd" && cmd !== undefined) {
+      const log = readDelegationLog(harnessDir);
+      const lines = log.state === "present" ? log.lines : [];
+      if (!endedWatches(lines).has(cmd)) return "unknown";
+      return lines.some((l) => l.cmd === cmd && l.event === "rolled-back") ? "done" : "not-done";
+    }
     const done = receipt.effects?.find((e) => e.kind === "work.revert" && e.status === "done");
     return done !== undefined ? "done" : "unknown";
   };
@@ -1522,6 +1664,22 @@ async function reaskSpent(harnessDir: string, id: string, now: number): Promise<
     await reask(harnessDir, row, "re-asked", row.subject.revision, now);
   } catch {
     // The decision stays spent; the next base or head asks again.
+  }
+}
+
+/** Why a person's grant carries no merge now: see `standingOf`. */
+type Standing = "revoked" | "not-theirs" | "unknown";
+
+/** Why a merge on a person's grant is refused, in words for whoever asked for it. */
+function forbiddenWords(standing: Standing, needed: DecisionClass): string {
+  const isOwners = needed === "owner";
+  switch (standing) {
+    case "revoked":
+      return `whoever approved this may not decide it any more. It needs a new decision: ${isOwners ? "the owner" : "a maintainer or the owner"} of this harness can merge it again`;
+    case "not-theirs":
+      return `${isOwners ? "only the owner" : "a maintainer or the owner"} of this harness may merge this`;
+    default:
+      return "who may decide this can't be read now. Try again in a moment";
   }
 }
 
@@ -1563,6 +1721,37 @@ function isPersonGrant(row: ActionDecisionRow, now: number): boolean {
   return actionDecisionState(row, now) === "granted";
 }
 
+/** Until when Home carries out a person's grant by itself, once the host allows it (epoch ms). */
+const goesUntil = (row: ActionDecisionRow): number =>
+  Date.parse(row.decidedAt ?? "") + CHECKS_SETTLE_MS;
+
+/**
+ * Whether Home may carry out a person's grant by itself now: soon after it was given, and while
+ * the operator does not hold the harness back. What a person starts by hand asks neither.
+ */
+const mayGoByItself = (harnessDir: string, row: ActionDecisionRow, now: number): boolean =>
+  now < goesUntil(row) && !operatorHolds(harnessDir);
+
+/**
+ * Until when Home merges by itself what a person approved with this decision, while the approval
+ * is unspent and within its time; a time that is past says that only a person merges it now.
+ * `undefined` for any other decision.
+ *
+ * First consumers: `crewhaus work merge`, and Home's answer to a merge.
+ */
+export function mergesUntilOf(harnessDir: string, id: string, now: number): string | undefined {
+  const read = readActionDecisions(harnessDir);
+  const row = read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+  return row === undefined ? undefined : untilOf(row, now);
+}
+
+function untilOf(row: ActionDecisionRow, now: number): string | undefined {
+  const until = goesUntil(row);
+  return isPersonGrant(row, now) && Number.isFinite(until)
+    ? new Date(until).toISOString()
+    : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // The producer
 // ---------------------------------------------------------------------------
@@ -1579,14 +1768,17 @@ function mergeRequiredClass(harnessDir: string): DecisionClass {
   return shipDecisionClass(harnessDir);
 }
 
-/** Supersede a pending merge decision the code host already settled. */
+/**
+ * Supersede a merge decision the code host already settled: one that waits, or that a person
+ * granted and nothing carried out. A grant that is spent meanwhile stays spent.
+ */
 async function settleOnHost(
   harnessDir: string,
   row: ActionDecisionRow,
   reason: "merged-elsewhere" | "closed",
   now: number,
 ): Promise<boolean> {
-  const cas = await casAppend(decisionsLedger(harnessDir), row.id, "pending", {
+  const cas = await casAppend(decisionsLedger(harnessDir), row.id, row.state, {
     ...row,
     state: "superseded",
     supersededAt: new Date(now).toISOString(),
@@ -1633,6 +1825,24 @@ const foundUndone = (receipt: CommandReceipt): boolean =>
   receipt.state === "failed" &&
   (receipt.outcome === undefined || receipt.outcome.code === "interrupted");
 
+/** Whether a command is Home's own hand-over of a person's grant, under no rule. */
+const isHandOver = (receipt: CommandReceipt): boolean =>
+  receipt.actor === "sys:executor" && receipt.authority === undefined;
+
+/**
+ * Whether Home hands an unspent grant over again once its pull request is clean: the newest try
+ * met a host that would not make the merge yet or did not answer, or, when it was Home's own, a list
+ * of who may decide that could not be read. A try that was refused to whoever pressed Merge says
+ * nothing about the grant, so the one before it counts.
+ */
+const waitsForHost = (tries: readonly CommandReceipt[]): boolean => {
+  const last = tries.filter((r) => isHandOver(r) || r.outcome?.code !== "forbidden").at(-1);
+  return (
+    last?.state === "failed" &&
+    ["precondition_failed", "unavailable", "forbidden"].includes(last.outcome?.code ?? "")
+  );
+};
+
 /** Whether a hand-over came to nothing, asked while its grant is unspent: it goes again. */
 const goesAgain = (receipt: CommandReceipt, now: number): boolean =>
   keptGrant(receipt) ||
@@ -1659,8 +1869,12 @@ const madeNoMerge = (receipts: readonly CommandReceipt[], now: number): boolean 
  * Raise one merge decision per pull request this harness opened that may be merged, and
  * keep each one current: called at the end of Home's outcome sync. Only while the active
  * deployment's ceiling has a `merge` member naming the binding. A decision a person granted
- * from anywhere is handed to the executor once (`submit`), as `sys:executor` with no rule's
- * authority; the executor checks and consumes the grant.
+ * from anywhere is handed to the executor (`submit`), as `sys:executor` with no rule's
+ * authority; the executor checks and consumes the grant. While the host would not merge it yet,
+ * the grant is kept, and it is handed over again once the host calls the pull request clean at
+ * the revision that was granted, for {@link CHECKS_SETTLE_MS} after it was given; from then on a
+ * person merges it. While the operator holds the harness back, none is handed over, and each goes
+ * on once the harness is open again.
  */
 export async function raiseMergeDecisions(
   harnessDir: string,
@@ -1688,50 +1902,75 @@ export async function raiseMergeDecisions(
   }
   const engine = homeMergeEngine(harnessDir, deps);
   const outcomes = readOutcomes(harnessDir);
-  const receiptsOf = mergeReceiptsOf(harnessDir);
   // The items share one read of the records, and it is made again after anything that waited.
+  let receiptsOf = mergeReceiptsOf(harnessDir);
   let records = mergeRecordsOf(harnessDir);
   const waited = <T>(answer: Promise<T>): Promise<T> =>
     answer.finally(() => {
+      receiptsOf = mergeReceiptsOf(harnessDir);
       records = mergeRecordsOf(harnessDir);
     });
+  /**
+   * Whether a person's grant may be handed over: it still stands, as it was read for all of them
+   * and as it is now, and Home may carry it out by itself.
+   */
+  const stands = (row: ActionDecisionRow, target: string): boolean =>
+    isPersonGrant(row, now) &&
+    personGrantOf(harnessDir, target, now) !== undefined &&
+    mayGoByItself(harnessDir, row, now);
+  const handed = new Set<string>();
+  /**
+   * Hand a person's grant to the executor, once in a pass. Each hand-over has the next number as
+   * its key, whatever became of the ones before, so two passes at once make one.
+   */
+  const handOver = async (row: ActionDecisionRow, target: string): Promise<void> => {
+    if (deps.submit === undefined || handed.has(row.id)) return;
+    handed.add(row.id);
+    const made = receiptsOf(target).filter(isHandOver).length;
+    const answer = await waited(
+      deps.submit({
+        kind: "work.merge",
+        actor: "sys:executor",
+        target,
+        ledger: { harness: harnessDir },
+        via: "system",
+        idempotency: made === 0 ? `merge-${row.id}` : `merge-${row.id}-${made + 1}`,
+      }),
+    );
+    if (answer.ok && !answer.replayed) counts.submitted += 1;
+  };
   for (const wi of [...records.attempts().keys()]) {
     const ref = `${harnessId}/work/${wi}`;
     const item = mergeItemOf(harnessDir, ref, records);
     const mine = rowsOf.get(ref) ?? [];
     const pending = mine.filter((r) => actionDecisionState(r, now) === "pending");
+    /** End what still waits for a pull request that is over: a question, or a person's yes. */
+    const settle = async (reason: "merged-elsewhere" | "closed"): Promise<void> => {
+      for (const row of mine) {
+        if (!pending.includes(row) && !isPersonGrant(row, now)) continue;
+        if (await waited(settleOnHost(harnessDir, row, reason, now))) counts.superseded += 1;
+      }
+    };
     if (item === undefined || !ceiling.repositories.includes(item.binding.name)) continue;
-    // A person's grant goes to the executor once: the same idempotency key replays it. It waits
-    // here until it can be spent, and one that could not be spent after all goes again, also when its
-    // command could not say so: the spend is what one of them wins.
+    // A person's grant goes to the executor once. It waits here until it can be spent, and one
+    // that could not be spent after all goes again, also when its command could not say so: the
+    // spend is what one of them wins.
     if (deps.submit !== undefined) {
       for (const row of mine) {
         const target = `${harnessId}/decision/${row.id}`;
-        // As it was read for all of them, then as it is now.
-        if (!isPersonGrant(row, now) || personGrantOf(harnessDir, target, now) === undefined) {
-          continue;
-        }
+        if (!stands(row, target)) continue;
+        const tries = receiptsOf(target);
+        const last = [tries.filter(isHandOver).at(-1), tries.at(-1)];
+        const goes =
+          last[0] === undefined || last.some((r) => r !== undefined && goesAgain(r, now));
+        if (!goes) continue;
         if ((await moveRefusal(decisionsLedger(harnessDir), row.id)) !== undefined) break;
-        const kept = receiptsOf(target).filter((r) => goesAgain(r, now)).length;
-        const answer = await waited(
-          deps.submit({
-            kind: "work.merge",
-            actor: "sys:executor",
-            target,
-            ledger: { harness: harnessDir },
-            via: "system",
-            idempotency: kept === 0 ? `merge-${row.id}` : `merge-${row.id}-${kept + 1}`,
-          }),
-        );
-        if (answer.ok && !answer.replayed) counts.submitted += 1;
+        await handOver(row, target);
       }
     }
     const outcome = outcomes.get(wi);
     if (outcome?.pr === item.pr && outcome.state !== "open") {
-      for (const row of pending) {
-        const reason = outcome.state === "closed" ? "closed" : "merged-elsewhere";
-        if (await waited(settleOnHost(harnessDir, row, reason, now))) counts.superseded += 1;
-      }
+      await settle(outcome.state === "closed" ? "closed" : "merged-elsewhere");
       continue;
     }
     const { attempt } = item;
@@ -1746,14 +1985,21 @@ export async function raiseMergeDecisions(
     if (isProblem(facts)) continue;
     const { pull } = facts;
     if (pull.merged || pull.state !== "open") {
-      for (const row of pending) {
-        const reason = pull.merged ? "merged-elsewhere" : "closed";
-        if (await waited(settleOnHost(harnessDir, row, reason, now))) counts.superseded += 1;
-      }
+      await settle(pull.merged ? "merged-elsewhere" : "closed");
       continue;
     }
     // Ready for review, at the head this harness published and judged.
     if (pull.draft || pull.headSha !== item.published) continue;
+    // A grant the host would not merge at first: it goes again now that the pull request is clean.
+    if (deps.submit !== undefined && pull.mergeableState === "clean") {
+      for (const row of mine) {
+        const target = `${harnessId}/decision/${row.id}`;
+        if (row.subject.revision !== facts.revision || !stands(row, target)) continue;
+        if (!waitsForHost(receiptsOf(target))) continue;
+        if ((await moveRefusal(decisionsLedger(harnessDir), row.id)) !== undefined) break;
+        await handOver(row, target);
+      }
+    }
     const current = pending.find((r) => r.subject.revision === facts.revision);
     if (current !== undefined) continue;
     const stale = pending.at(-1);
@@ -1774,12 +2020,12 @@ export async function raiseMergeDecisions(
       if (asked !== undefined) counts.raised += 1;
       continue;
     }
-    // In flight or already decided for this revision: nothing new.
+    // In flight or already decided for this revision: nothing new. A grant past its time is over.
     if (
       mine.some(
         (r) =>
           r.subject.revision === facts.revision &&
-          (r.state === "granted" || r.state === "consumed" || r.state === "denied"),
+          ["granted", "consumed", "denied"].includes(actionDecisionState(r, now)),
       )
     ) {
       continue;
@@ -1812,19 +2058,23 @@ export type WorkMergeFacts = {
   readonly by?: "rule" | "person";
   readonly method?: string;
   readonly mergeSha?: string;
-  readonly watch?: "open" | "kept" | "rolled-back" | "rollback-failed";
+  readonly watch?: "open" | "kept" | "rolling-back" | "rolled-back" | "rollback-failed";
   readonly watchUntil?: string;
   readonly revertPr?: number;
   /** Why a rule did not merge it yet. */
   readonly notMerged?: WorkNotMerged;
   readonly decision?: string;
+  /** A person approved it: until when Home merges it by itself, once the code host allows it. */
+  readonly mergesUntil?: string;
   /** The branch the pull request merges into. */
   readonly base?: string;
 };
 
 /**
- * A work item's merge as the Work card shows it: ready (a merge decision waits), merged (by
- * a rule or a person, with the watch's state), reverted, or a revert that could not merge.
+ * A work item's merge as the Work card shows it: ready (a merge decision waits, for a person or
+ * for the code host), merged (by a rule or a person, with the watch's state), reverted, or a
+ * revert that could not merge. A merge names a revert only when that merged, or while a rule's
+ * waits for its checks.
  * `undefined` when the item has no merge to speak of. Reads records only.
  */
 export function mergeViewOf(
@@ -1881,7 +2131,13 @@ function mergeFactsOf(
     );
     const ended = closed?.event ?? rollback?.event;
     const mergeSha = mergeShaOf(harnessDir, cmd, wi);
-    const revert = revertPrOf(harnessDir, harnessId, wi);
+    const opened = pendingRollbackOf(lines, cmd)?.pr;
+    const rolling = opened !== undefined && !endedWatches(lines).has(cmd);
+    const isReverted = ended === "rolled-back" || ended === "rollback-failed";
+    const revert =
+      rolling || isReverted
+        ? (opened ?? revertPrOf(harnessDir, harnessId, wi))
+        : revertPrOf(harnessDir, harnessId, wi, "done");
     return {
       state:
         ended === "rolled-back"
@@ -1899,8 +2155,12 @@ function mergeFactsOf(
             ? "rolled-back"
             : ended === "rollback-failed"
               ? "rollback-failed"
-              : "open",
-      ...(typeof until === "string" && ended === undefined ? { watchUntil: until } : {}),
+              : rolling
+                ? "rolling-back"
+                : "open",
+      ...(typeof until === "string" && ended === undefined && !rolling
+        ? { watchUntil: until }
+        : {}),
       ...(revert !== undefined ? { revertPr: revert } : {}),
       ...(acted.decision !== undefined ? { decision: acted.decision } : {}),
     };
@@ -1914,7 +2174,7 @@ function mergeFactsOf(
     outcome?.state !== "reverted" &&
     !(outcome?.state === "merged" && outcome.mergeSha !== byPerson)
   ) {
-    const revert = revertPrOf(harnessDir, harnessId, wi);
+    const revert = revertPrOf(harnessDir, harnessId, wi, "done");
     return {
       state: "merged",
       by: "person",
@@ -1924,16 +2184,31 @@ function mergeFactsOf(
     };
   }
   if (outcome?.state === "merged" || outcome?.state === "reverted") {
-    const revert = revertPrOf(harnessDir, harnessId, wi);
+    const isReverted = outcome.state === "reverted";
+    const revert = revertPrOf(harnessDir, harnessId, wi, isReverted ? undefined : "done");
     return {
-      state: outcome.state === "reverted" ? "reverted" : "merged",
+      state: isReverted ? "reverted" : "merged",
       ...(consumed !== undefined ? { by: "person" as const } : {}),
       ...(outcome.mergeSha !== undefined ? { mergeSha: outcome.mergeSha } : {}),
       ...(revert !== undefined ? { revertPr: revert } : {}),
     };
   }
+  // Closed on the code host without a merge: there is nothing to be ready for.
+  if (outcome?.state === "closed" && (item === undefined || outcome.pr === item.pr)) {
+    return undefined;
+  }
   const pending = rows.filter((r) => actionDecisionState(r, now) === "pending").at(-1);
-  if (pending === undefined) return undefined;
+  if (pending === undefined) {
+    // Granted by a person, and waiting for the code host: ready, with nothing left to decide.
+    const granted = rows.filter((r) => isPersonGrant(r, now)).at(-1);
+    if (granted === undefined) return undefined;
+    const mergesUntil = untilOf(granted, now);
+    return {
+      state: "ready",
+      decision: granted.id,
+      ...(mergesUntil !== undefined ? { mergesUntil } : {}),
+    };
+  }
   const passed =
     item !== undefined &&
     ceiling !== undefined &&
@@ -1967,8 +2242,16 @@ function mergedByReceipt(
   return undefined;
 }
 
-/** The revert pull request a revert of this item opened, from its receipt's effect. */
-function revertPrOf(harnessDir: string, harnessId: string, wi: string): number | undefined {
+/**
+ * The revert pull request a revert of this item opened, from its receipt's effect; with
+ * `status`, only one whose effect says so.
+ */
+function revertPrOf(
+  harnessDir: string,
+  harnessId: string,
+  wi: string,
+  status?: "done",
+): number | undefined {
   const ref = `${harnessId}/work/${wi}`;
   let found: number | undefined;
   const fold = foldStanding(commandsLedgerOf(harnessDir));
@@ -1976,8 +2259,14 @@ function revertPrOf(harnessDir: string, harnessId: string, wi: string): number |
   for (const { record } of fold.objects.values()) {
     if (record["kind"] !== "work.revert") continue;
     const effects = Array.isArray(record["effects"]) ? record["effects"] : [];
-    for (const e of effects as { kind?: unknown; ref?: unknown; observed?: unknown }[]) {
+    for (const e of effects as {
+      kind?: unknown;
+      ref?: unknown;
+      status?: unknown;
+      observed?: unknown;
+    }[]) {
       if (e.kind !== "work.revert" || e.ref !== ref) continue;
+      if (status !== undefined && e.status !== status) continue;
       const pr = Number(e.observed);
       if (Number.isSafeInteger(pr) && pr > 0) found = pr;
     }

@@ -1389,8 +1389,9 @@ export async function finishFromMark(
     // A harness with none of the person's conversations holds no digest of them: its keys
     // stay, and so does every join made under them.
     if (reach.sessions.length > 0) {
-      // A digest made under either key before now joins nothing made after. A session folder
-      // that is not there at all holds no key.
+      // A digest made under either key before now joins nothing made after; only a local person's
+      // vote on a protected deployment has a key of its own, which stays. A session folder that is
+      // not there at all holds no key.
       for (const rotated of [
         await rotateDigestKey(dir),
         nothingAt(sessionRoot)

@@ -94,6 +94,7 @@ import {
   decisionsLedger,
   delegationRuleOf,
   delegationsLedger,
+  endedWatches,
   ensureDigestKey,
   foldStanding,
   intakeVerdict,
@@ -102,6 +103,7 @@ import {
   logComplete,
   openActionDecisionLocked,
   openClaims,
+  pauseOfEnd,
   proposalState,
   readActionDecisions,
   readDelegationLog,
@@ -111,12 +113,14 @@ import {
   readPage,
   readProposals,
   refreshOperatorRecord,
+  rollbackPauseOf,
   ruleUses,
   withDelegationLog,
   withLedgerLock,
   withLedgerLockOrRefusal,
   writeOwedMoves,
 } from "@crewhaus/control-records";
+import type { SafeFsFailure } from "@crewhaus/tool-safety/fs";
 import { shipDecisionPolicy } from "./agreement";
 import { type Commands, type SettleAnswer, receiptOf } from "./commands";
 import type { DecisionActor, Decisions } from "./decisions";
@@ -128,7 +132,9 @@ import type {
   DelegationAuditRecord,
   Executor,
   ExecutorContext,
+  PendingRollback,
   RetireRevoker,
+  RollbackState,
   Settlement,
 } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
@@ -595,7 +601,13 @@ type OpenActionDecisionPolicy = NonNullable<
 export async function reask(
   harnessDir: string,
   row: ActionDecisionRow,
-  reason: "rule-revoked" | "revision-changed" | "paused" | "re-asked" | "budget",
+  reason:
+    | "rule-revoked"
+    | "revision-changed"
+    | "paused"
+    | "re-asked"
+    | "budget"
+    | "decider-revoked",
   revision: string | undefined,
   now: number,
 ): Promise<string | undefined> {
@@ -645,6 +657,22 @@ export async function reask(
   }
 }
 
+/**
+ * Whether a rule spent a grant on this subject at this revision and the action did not
+ * happen: a person decides it from there, until the subject has another revision.
+ */
+const triedBefore = (
+  lines: readonly DelegationLogLine[],
+  subject: ActionDecisionRow["subject"],
+): boolean =>
+  lines.some(
+    (line) =>
+      line.event === "refused" &&
+      line.reason === "effect-failed" &&
+      line.subject?.ref === subject.ref &&
+      line.subject.revision === subject.revision,
+  );
+
 /** Whether two decisions are about the same thing at the same revision. */
 const sameQuestion = (a: ActionDecisionRow, b: ActionDecisionRow): boolean =>
   a.kind === b.kind && a.subject.ref === b.subject.ref && a.subject.revision === b.subject.revision;
@@ -679,12 +707,25 @@ function budgetOnly(operator: ReturnType<typeof intakeVerdict>): boolean {
 }
 
 /**
+ * Whether the operator holds a harness's work back now, read uncached: paused, disabled, or a
+ * record that can't be read. A stop of the budget alone is none.
+ *
+ * First consumer: the merges a person approved, which Home carries out later on its own.
+ */
+export function operatorHolds(harnessDir: string): boolean {
+  const operator = intakeVerdict(harnessDir, { read: refreshOperatorRecord });
+  return operator.state !== "open" && !budgetOnly(operator);
+}
+
+/**
  * The code every delegated action's executor runs first, around the action's own effect.
  * It reads the subject's current revision on its host first. Then, holding the
  * application log's lock over the log read whole, it reads the rule, the decision, the
  * active deployment, the operator record and the approver list, uncached, checks the
  * grant with `verifyDecision`'s delegated branch, the use cap and the one-at-a-time
- * condition, every claimed use counted (`claimedLog`), and writes its own `decided` line
+ * condition, every claimed use counted (`claimedLog`), that no rollback which pauses the
+ * rule began, and that no rule tried this subject
+ * at this revision and did not get it done, and writes its own `decided` line
  * as the claim in the same step: two effects at once never both pass a cap of one, and a
  * revoke, a pause or a change to the rule that lands before the claim wins. Any failure
  * leaves the grant unspent: it is logged `refused`, superseded where a person must now
@@ -698,7 +739,7 @@ function budgetOnly(operator: ReturnType<typeof intakeVerdict>): boolean {
  * First consumers: the areas that register a delegated action.
  */
 export function delegatedExecutor(
-  action: Pick<DelegatedAction, "currentRevision" | "oneAtATime">,
+  action: Pick<DelegatedAction, "currentRevision" | "oneAtATime" | "rollbackKind">,
   run: (ctx: ExecutorContext, decision: ActionDecisionRow) => Promise<Settlement>,
 ): Executor {
   return async (ctx) => {
@@ -847,13 +888,17 @@ export function delegatedExecutor(
       );
       const view = claimedLog(lines);
       const state = effectiveRuleState(rule, now, ruleUses(view, rule.id));
+      const stands =
+        bound &&
+        !owesPause(rule, rollbackPauseOf(lines, rule.id)?.since) &&
+        !owesPause(rule, rollbackGivenAt(harnessDir, lines, rule.id, action.rollbackKind));
       const verdict = verifyDecision({
         decision: recordViewOf(row),
         consumer: { runId: "", resumeScope: "" },
         approvers: { state: "absent" },
         now,
         delegation: {
-          ruleState: bound ? state : { state: "suspended", revision: state.revision },
+          ruleState: stands ? state : { state: "suspended", revision: state.revision },
           ownerHolds: holdsNow,
           subjectRevision,
         },
@@ -872,15 +917,17 @@ export function delegatedExecutor(
             : { supersede: "paused", reason: "paused" }
           : !verdict.ok
             ? verdict.reason === "decider-not-authorized" &&
-              bound &&
+              stands &&
               holdsNow === true &&
               state.state === "exhausted"
               ? // The rule stands and its uses are spent: a person decides this one.
                 { supersede: "re-asked", reason: "uses-exhausted" }
               : effectRefusal(verdict)
-            : !alone
-              ? { supersede: "re-asked", reason: "one-at-a-time" }
-              : undefined;
+            : triedBefore(lines, row.subject)
+              ? { supersede: "re-asked", reason: "already-tried" }
+              : !alone
+                ? { supersede: "re-asked", reason: "one-at-a-time" }
+                : undefined;
       return { ...(why !== undefined ? { why } : {}), row };
     });
     if (!claim.ok || claim.held === true || !claim.landed) {
@@ -971,15 +1018,99 @@ export function delegatedExecutor(
 }
 
 /**
+ * Whether a rule is on although a rollback that began at `since` (epoch ms) pauses it: nobody
+ * wrote the rule after that. A later row is its owner's word, and stands.
+ */
+const owesPause = (rule: DelegationRuleRow, since: number | undefined): boolean =>
+  since !== undefined && isLive(rule.state) && Date.parse(rule.at) <= since;
+
+/**
+ * When a rule's action was last given to be rolled back (epoch ms) while the log says neither that
+ * the rollback is under way nor how it ended: its process stopped, or that could not be written
+ * down. `undefined` when there is none; always, while the commands can't be read. They are read only
+ * for a watch that is open.
+ */
+function rollbackGivenAt(
+  harnessDir: string,
+  lines: readonly DelegationLogLine[],
+  rule: string,
+  rollbackKind: string,
+): number | undefined {
+  const open = new Set(
+    openWatches(lines)
+      .filter(({ line }) => line.rule === rule)
+      .map(({ line }) => line.cmd as string)
+      .filter((cmd) => pendingRollbackOf(lines, cmd) === undefined),
+  );
+  if (open.size === 0) return undefined;
+  const fold = foldStanding(commandsLedgerOf(harnessDir));
+  if (!fold.ok) return Number.POSITIVE_INFINITY;
+  let newest: number | undefined;
+  for (const { record } of fold.objects.values()) {
+    if (record["kind"] !== rollbackKind) continue;
+    const { target, acceptedAt } = receiptOf(record);
+    const cmd = commandOfTarget(target);
+    const at = Date.parse(acceptedAt);
+    if (cmd === undefined || !open.has(cmd) || !Number.isFinite(at)) continue;
+    newest = Math.max(newest ?? at, at);
+  }
+  return newest;
+}
+
+const COMMIT_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * The rollback under way that the log holds for a command, with when it was written down. A
+ * line that does not name one whole counts as none.
+ *
+ * First consumers: the apply pass, and the work item's merge as a reader sees it.
+ */
+export function pendingRollbackOf(
+  lines: readonly DelegationLogLine[],
+  cmd: string,
+): (PendingRollback & { readonly at: number }) | undefined {
+  for (const line of lines) {
+    if (line.event !== "rollback-pending" || line.cmd !== cmd) continue;
+    const { pr, headSha, until: text } = line.watch ?? {};
+    const until = typeof text === "string" ? Date.parse(text) : Number.NaN;
+    if (!Number.isSafeInteger(pr) || (pr as number) < 1) continue;
+    if (typeof headSha !== "string" || !COMMIT_RE.test(headSha)) continue;
+    if (!Number.isFinite(until)) continue;
+    return { pr: pr as number, headSha, until, at: Date.parse(line.at) };
+  }
+  return undefined;
+}
+
+/** What the claim of a rollback's last step answers. */
+export type RollbackClaim = "claimed" | "over" | "unwritten";
+
+/** Whether the last step of a command's rollback is claimed: it goes to its end from there. */
+const isMerging = (lines: readonly DelegationLogLine[], cmd: string): boolean =>
+  lines.some((line) => line.event === "rollback-merging" && line.cmd === cmd);
+
+/**
  * The code every delegated rollback's executor runs first: a rollback undoes only what a
  * rule did, so the action its target names must have acted under the same rule and
  * revision the receipt's authority names. It does not ask whether the rule still applies:
- * a rollback restores a state already accepted, and outlives a pause or a revoke.
+ * a rollback restores a state already accepted, and outlives a pause or a revoke. A watch
+ * that is over is rolled back by nobody: a member may have kept the change meanwhile.
+ *
+ * `run` is handed the rollback under way, when the log holds one, and answers one it started:
+ * that is written down here, once for each action, before the command settles. Right before the
+ * step that can't be taken back it asks `claim`, which looks for the end of the watch and writes
+ * the claim down in one step under the log's lock: `over` and `unwritten` take no such step.
+ * From the claim on, nobody keeps the change ({@link Delegations.keepWatch}), and the rollback
+ * goes to its end.
  *
  * First consumers: the areas that register a delegated action.
  */
 export function delegatedRollbackExecutor(
-  run: (ctx: ExecutorContext, acted: DelegationLogLine) => Promise<Settlement>,
+  run: (
+    ctx: ExecutorContext,
+    acted: DelegationLogLine,
+    pending: PendingRollback | undefined,
+    claim: () => Promise<RollbackClaim>,
+  ) => Promise<Settlement & { readonly started?: PendingRollback }>,
 ): Executor {
   return async (ctx) => {
     const { receipt, harnessDir } = ctx;
@@ -992,16 +1123,69 @@ export function delegatedRollbackExecutor(
     ) {
       return { state: "rejected", outcome: outcomeOf("forbidden") };
     }
-    const line = wholeLog(harnessDir).find(
+    const read = readDelegationLog(harnessDir);
+    const lines = read.state === "present" ? read.lines : [];
+    const line = lines.find(
       (l) =>
         l.event === "acted" &&
         l.cmd === acted &&
         l.rule === authority.rule &&
         l.revision === authority.revision,
     );
-    if (line === undefined) return { state: "rejected", outcome: outcomeOf("not_found") };
+    if (line === undefined) {
+      // What it would undo may be in the part of the log that can't be read. The rest of that part
+      // stops nothing here: `claim` takes no last step while any of it is missing.
+      const isWhole = read.state !== "present" || logComplete(read.anomalies);
+      return isWhole
+        ? { state: "rejected", outcome: outcomeOf("not_found") }
+        : { state: "unknown", outcome: outcomeOf("unavailable") };
+    }
+    if (endedWatches(lines).has(acted)) {
+      return { state: "rejected", outcome: outcomeOf("conflict") };
+    }
+    /** A line of this rollback's own, about the action it undoes. */
+    const lineOf = (event: DelegationLogLine["event"]): DelegationLogLine => ({
+      v: 1,
+      at: iso(ctx.now()),
+      event,
+      rule: line.rule,
+      revision: line.revision,
+      ...(line.decision !== undefined ? { decision: line.decision } : {}),
+      ...(line.subject !== undefined ? { subject: line.subject } : {}),
+      cmd: acted,
+    });
+    const claim = async (): Promise<RollbackClaim> => {
+      try {
+        const answer = await withDelegationLog(
+          harnessDir,
+          ({ lines: now, append, complete }): RollbackClaim => {
+            if (endedWatches(now).has(acted)) return "over";
+            // A log that can't be read whole may hide that a member kept the change.
+            if (!complete) return "unwritten";
+            // An earlier try whose answer is not known claimed it already.
+            if (isMerging(now, acted)) return "claimed";
+            return append(lineOf("rollback-merging")).ok ? "claimed" : "unwritten";
+          },
+        );
+        return typeof answer === "string" ? answer : "unwritten";
+      } catch {
+        return "unwritten";
+      }
+    };
     try {
-      return await run(ctx, line);
+      const { started, ...settle } = await run(ctx, line, pendingRollbackOf(lines, acted), claim);
+      if (started !== undefined) {
+        const { pr, headSha, until } = started;
+        await withDelegationLog(harnessDir, ({ lines: now, append }) => {
+          if (pendingRollbackOf(now, acted) !== undefined || endedWatches(now).has(acted)) return;
+          append({
+            ...lineOf("rollback-pending"),
+            reason: "regression",
+            watch: { pr, headSha, until: iso(until) },
+          });
+        });
+      }
+      return settle;
     } catch {
       return { state: "unknown", outcome: outcomeOf("internal") };
     }
@@ -1047,6 +1231,10 @@ const notFiled = (why: string): string =>
 /** Why a new rule was not turned on: the yes to a request for it may be given already. */
 const notOn = (why: string): string =>
   `the rule is not on yet, since it can't be written down now: ${why}. Turn it on again.`;
+
+/** Why a member's keep was not taken. */
+const notKept = (why: string): string =>
+  `this can't be written down now, so nothing was changed: ${why}`;
 
 const NONE_UNREAD: ReadonlyMap<string, string> = new Map();
 
@@ -1545,9 +1733,10 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
    * Settle each claim the executor could not finish: a `decided` line no line of its own
    * command settled, and an `outcome-unknown` one, for any registered action. Its receipt
    * says how the effect ended: `succeeded` writes `acted`, `failed` or `rejected` writes
-   * `refused` (`effect-failed`), each with the claim's own command, under the log's lock.
-   * A receipt still running, accepted or unknown leaves the claim counted, unless its decision
-   * ended unspent: the effect runs only after the spend, so nothing was done (`not-dispatched`).
+   * `refused`, each with the claim's own command, under the log's lock. A refusal says whether
+   * the grant was spent on it (`effect-failed`) or not: the effect runs only after the spend, so
+   * nothing was tried then (`not-dispatched`). A receipt still running, accepted or unknown
+   * leaves the claim counted, unless its decision ended unspent.
    */
   const settleOpenClaims = async (dir: string, lines: DelegationLogLine[]): Promise<void> => {
     const served = new Set(deps.actions.map((a) => a.executeKind));
@@ -1558,6 +1747,11 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         .filter((row) => row.state !== "granted" && row.state !== "consumed")
         .map((row) => row.id),
     );
+    /** Whether a grant was spent; one whose newest move can't be read counts as spent. */
+    const isSpentNow = (id: string): boolean =>
+      decisions?.state !== "present" ||
+      decisions.unread?.has(id) === true ||
+      decisions.rows.find((row) => row.id === id)?.state === "consumed";
     for (const [decision, claim] of open) {
       if (claim.cmd === undefined) continue;
       const receipt = readReceipt(dir, claim.cmd);
@@ -1585,7 +1779,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
             cmd: claim.cmd,
             ...(claimed.appliedBy !== undefined ? { appliedBy: claimed.appliedBy } : {}),
             ...(ended === "refused"
-              ? { reason: unspent.has(decision) ? "not-dispatched" : "effect-failed" }
+              ? { reason: isSpentNow(decision) ? "effect-failed" : "not-dispatched" }
               : {}),
           });
         });
@@ -1695,6 +1889,185 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       }
     };
 
+    /**
+     * Pause a rule for a rollback, unless its owner wrote it after `since`: `paused` when this
+     * did it, `off` when there is nothing to pause, and `owed` while the rule is still on and
+     * its pause can't be written down.
+     */
+    const pauseFor = async (
+      id: string,
+      reason: SuspendReason,
+      since = Number.POSITIVE_INFINITY,
+    ): Promise<"paused" | "off" | "owed"> => {
+      const isDue = (current: DelegationRuleRow): boolean => owesPause(current, since);
+      const latest = rules.get(id);
+      if (latest === undefined || !isDue(latest)) return "off";
+      if (await move(latest, "suspended", reason, isDue)) {
+        counts.suspended += 1;
+        return "paused";
+      }
+      return isDue(rules.get(id) ?? latest) ? "owed" : "off";
+    };
+
+    type Watching = {
+      readonly row: DelegationRuleRow;
+      readonly served: DelegatedAction;
+      readonly watch: Watch;
+      readonly base: {
+        readonly rule: string;
+        readonly revision: number;
+        readonly cmd: string;
+        readonly decision?: string;
+        readonly subject?: DelegationLogLine["subject"];
+      };
+    };
+    let isWhole = plan.complete;
+    const reread = (): void => {
+      const read = readDelegationLog(dir);
+      if (read.state !== "present") return;
+      lines.splice(0, lines.length, ...read.lines);
+      isWhole = logComplete(read.anomalies);
+    };
+    /** Whether what a rollback would undo is in a part of the log that can't be read now. */
+    const isHidden = ({ base }: Watching): boolean =>
+      !isWhole &&
+      !(
+        lines.some((line) => line.event === "acted" && line.cmd === base.cmd) &&
+        lines.some((line) => line.event === "planned" && line.decision === base.decision)
+      );
+    /** Hand an action's rollback to its executor, and read what the log says then. */
+    const submitRollback = async ({ row, served, base }: Watching) => {
+      const submitted = await deps.commands.submit({
+        kind: served.rollbackKind,
+        actor: "sys:executor",
+        target: `${harness.id}/cmd/${base.cmd}`,
+        ledger: { harness: dir },
+        via: "system",
+        authority: {
+          kind: "delegation",
+          rule: row.id,
+          revision: base.revision,
+          clause: "rollback",
+        },
+      });
+      reread();
+      return submitted;
+    };
+    const auditRollback = ({ row, base }: Watching, cmd: string, outcome: SuspendReason) =>
+      auditDelegation(deps.audit, dir, {
+        event: "rollback",
+        rule: row.id,
+        revision: base.revision,
+        ...(base.decision !== undefined ? { decision: base.decision } : {}),
+        cmd,
+        actor: "sys:executor",
+        outcome,
+      });
+    /**
+     * End a watch with how its rollback ended. First its rule is paused, then the end is written
+     * down, in one step with a look at the log: a watch that is over by then, since a member kept
+     * the change, stays as it ended. While either can't be written nothing is closed or counted,
+     * and the next pass comes back to it.
+     */
+    const endRollback = async (
+      watching: Watching,
+      event: "rolled-back" | "rollback-failed",
+      cmd: string,
+    ): Promise<void> => {
+      const { row, base } = watching;
+      if (endedWatches(lines).has(base.cmd)) return;
+      const paused = await pauseFor(row.id, event, pendingRollbackOf(lines, base.cmd)?.at);
+      if (paused === "owed") return;
+      const line: DelegationLogLine = {
+        v: 1,
+        at: iso(deps.now()),
+        ...base,
+        event,
+        reason: "regression",
+      };
+      let isWritten = false;
+      try {
+        await withDelegationLog(dir, ({ lines: now, append }) => {
+          if (!endedWatches(now).has(base.cmd)) isWritten = append(line).ok;
+        });
+      } catch {
+        // Not closed: read again by the next pass.
+      }
+      reread();
+      if (isWritten) {
+        await auditRollback(watching, cmd, event);
+        if (event === "rolled-back") counts.rolledBack += 1;
+        else counts.rollbackFailed += 1;
+        return;
+      }
+      const other = pauseOfEnd(lines, base.cmd);
+      if (paused !== "paused" || other === undefined || other === event) return;
+      // It ended another way meanwhile: its pause says that one.
+      const isMine = (rule: DelegationRuleRow): boolean =>
+        rule.state === "suspended" && rule.reason === event;
+      await move(rules.get(row.id) ?? row, "suspended", other, isMine);
+    };
+    /**
+     * One look at a rollback under way. Its rule is paused first, unless its owner resumed it
+     * since; then the rollback is finished when it is ready, and ended when it is done, failed,
+     * or not settled by its time. Finishing it does not wait for the pause.
+     */
+    const followRollback = async (watching: Watching): Promise<void> => {
+      const { row, served, watch, base } = watching;
+      const pending = pendingRollbackOf(lines, base.cmd);
+      if (pending === undefined) return;
+      await pauseFor(row.id, "rollback-pending", pending.at);
+      const look = async (): Promise<RollbackState> => {
+        if (isHidden(watching)) return "wait";
+        try {
+          return (
+            (await served.rollbackState?.(
+              watch,
+              pending,
+              ctxOf(dir, deps.now(), deps.hangarRoot),
+            )) ?? "wait"
+          );
+        } catch {
+          return "wait";
+        }
+      };
+      let said = await look();
+      let cmd = base.cmd;
+      if (said === "ready") {
+        const submitted = await submitRollback(watching);
+        if (submitted.ok) cmd = submitted.receipt.id;
+        const state = submitted.ok ? submitted.receipt.state : "unknown";
+        if (state === "succeeded") said = "done";
+        else if (state === "failed" || state === "rejected") said = "failed";
+        // Whether it merged is not known: read again by the next pass, or now when its time is up.
+        else if (deps.now() < pending.until) return;
+        else said = (await look()) === "done" ? "done" : "failed";
+      }
+      if (said === "wait" && deps.now() < pending.until) return;
+      await endRollback(watching, said === "done" ? "rolled-back" : "rollback-failed", cmd);
+    };
+    /**
+     * Start an action's rollback, and follow it when it does not end in the same step. While what it
+     * would undo can't be read it waits, for as long as the action is watched.
+     */
+    const rollBack = async (watching: Watching): Promise<void> => {
+      const { served, watch, base } = watching;
+      if (isHidden(watching) && deps.now() < Date.parse(watch.until)) return;
+      const submitted = await submitRollback(watching);
+      const cmd = submitted.ok ? submitted.receipt.id : base.cmd;
+      if (
+        served.rollbackState !== undefined &&
+        pendingRollbackOf(lines, base.cmd) !== undefined &&
+        !endedWatches(lines).has(base.cmd)
+      ) {
+        await auditRollback(watching, cmd, "rollback-pending");
+        await followRollback(watching);
+        return;
+      }
+      const done = submitted.ok && submitted.receipt.state === "succeeded";
+      await endRollback(watching, done ? "rolled-back" : "rollback-failed", cmd);
+    };
+
     // Ends a clock or a cap reached, once.
     for (const rule of [...rules.values()]) {
       const state = effectiveRuleState(rule, now, ruleUses(lines, rule.id));
@@ -1706,6 +2079,19 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         };
         if (await move(rule, ended, undefined, holds)) counts.ended += 1;
       }
+    }
+
+    // A rule whose rollback began is paused before any decision is looked at. One that is still
+    // on and can't be paused now decides nothing; its rollback is followed all the same.
+    const held = new Set<string>();
+    for (const id of [...rules.keys()]) {
+      const due = rollbackPauseOf(lines, id);
+      if (due !== undefined && (await pauseFor(id, due.reason, due.since)) === "owed") held.add(id);
+      // One that was given and left no line is closed below, where its rule is paused.
+      const rule = rules.get(id);
+      const kind = deps.actions.find((a) => a.action === rule?.action)?.rollbackKind;
+      if (rule === undefined || kind === undefined || !isLive(rule.state)) continue;
+      if (owesPause(rule, rollbackGivenAt(dir, lines, id, kind))) held.add(id);
     }
 
     // Owner authority, the policy and the ceiling, re-read every pass.
@@ -1775,6 +2161,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         .filter(
           (rule) =>
             rule.action === served.action &&
+            !held.has(rule.id) &&
             effectiveRuleState(rule, now, ruleUses(view, rule.id)).state === "active",
         )
         .sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -1802,6 +2189,21 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         subject: decision.subject,
         appliedBy,
       };
+      if (triedBefore(lines, decision.subject)) {
+        const { revision: boundTo } = decision.subject;
+        const [at, evidence] = [iso(now), [] as string[]];
+        const host = { gate: "host", outcome: "fail", boundTo, evidence, at, freshUntil: at };
+        const line = {
+          ...base,
+          event: "not-applied",
+          reason: "already-tried",
+          // Said as the gate that keeps it waiting, for whoever decides it.
+          ...(served.requiredGates.includes("host") ? { gates: [host] } : {}),
+        } as const;
+        if (!repeats(lines, line)) await log(line);
+        counts.notApplied += 1;
+        continue;
+      }
       let oneAtATime = false;
       try {
         oneAtATime = served.oneAtATime(view, decision.subject) === true;
@@ -1965,10 +2367,7 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
     }
 
     // Watches: open each action's, read its signals, keep or roll back.
-    const readNow = readDelegationLog(dir);
-    if (readNow.state === "present") {
-      lines.splice(0, lines.length, ...readNow.lines);
-    }
+    reread();
     for (const acted of unstarted(lines)) {
       const row = rules.get(acted.rule);
       const served =
@@ -2001,15 +2400,6 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const served =
         row === undefined ? undefined : deps.actions.find((a) => a.action === row.action);
       if (row === undefined || served === undefined || open.watch === undefined) continue;
-      let reading: "regression" | "healthy" | "unknown";
-      try {
-        reading = await served.signals(
-          { ...open.watch, action: row.action },
-          ctxOf(dir, deps.now(), deps.hangarRoot),
-        );
-      } catch {
-        reading = "unknown";
-      }
       const base = {
         rule: open.line.rule,
         revision: open.line.revision,
@@ -2017,40 +2407,21 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         ...(open.line.decision !== undefined ? { decision: open.line.decision } : {}),
         ...(open.line.subject !== undefined ? { subject: open.line.subject } : {}),
       };
+      const watching = { row, served, watch: { ...open.watch, action: row.action }, base };
+      // A rollback under way is followed to its end: what the action's own signals say now
+      // changes nothing about it.
+      if (served.rollbackState !== undefined && pendingRollbackOf(lines, base.cmd) !== undefined) {
+        await followRollback(watching);
+        continue;
+      }
+      let reading: "regression" | "healthy" | "unknown";
+      try {
+        reading = await served.signals(watching.watch, ctxOf(dir, deps.now(), deps.hangarRoot));
+      } catch {
+        reading = "unknown";
+      }
       if (reading === "regression") {
-        const submitted = await deps.commands.submit({
-          kind: served.rollbackKind,
-          actor: "sys:executor",
-          target: `${harness.id}/cmd/${open.watch.cmd}`,
-          ledger: { harness: dir },
-          via: "system",
-          authority: {
-            kind: "delegation",
-            rule: row.id,
-            revision: open.line.revision,
-            clause: "rollback",
-          },
-        });
-        const done = submitted.ok && submitted.receipt.state === "succeeded";
-        // Attempted once: a closed watch is never read again.
-        await log({
-          ...base,
-          event: done ? "rolled-back" : "rollback-failed",
-          reason: "regression",
-        });
-        await auditDelegation(deps.audit, dir, {
-          event: "rollback",
-          rule: row.id,
-          revision: open.line.revision,
-          ...(open.line.decision !== undefined ? { decision: open.line.decision } : {}),
-          cmd: submitted.ok ? submitted.receipt.id : open.watch.cmd,
-          actor: "sys:executor",
-          outcome: done ? "rolled-back" : "rollback-failed",
-        });
-        if (done) counts.rolledBack += 1;
-        else counts.rollbackFailed += 1;
-        const latest = rules.get(row.id) ?? row;
-        await suspend(latest, done ? "rolled-back" : "rollback-failed");
+        await rollBack(watching);
         continue;
       }
       if (deps.now() >= Date.parse(open.watch.until)) {
@@ -2061,6 +2432,20 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
         });
         counts.kept += 1;
       }
+    }
+    // A rule paused for a rollback says how that stands by the log: one paused while it was under
+    // way, and one paused for its end before the log could say that it had begun.
+    for (const id of plan.complete ? [...rules.keys()] : []) {
+      const due = rollbackPauseOf(lines, id);
+      if (due === undefined) continue;
+      const isOff = (rule: DelegationRuleRow): boolean =>
+        rule.state === "suspended" &&
+        rule.reason !== due.reason &&
+        (rule.reason === "rollback-pending" ||
+          ((rule.reason === "rolled-back" || rule.reason === "rollback-failed") &&
+            Date.parse(rule.at) <= due.since));
+      const rule = rules.get(id);
+      if (rule !== undefined && isOff(rule)) await move(rule, "suspended", due.reason, isOff);
     }
     return { ran: true, ...counts };
   };
@@ -2694,21 +3079,39 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
       const dir = harness.dir;
       const no = maintainerOnly(dir, request.actor, "h.delegation.suspend");
       if (no !== undefined) return no;
-      const lines = wholeLog(dir);
-      const open = openWatches(lines).find((w) => w.watch?.cmd === request.watch);
-      if (open === undefined) return refusal("not-found", "No watch by that id is open here.");
-      await appendDelegationLog(dir, {
-        v: 1,
-        at: iso(deps.now()),
-        event: "kept",
-        rule: open.line.rule,
-        revision: open.line.revision,
-        cmd: request.watch,
-        ...(open.line.decision !== undefined ? { decision: open.line.decision } : {}),
-        ...(open.line.subject !== undefined ? { subject: open.line.subject } : {}),
-        reason: "kept-by-member",
-      });
-      return { ok: true };
+      // The look and the line are one step, and the claim of a rollback's last step is too: of
+      // the two, the one that is written down first holds.
+      let answer: { readonly said: DelegationWrite | DelegationRefusal } | SafeFsFailure;
+      try {
+        answer = await withDelegationLog(dir, ({ lines, append, complete }) => {
+          const open = openWatches(lines).find((w) => w.watch?.cmd === request.watch);
+          if (open === undefined) {
+            return { said: refusal("not-found", "No watch by that id is open here.") };
+          }
+          if (isMerging(lines, request.watch)) {
+            return { said: refusal("conflict", "Its revert is being merged now.") };
+          }
+          if (!complete) {
+            return { said: refusal("unavailable", notKept("its log can't be read whole")) };
+          }
+          const written = append({
+            v: 1,
+            at: iso(deps.now()),
+            event: "kept",
+            rule: open.line.rule,
+            revision: open.line.revision,
+            cmd: request.watch,
+            ...(open.line.decision !== undefined ? { decision: open.line.decision } : {}),
+            ...(open.line.subject !== undefined ? { subject: open.line.subject } : {}),
+            reason: "kept-by-member",
+          });
+          if (written.ok) return { said: { ok: true as const } };
+          return { said: refusal("unavailable", notKept(written.reason)) };
+        });
+      } catch {
+        return refusal("unavailable", notKept("the record can't be locked now"));
+      }
+      return "said" in answer ? answer.said : refusal("unavailable", notKept(answer.reason));
     },
   };
 
@@ -2731,8 +3134,6 @@ export function createDelegations(deps: DelegationsDeps): Delegations {
 // Watches, as the application log holds them
 // ---------------------------------------------------------------------------
 
-const CLOSING = new Set(["kept", "rolled-back", "rollback-failed", "superseded-by-person"]);
-
 /** `acted` lines whose watch has not started yet. */
 function unstarted(lines: readonly DelegationLogLine[]): DelegationLogLine[] {
   const started = new Set(
@@ -2745,7 +3146,7 @@ function unstarted(lines: readonly DelegationLogLine[]): DelegationLogLine[] {
 function openWatches(
   lines: readonly DelegationLogLine[],
 ): { readonly line: DelegationLogLine; readonly watch: Watch | undefined }[] {
-  const closed = new Set(lines.filter((l) => CLOSING.has(l.event)).map((l) => l.cmd));
+  const closed = endedWatches(lines);
   const plans = new Map<string, Readonly<Record<string, unknown>>>();
   for (const line of lines) {
     if (line.event === "planned" && line.decision !== undefined && line.plan !== undefined) {

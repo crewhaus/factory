@@ -36,7 +36,11 @@ import {
   isId,
   mintRunId,
 } from "@crewhaus/control-contract";
-import { actionDecisionState, readActionDecisions } from "@crewhaus/control-records";
+import {
+  type ActionDecisionRow,
+  actionDecisionState,
+  readActionDecisions,
+} from "@crewhaus/control-records";
 import {
   type ControlService,
   type RunHome,
@@ -49,6 +53,7 @@ import {
   currentLocalIdentity,
   ensureHarnessIdentity,
   mergeItemOf,
+  mergesUntilOf,
   workCommands,
   workRefOf,
   workspaceCommands,
@@ -381,15 +386,36 @@ async function publishVerb(
 }
 
 /**
+ * What an approved merge that the code host did not allow yet does from here: it goes by itself
+ * until a time, and is a person's after that. The Work card says the same.
+ *
+ * First consumers: `work merge` and `workspace show`.
+ */
+export function approvedWords(mergesUntil: string, now: number): string {
+  const until = new Date(mergesUntil);
+  if (!(now < until.getTime())) {
+    return "Approved, but not merged in time. Merge it again when its checks have passed.";
+  }
+  const at = until.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `Approved. It merges by itself once the code host allows it, until ${at}, unless the harness is paused or disabled. To stop it, close the pull request or pause the harness.`;
+}
+
+/**
  * The first line `work merge|revert` prints for a receipt: what was merged or reverted, or
  * why not, in words. A revert pull request left open on the code host is named, so a
- * person can finish it. Pure.
+ * person can finish it. `mergesUntil` is there while the approval of a merge that waits for the
+ * code host is kept.
  */
 export function mergeOutcomeLine(
   verb: "merge" | "revert",
   wi: string,
   receipt: Pick<CommandReceipt, "state" | "effects" | "outcome">,
+  more: {
+    readonly mergesUntil?: string;
+    readonly now?: number;
+  } = {},
 ): string {
+  const { mergesUntil, now = Date.now() } = more;
   const done = receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "done");
   // A revert pull request left open on the code host is named, so a person can finish it.
   const opened = Number(
@@ -397,9 +423,10 @@ export function mergeOutcomeLine(
   );
   const code = receipt.outcome?.code;
   // What the effect that was not carried out says, else the outcome's own sentence.
-  const why =
-    receipt.effects?.find((e) => e.kind === `work.${verb}` && e.status === "failed")?.note ??
-    receipt.outcome?.message;
+  const note = receipt.effects?.find(
+    (e) => e.kind === `work.${verb}` && e.status === "failed",
+  )?.note;
+  const why = note ?? receipt.outcome?.message;
   // A revert that was tried names itself among the effects; without one there was no merge to undo.
   const tried = receipt.effects?.some((e) => e.kind === "work.revert") === true;
   return receipt.state === "succeeded"
@@ -409,7 +436,7 @@ export function mergeOutcomeLine(
     : receipt.state === "unknown" || receipt.state === "accepted" || receipt.state === "running"
       ? `work ${verb}: the code host has not confirmed it yet; it is looked up before anything is tried again`
       : verb === "revert" && Number.isSafeInteger(opened) && opened > 0
-        ? `work revert: revert pull request #${opened} was opened but couldn't merge; finish it on the code host`
+        ? `work revert: revert pull request #${opened} is open and not merged; once its checks pass, revert again or merge it on the code host`
         : code === "conflict"
           ? verb === "merge"
             ? "work merge: not merged: the pull request changed after this was asked; the new commit gets its own decision"
@@ -417,8 +444,10 @@ export function mergeOutcomeLine(
               ? "work revert: not reverted: it can't be undone cleanly from here; a person finishes it on the code host"
               : "work revert: not reverted: the code host doesn't show this pull request merged into its base"
           : code === "precondition_failed" && verb === "merge"
-            ? "work merge: not merged: the code host would not merge it; its branch rules or checks are not met"
-            : code === "forbidden"
+            ? mergesUntil !== undefined
+              ? `work merge: ${approvedWords(mergesUntil, now)}`
+              : "work merge: not merged: the code host would not merge it; its branch rules or checks are not met. It needs a new decision"
+            : code === "forbidden" && note === undefined
               ? `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}: you may not do this on this harness`
               : `work ${verb}: not ${verb === "merge" ? "merged" : "reverted"}${why !== undefined ? `: ${why}` : ""}`;
 }
@@ -454,6 +483,8 @@ async function mergeVerb(
   }
   const control = deps.control?.() ?? directControl(opts);
   let target = ref;
+  /** The decision a merge acts on. */
+  let decided: ActionDecisionRow | undefined;
   if (verb === "merge") {
     const now = (deps.now ?? Date.now)();
     const read = readActionDecisions(head.harnessDir);
@@ -473,21 +504,22 @@ async function mergeVerb(
       };
     }
     if (actionDecisionState(row, now) === "pending") {
-      const decided = await control.decisions.resolve({
+      const answered = await control.decisions.resolve({
         harnessDir: head.harnessDir,
         ref: row.id,
         choice: "grant",
         actor: { kind: "local", identity: currentLocalIdentity() },
         via: "cli",
       } as never);
-      if (decided.outcome !== "decided" && decided.outcome !== "already-decided") {
+      if (answered.outcome !== "decided" && answered.outcome !== "already-decided") {
         return {
-          lines: [`work merge: ${decided.reason ?? `the merge decision is ${decided.outcome}`}`],
-          exitCode: undecidedExit(decided.outcome),
+          lines: [`work merge: ${answered.reason ?? `the merge decision is ${answered.outcome}`}`],
+          exitCode: undecidedExit(answered.outcome),
         };
       }
     }
     target = `${head.harness}/decision/${row.id}`;
+    decided = row;
   }
   const answer = await control.commands.submit({
     kind: KIND[verb],
@@ -510,7 +542,13 @@ async function mergeVerb(
         ? EXIT_FOR_ERROR.unavailable
         : EXIT_FOR_ERROR.conflict;
   if (json) return { lines: [JSON.stringify({ receipt }, null, 2)], exitCode };
-  const first = mergeOutcomeLine(verb, wi, receipt);
+  const now = (deps.now ?? Date.now)();
+  const mergesUntil =
+    decided !== undefined ? mergesUntilOf(head.harnessDir, decided.id, now) : undefined;
+  const first = mergeOutcomeLine(verb, wi, receipt, {
+    now,
+    ...(mergesUntil !== undefined ? { mergesUntil } : {}),
+  });
   return {
     lines: [
       escapeControls(first),

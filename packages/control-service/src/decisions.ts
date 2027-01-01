@@ -70,11 +70,13 @@ import {
   type ActionDecisionRow,
   type ApproverRead,
   type ChangeAdoptionRow,
+  type DigestKeyRead,
   type ProposalRow,
   actionDecisionOverdue,
   actionDecisionState,
   casAppendForLine,
   changeAdoptionState,
+  controlPaths,
   createApproverReader,
   decisionsLedger,
   ensureDigestKey,
@@ -104,7 +106,7 @@ import {
   needsClassReason,
   resolveHarnessSessionRoot,
 } from "@crewhaus/session-store";
-import { higherClass, shipDecisionClass } from "./agreement";
+import { decisionClassOf } from "./agreement";
 import {
   type AgreementApprovalPort,
   mayApproveAgreement,
@@ -531,6 +533,15 @@ export type Decisions = {
   /** The stored actor a record in the harness names for this actor. */
   storedActorOf(harnessDir: string, actor: DecisionActor): Promise<string>;
   /**
+   * The name an actor's vote on a protected deployment is counted under: their principal, else
+   * a digest of their user name on this computer, under the key that no erasure replaces. The
+   * name of the computer is no part of it, since that changes with the network. So a local
+   * user's vote is counted once for as long as they are the same person to Home.
+   *
+   * First consumers: `crewhaus deploy approve` and the inbox's answer to a quorum.
+   */
+  voterOf(harnessDir: string, actor: DecisionActor): Promise<string>;
+  /**
    * The stored actor {@link storedActorOf} answers, as a reader finds it: under the key the
    * harness already has, and none made. `undefined` where that key is not there, so no
    * record in the harness names this actor yet, or cannot be read.
@@ -599,19 +610,22 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
   const localOf = (actor: DecisionActor): string =>
     localActorOf(actor.kind === "local" ? actor.identity : deps.identity);
 
+  /** A local user's digest under a key of the harness. */
+  const localName = async (key: DigestKeyRead, local: string): Promise<string> => {
+    if (key.state !== "present") {
+      const why = key.state === "absent" ? "it is not there" : key.reason;
+      throw new Error(`control-service: the harness's digest key cannot be read: ${why}`);
+    }
+    return storedLocalActor(key.hmac, local);
+  };
+
   /** The stored actor a rule or a request names: the principal, else a keyed digest. */
   const storedActor = async (
     harnessDir: string,
     actor: DecisionActor,
     who: ApprovalPrincipal,
-  ): Promise<string> => {
-    if (who.principal !== undefined) return who.principal;
-    const key = await ensureDigestKey(harnessDir);
-    if (key.state !== "present") {
-      throw new Error(`control-service: the harness's digest key cannot be read: ${key.reason}`);
-    }
-    return storedLocalActor(key.hmac, localOf(actor));
-  };
+  ): Promise<string> =>
+    who.principal ?? (await localName(await ensureDigestKey(harnessDir), localOf(actor)));
 
   const runRule = (
     hooks: ResolveHooks | undefined,
@@ -722,13 +736,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
         reason: "a service credential never decides whether this runs; a person does",
       };
     }
-    // A merge is decided at the higher of the row's class and the one Home holds for the
-    // action itself (the agreement's ship class, maintainer at least): a row's own class
-    // never lowers it.
-    const required =
-      row.kind === "merge"
-        ? higherClass(row.requiredClass, shipDecisionClass(harnessDir))
-        : row.requiredClass;
+    const required = decisionClassOf(harnessDir, row);
     if (!mayDecideAdoption(harnessDir, who, request.actor, required)) {
       return {
         outcome: "forbidden",
@@ -1193,6 +1201,15 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     storedActorOf: (harnessDir, actor) => {
       const on = whoOn(actor, harnessDir);
       return storedActor(harnessDir, actor, "who" in on ? on.who : {});
+    },
+    voterOf: async (harnessDir, actor) => {
+      const on = whoOn(actor, harnessDir);
+      if ("who" in on && on.who.principal !== undefined) return on.who.principal;
+      const { dedupeKeyFile } = controlPaths(harnessDir);
+      const [user] = localOf(actor).split("@") as [string];
+      // Windows user names ignore case.
+      const voter = process.platform === "win32" ? user.toLowerCase() : user;
+      return localName(await ensureDigestKey(harnessDir, { file: dedupeKeyFile }), voter);
     },
     readActorOf: async (harnessDir, actor) => {
       const on = whoOn(actor, harnessDir);

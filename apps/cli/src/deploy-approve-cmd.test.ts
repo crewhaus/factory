@@ -24,7 +24,9 @@ import {
   casAppend,
   decisionsLedger,
   deploymentsLedger,
+  ensureDigestKey,
   readDeployQuorums,
+  rotateDigestKey,
   segmentRel,
 } from "@crewhaus/control-records";
 import { openQuorumDecision } from "@crewhaus/deployment-controller/quorum";
@@ -70,10 +72,12 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  hostname = "box";
   rmSync(base, { recursive: true, force: true });
 });
 
-const as = (username: string) => ({ username, hostname: "box" });
+let hostname = "box";
+const as = (username: string) => ({ username, hostname });
 
 const approve = (argv: readonly string[], who = "alice", over: Record<string, string> = {}) =>
   atDispatch(["deploy", "approve", ...argv], { ...env, ...over }, () =>
@@ -141,6 +145,26 @@ describe("crewhaus deploy approve", () => {
     // Who they are is a keyed digest, not a name.
     expect(new Set(entries.map((e) => e["principal"])).size).toBe(2);
     for (const e of entries) expect(String(e["principal"])).toMatch(/^local:#[0-9a-f]{64}$/);
+  });
+
+  test("a local person's vote is counted once, also after the harness's digest key or the computer's name is replaced", async () => {
+    await ask();
+    await approve(["demo", "--env", "prod"]);
+    // A record that names a local person makes the key; an erasure replaces it.
+    await ensureDigestKey(dir);
+    expect(await rotateDigestKey(dir)).toEqual({ rotated: true });
+    for (const name of ["box", "box-2.lan"]) {
+      hostname = name;
+      const again = await approve(["demo", "--env", "prod"]);
+      expect([again.exitCode, again.lines[0]]).toEqual([
+        EXIT_FOR_ERROR.already_decided,
+        "deploy approve: you already answered this",
+      ]);
+    }
+    expect(recorded()).toHaveLength(1);
+    expect(rows().map((r) => r.state)).toEqual(["pending"]);
+    const second = await approve(["demo", "--env", "prod"], "bob");
+    expect(second.lines[0]).toBe("Approved: demo 1.0.0 for prod. It has its approvals (2 of 2).");
   });
 
   // Root writes a file whatever its mode says.

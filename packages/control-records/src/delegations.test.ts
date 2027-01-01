@@ -10,9 +10,11 @@ import {
   delegationLogLedger,
   delegationsLedger,
   openClaims,
+  pauseOfEnd,
   readDelegationLog,
   readDelegations,
   refusingGateOf,
+  rollbackPauseOf,
   ruleUses,
   withDelegationLog,
 } from "./delegations";
@@ -351,6 +353,35 @@ describe("a claim on the application log", () => {
       line({ rule: ruleId, event: "acted", decision: other, cmd }),
     ];
     expect(ruleUses(claimedLog([...settled, decided]), ruleId)).toBe(2);
+  });
+});
+
+describe("why a rollback pauses its rule", () => {
+  test("under way while one is, then how the newest ended, since the newest began; another rule's say nothing", () => {
+    const [ruleId, first, second] = [mintId("rule"), mintId("cmd"), mintId("cmd")];
+    const on = (event: DelegationLogLine["event"], cmd: string, ms = 0) =>
+      line({ rule: ruleId, event, cmd, at: iso(T0 + ms) });
+    const began = [on("rollback-pending", first, 1), on("rollback-merging", first, 2)];
+    expect(rollbackPauseOf([line({ event: "rollback-pending", cmd: first })], ruleId)).toBe(
+      undefined,
+    );
+    expect(rollbackPauseOf(began, ruleId)).toEqual({ reason: "rollback-pending", since: T0 + 1 });
+    for (const [end, reason] of [
+      ["rolled-back", "rolled-back"],
+      ["rollback-failed", "rollback-failed"],
+      ["kept", "paused-by-member"],
+      ["superseded-by-person", "paused-by-member"],
+    ] as const) {
+      const ended = [...began, on(end, first, 3)];
+      expect(rollbackPauseOf(ended, ruleId)).toEqual({ reason, since: T0 + 1 });
+      expect(pauseOfEnd(ended, first)).toBe(reason);
+      // Another one of the same rule is under way, whichever began first.
+      const other = on("rollback-pending", second, 4);
+      const open = { reason: "rollback-pending", since: T0 + 4 } as const;
+      expect(rollbackPauseOf([...ended, other], ruleId)).toEqual(open);
+      expect(rollbackPauseOf([...began, other, on(end, second, 5)], ruleId)).toEqual(open);
+    }
+    expect(pauseOfEnd(began, first)).toBeUndefined();
   });
 });
 

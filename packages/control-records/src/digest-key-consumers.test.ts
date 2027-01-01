@@ -92,7 +92,7 @@ const CONSUMERS: readonly Row[] = [
   {
     file: "packages/control-service/src/decisions.ts",
     calls: 2,
-    why: "Names the local person who acted, on the line being written.",
+    why: "Names the local person who acted, on the line being written. A vote is counted under the dedupe key.",
   },
   {
     file: "packages/control-service/src/recovery.ts",

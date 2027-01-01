@@ -283,10 +283,13 @@ export const WORK_MERGE_STATES = deepFreeze([
   "revert-failed",
 ] as const);
 
-/** A merge's watch: open, kept, or ended by a revert (that merged or could not). */
+/**
+ * A merge's watch: open, kept, being reverted, or ended by a revert (that merged or could not).
+ */
 export const WORK_MERGE_WATCHES = deepFreeze([
   "open",
   "kept",
+  "rolling-back",
   "rolled-back",
   "rollback-failed",
 ] as const);
@@ -322,6 +325,11 @@ export type WorkMergeView = {
   readonly revertPr?: number;
   readonly notMerged?: WorkNotMerged;
   readonly decision?: string;
+  /**
+   * A person approved it: until when Home merges it by itself, once the code host allows it. A
+   * time that is past says that it waits for a person again.
+   */
+  readonly mergesUntil?: string;
   /** The branch the pull request merges into, as the binding names it. */
   readonly base?: string;
 };
@@ -343,6 +351,8 @@ export type WorkMergeAnswer = {
   readonly receipt: CommandReceipt;
   readonly pr?: number;
   readonly mergeSha?: string;
+  /** Not merged, and its approval is kept: until when Home merges it by itself. */
+  readonly mergesUntil?: string;
   readonly problem?: string;
 };
 

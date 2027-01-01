@@ -47,6 +47,20 @@ describe("Operating limits", () => {
     expect(lines[0]?.review).toBe("#/h/hrn_000000000000000a/setup/delegations");
   });
 
+  test("a rule paused while a merge is rolled back says so, with a way to review it", () => {
+    const lines = operatingLimitsModel(
+      { items: [{ action: "merge", state: "suspended", suspendedReason: "rollback-pending" }] },
+      null,
+      "hrn_000000000000000a",
+    );
+    expect(texts(lines)).toEqual([
+      "Rule paused while a merge is rolled back.",
+      "Merges ask a person",
+      "Rollouts ask a person",
+    ]);
+    expect(lines[0]?.review).toBe("#/h/hrn_000000000000000a/setup/delegations");
+  });
+
   test("no rules: everything asks a person, and the spending limit is named", () => {
     expect(
       texts(operatingLimitsModel({ items: [] }, { present: false, why: "no_period" })),

@@ -571,6 +571,15 @@ describe("what a publisher and a tracker need", () => {
     expect((await authed(fake, "GET", path)).status).toBe(200);
     expect((await authed(fake, "GET", `${path}/reviews`)).status).toBe(503);
     expect((await authed(fake, "GET", `${path}/reviews`)).status).toBe(200);
+
+    let acts = 0;
+    fake.beforeNext("/reviews", async () => {
+      acts += 1;
+    });
+    await authed(fake, "GET", path);
+    expect(acts).toBe(0);
+    for (let n = 0; n < 2; n += 1) await authed(fake, "GET", `${path}/reviews`);
+    expect(acts).toBe(1);
   }, 20_000); // several real git children
 });
 

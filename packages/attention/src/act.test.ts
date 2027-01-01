@@ -23,6 +23,7 @@ import {
   defaultLeaseProbe,
   readDeployQuorums,
   readPage,
+  rotateDigestKey,
   segmentRel,
 } from "@crewhaus/control-records";
 import { writeBudgetState } from "@crewhaus/control-records/budget";
@@ -362,6 +363,54 @@ describe("resolve settles each source through its own writer, and is recorded on
     expect(lines(other.dir)).toEqual([]);
     const note = JSON.stringify(lines(f.dir));
     expect(note).not.toContain("wrong amount");
+  });
+
+  test("a local person's vote is counted once, also after the harness's digest key or the computer's name is replaced; a member's names them", async () => {
+    const voteOn = async (f: Fixture) => {
+      writeFileSync(
+        join(f.dir, ".crewhaus", "environments.json"),
+        JSON.stringify({ environments: { prod: { requireApproval: true, minApprovals: 2 } } }),
+      );
+      const specHash = `sha256:${"ab".repeat(32)}`;
+      const subject = { spec: "support-bot", environment: "prod", version: "v2", specHash };
+      const opened = await openQuorumDecision(f.dir, subject, { now: NOW });
+      if (!opened.ok) throw new Error(opened.reason);
+      return (actor: DecisionActor) => {
+        const item = one(f.items(), "deploy-approval");
+        return resolveItem({ dir: f.dir, item, actor, via: "home", choice: "approve" }, f.deps);
+      };
+    };
+    const recorded = (f: Fixture): { principal: string }[] =>
+      JSON.parse(
+        readFileSync(join(f.dir, ".crewhaus", "approvals", "support-bot__prod.json"), "utf8"),
+      );
+    const f = fixture("quorum-local");
+    const vote = await voteOn(f);
+    expect(await vote(SAM)).toMatchObject({
+      ok: true,
+      state: "open",
+      detail: "1 of 2 approvals are recorded.",
+    });
+    // Sam's vote made a record that names a local person; an erasure replaces its key.
+    expect(await rotateDigestKey(f.dir)).toEqual({ rotated: true });
+    expect(reasonOf(await vote(SAM))).toBe("already_decided/already_voted");
+    // Their computer has another name on another network.
+    const elsewhere = { ...SAM, identity: { username: "sam", hostname: "laptop-2.lan" } };
+    expect(reasonOf(await vote(elsewhere as DecisionActor))).toBe("already_decided/already_voted");
+    expect(recorded(f)).toHaveLength(1);
+    expect(recorded(f)[0]?.principal).toMatch(/^local:#[0-9a-f]{64}$/);
+    const JO: DecisionActor = {
+      kind: "local",
+      identity: { username: "jo", hostname: "laptop" },
+      display: "jo",
+    };
+    expect(await vote(JO)).toMatchObject({ ok: true, state: "resolved" });
+
+    const g = fixture("quorum-member");
+    const m = await governed(g);
+    const members = await voteOn(g);
+    expect(await members(member(m.maintainer))).toMatchObject({ ok: true, state: "open" });
+    expect(recorded(g).map((e) => e.principal)).toEqual([m.maintainer]);
   });
 
   test("a protected environment's quorum: a vote is recorded, and the second person's grants it", async () => {

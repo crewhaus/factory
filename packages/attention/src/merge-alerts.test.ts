@@ -14,7 +14,9 @@ import {
   append,
   appendDelegationLog,
   attentionActionsLedger,
+  casAppend,
   decisionsLedger,
+  delegationsLedger,
   openActionDecision,
   readPage,
 } from "@crewhaus/control-records";
@@ -548,7 +550,76 @@ describe("a merge decision is a merge-ready item", () => {
   });
 });
 
+/** A merge rule paused while its rollback is under way. */
+async function plantRule(dir: string, id: string): Promise<void> {
+  const row = {
+    v: 1,
+    at: iso(NOW),
+    id,
+    kind: "delegate",
+    action: "merge",
+    revision: 1,
+    scope: { harness: HRN },
+    terms: { days: 7 },
+    termsDigest: "a".repeat(64),
+    ceilingDigest: `sha256:${"b".repeat(64)}`,
+    policyRevision: `sha256:${"c".repeat(64)}`,
+    consequencesDigest: "d".repeat(64),
+    expiresAt: iso(NOW + 7 * 24 * HOUR),
+    owner: `local:#${"e".repeat(64)}`,
+    cmd: mintId("cmd"),
+  };
+  await casAppend(delegationsLedger(dir), id, null, { ...row, state: "enabled" });
+  const paused = { ...row, state: "suspended", reason: "rollback-pending" };
+  const moved = await casAppend(delegationsLedger(dir), id, "enabled", paused);
+  expect(moved).toMatchObject({ ok: true, applied: true });
+}
+
 describe("delegation alerts", () => {
+  for (const end of ["rolled-back", "rollback-failed", "kept", "superseded-by-person"] as const) {
+    test(`a rollback in progress is said until it ends: ${end}`, async () => {
+      _resetProducersForTest();
+      _resetDelegationProducersForTest();
+      registerDelegationProducers();
+      const f = fixture("alert-pending");
+      const [rule, decision, cmd] = [mintId("rule"), mintId("dec"), mintId("cmd")];
+      const subject = { ref: `${HRN}/work/${mintId("wi")}`, revision: "r1" };
+      const line = (more: Record<string, unknown>) =>
+        appendDelegationLog(f.dir, {
+          v: 1,
+          at: iso(NOW),
+          rule,
+          revision: 1,
+          decision,
+          subject,
+          ...more,
+        } as never);
+      const plan = { kind: "revert", binding: "app", pr: 12, base: "main", method: "squash" };
+      await line({ event: "planned", plan });
+      const watch = { pr: 13, headSha: "a".repeat(40), until: iso(NOW + HOUR) };
+      await line({ event: "rollback-pending", cmd, reason: "regression", watch });
+      // Its rule is paused for that reason: the one alert says both.
+      await plantRule(f.dir, rule);
+      const alerts = () => f.items().filter((i) => i.kind === "delegation-alert");
+      expect(alerts().map((i) => i.title)).toEqual([
+        { template: "delegation-alert.rollback-pending", params: { pr: 12, rule } },
+      ]);
+      expect(
+        sentenceOf({ template: "delegation-alert.rollback-pending", params: { pr: 12 } }),
+      ).toBe(
+        "The base's checks failed after the merge of pull request #12. Its revert is open and merges once its checks pass.",
+      );
+      await line({ event: end, cmd, reason: "regression" });
+      // Its own alert says how a rollback ended; a rule still paused after a keep has one too.
+      const reason = "paused-by-member";
+      expect(alerts().map((i) => i.title)).toEqual([
+        end === "rolled-back" || end === "rollback-failed"
+          ? { template: `delegation-alert.${end}`, params: { pr: 12, rule } }
+          : { template: "delegation-alert.suspended", params: { reason, rule } },
+      ]);
+    });
+  }
+
   test("a rollback is heard of at once; acknowledging it sets it aside, and nothing else acts", async () => {
     _resetProducersForTest();
     _resetDelegationProducersForTest();
@@ -585,6 +656,9 @@ describe("delegation alerts", () => {
     );
     const registered = producerOf("delegation-alert");
     expect(registered?.urgency?.({ key: `rolled-back:${cmd}`, item: {} as never })).toBe(
+      "immediate",
+    );
+    expect(registered?.urgency?.({ key: `rollback-pending:${cmd}`, item: {} as never })).toBe(
       "immediate",
     );
     expect(registered?.urgency?.({ key: `ending:${rule}-1`, item: {} as never })).toBe("digest");

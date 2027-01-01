@@ -28,6 +28,7 @@ import {
   type DelegationLogLine,
   type DelegationRuleRow,
   HARNESS_ID_RE,
+  type SuspendReason,
   type WorkMergeGate,
   type WorkNotMerged,
   isId,
@@ -537,6 +538,69 @@ export function claimedLog(lines: readonly DelegationLogLine[]): DelegationLogLi
     out.push(claim !== undefined && claim.at === at ? { ...line, event: "acted" } : line);
   });
   return out;
+}
+
+/**
+ * The events that end the watch of an action a rule took, each with why the rule is paused then
+ * when a rollback had begun: how it ended, or that a person kept the change.
+ */
+const ENDS_WATCH: Readonly<Record<string, SuspendReason>> = Object.freeze({
+  kept: "paused-by-member",
+  "rolled-back": "rolled-back",
+  "rollback-failed": "rollback-failed",
+  "superseded-by-person": "paused-by-member",
+});
+
+/**
+ * The commands whose watch the log says is over: kept, rolled back, a rollback that could not
+ * finish, or taken over by a person. A rollback under way ends none.
+ *
+ * First consumers: the apply pass, the merge gates, and the inbox's rollback alert.
+ */
+export function endedWatches(lines: readonly DelegationLogLine[]): Set<string> {
+  const ended = new Set<string>();
+  for (const line of lines) {
+    if (line.cmd !== undefined && Object.hasOwn(ENDS_WATCH, line.event)) ended.add(line.cmd);
+  }
+  return ended;
+}
+
+/**
+ * Why the end of a command's watch pauses its rule; `undefined` while the watch is open.
+ *
+ * First consumers: {@link rollbackPauseOf}, and the apply pass.
+ */
+export function pauseOfEnd(
+  lines: readonly DelegationLogLine[],
+  cmd: string,
+): SuspendReason | undefined {
+  const end = lines.find((line) => line.cmd === cmd && Object.hasOwn(ENDS_WATCH, line.event));
+  return end === undefined ? undefined : ENDS_WATCH[end.event];
+}
+
+/**
+ * Why a rule is paused by a rollback, as the log has it, and since when (epoch ms, when the
+ * newest one began): `rollback-pending` while one of them is under way, else how the newest one
+ * ended. A row of the rule written later is its owner's word, and stands. `undefined` when no
+ * rollback of the rule was followed.
+ *
+ * First consumers: the apply pass, the delegated executor, and the inbox's paused-rule alert.
+ */
+export function rollbackPauseOf(
+  lines: readonly DelegationLogLine[],
+  rule: string,
+): { readonly reason: SuspendReason; readonly since: number } | undefined {
+  const begun = lines.filter(
+    (line) => line.rule === rule && line.event === "rollback-pending" && line.cmd !== undefined,
+  );
+  const newest = begun.at(-1);
+  if (newest === undefined) return undefined;
+  const ends = begun.map((line) => pauseOfEnd(lines, line.cmd as string));
+  const isOpen = ends.includes(undefined);
+  return {
+    reason: isOpen ? "rollback-pending" : (ends.at(-1) as SuspendReason),
+    since: Date.parse(newest.at),
+  };
 }
 
 /** One gate's answer, as an application line holds it. */

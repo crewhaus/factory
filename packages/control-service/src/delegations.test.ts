@@ -36,14 +36,17 @@ import type {
 import {
   type ApproverRead,
   SEGMENT_UNREADABLE,
+  _setIoTapForTest,
   _setRollBytesForTest,
   acquireMutatingLease,
+  append,
   appendDelegationLog,
   casAppend,
   casAppendLocked,
   controlPaths,
   createApproverReader,
   decisionsLedger,
+  delegationLogLedger,
   delegationsLedger,
   deploymentsLedger,
   foldStates,
@@ -78,15 +81,18 @@ import type {
   DelegatedAction,
   DelegatedActionScope,
   DelegationAuditRecord,
+  RollbackState,
   Settlement,
 } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
+import { outcomeOf } from "./refusal";
 import {
   IDENTITY,
   NOW,
   deferred,
   park,
   plantProjection,
+  plantReceipt,
   removeTempDirs,
   rig,
   rowsOf,
@@ -97,6 +103,9 @@ import {
 import { DELEGATION_AUDIT_DIR, harnessAuditLog } from "./wire";
 
 afterAll(removeTempDirs);
+
+// Dozens of locked, synced record writes each: many times slower on a busy machine or a slow disk.
+const SLOW = 30_000;
 
 const HRN = "hrn_0123456789abcdef";
 const POLICY = `sha256:${"1".repeat(64)}`;
@@ -142,6 +151,7 @@ type Script = {
   rollbackOk: boolean;
   effects: number;
   rollbacks: number;
+  lastSteps: number;
   /** Run while a gate answers, or while the rollback is planned. */
   duringGate?: () => Promise<void>;
   duringPlan?: () => Promise<void>;
@@ -153,6 +163,14 @@ type Script = {
   run?: () => Promise<Settlement>;
   /** The scope fields the action's scope offers; none when unset. */
   scopeFields?: DelegatedActionScope["fields"];
+  /** What a rollback under way reads as; an action without it ends its rollback in one step. */
+  follow?: RollbackState;
+  /** Run right after a pass looked at the rollback. */
+  afterLook?: () => void;
+  /** Run right before the rollback's last step is claimed. */
+  beforeClaim?: () => void;
+  /** Run inside the rollback's last step, after it is claimed; what it settles as, else succeeded. */
+  duringLastStep?: () => Promise<Settlement | undefined>;
   /** What the host says, as the page's lines. */
   host?: { template: string; params?: Record<string, unknown> }[];
 };
@@ -167,6 +185,7 @@ function script(): Script {
     rollbackOk: true,
     effects: 0,
     rollbacks: 0,
+    lastSteps: 0,
   };
 }
 
@@ -216,6 +235,14 @@ function fakeAction(s: Script): { action: DelegatedAction; runtime: AreaRuntime 
     previewTerms: async () => s.host ?? [],
     executeKind: KINDS.execute,
     rollbackKind: KINDS.rollback,
+    ...(s.follow !== undefined
+      ? {
+          rollbackState: async () => {
+            s.afterLook?.();
+            return s.follow ?? "wait";
+          },
+        }
+      : {}),
   };
   const runtime: AreaRuntime = {
     area: KINDS.area,
@@ -225,8 +252,24 @@ function fakeAction(s: Script): { action: DelegatedAction; runtime: AreaRuntime 
         await s.duringEffect?.();
         return s.run !== undefined ? await s.run() : { state: "succeeded" };
       }),
-      [KINDS.rollback]: delegatedRollbackExecutor(async () => {
+      [KINDS.rollback]: delegatedRollbackExecutor(async (ctx, _acted, pending, claim) => {
         s.rollbacks += 1;
+        if (s.follow !== undefined) {
+          if (pending === undefined) {
+            const until = ctx.now() + 3_600_000;
+            return { state: "unknown", started: { pr: 13, headSha: "c".repeat(40), until } };
+          }
+          s.beforeClaim?.();
+          const said = await claim();
+          if (said !== "claimed") {
+            return {
+              state: said === "over" ? "rejected" : "unknown",
+              outcome: outcomeOf("conflict"),
+            };
+          }
+          s.lastSteps += 1;
+          return (await s.duringLastStep?.()) ?? { state: "succeeded" };
+        }
         return s.rollbackOk ? { state: "succeeded" } : { state: "failed" };
       }),
     },
@@ -256,9 +299,12 @@ async function setup(
     readonly active?: boolean;
     readonly audit?: AuditSinkFor;
     readonly approvers?: (harnessDir: string) => ApproverRead;
+    /** The action's rollback is followed across passes, and reads as this at first. */
+    readonly follow?: RollbackState;
   } = {},
 ) {
   const s = script();
+  if (options.follow !== undefined) s.follow = options.follow;
   const { action, runtime } = fakeAction(s);
   const r = rig({
     areas: [...withoutShippedMerge(AREA_RUNTIMES), runtime],
@@ -773,40 +819,44 @@ describe("the delegated path", () => {
     expect(still?.actionClass).toBe("ship");
   });
 
-  test("a failing held-out gate refuses: every verdict but a fresh pass for this revision", async () => {
-    const cases: readonly [string, Partial<GateVerdict> | "throw"][] = [
-      ["fail", { outcome: "fail", reason: "checks_failed" }],
-      ["not-comparable", { outcome: "not-comparable" }],
-      ["not-run", { outcome: "not-run" }],
-      ["pending", { outcome: "pending" }],
-      ["unknown", { outcome: "unknown" }],
-      ["stale", { freshUntil: new Date(NOW - 1).toISOString() }],
-      ["another revision", { boundTo: `sha256:${"f".repeat(64)}` }],
-      ["a gate that throws", "throw"],
-    ];
-    for (const [name, verdict] of cases) {
-      const t = await setup();
-      ruleOf(await enable(t));
-      t.s.verdicts.held_out = verdict;
-      const d = await decision(t.r.harness);
-      await apply(t);
-      const lines = linesOf(t.r.harness);
-      expect([name, lines.map((l) => l.event)]).toEqual([name, ["checked", "refused"]]);
-      expect([name, lines[1]?.reason]).toEqual([
-        name,
-        name === "pending" ? "gates-pending" : "gates-refused",
-      ]);
-      expect(lines[1]?.gates).toHaveLength(2);
-      expect([name, t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([
-        name,
-        0,
-        "pending",
-      ]);
-      // Asked again with nothing changed, nothing new is written.
-      await apply(t);
-      expect(linesOf(t.r.harness)).toHaveLength(2);
-    }
-  });
+  test(
+    "a failing held-out gate refuses: every verdict but a fresh pass for this revision",
+    async () => {
+      const cases: readonly [string, Partial<GateVerdict> | "throw"][] = [
+        ["fail", { outcome: "fail", reason: "checks_failed" }],
+        ["not-comparable", { outcome: "not-comparable" }],
+        ["not-run", { outcome: "not-run" }],
+        ["pending", { outcome: "pending" }],
+        ["unknown", { outcome: "unknown" }],
+        ["stale", { freshUntil: new Date(NOW - 1).toISOString() }],
+        ["another revision", { boundTo: `sha256:${"f".repeat(64)}` }],
+        ["a gate that throws", "throw"],
+      ];
+      for (const [name, verdict] of cases) {
+        const t = await setup();
+        ruleOf(await enable(t));
+        t.s.verdicts.held_out = verdict;
+        const d = await decision(t.r.harness);
+        await apply(t);
+        const lines = linesOf(t.r.harness);
+        expect([name, lines.map((l) => l.event)]).toEqual([name, ["checked", "refused"]]);
+        expect([name, lines[1]?.reason]).toEqual([
+          name,
+          name === "pending" ? "gates-pending" : "gates-refused",
+        ]);
+        expect(lines[1]?.gates).toHaveLength(2);
+        expect([name, t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([
+          name,
+          0,
+          "pending",
+        ]);
+        // Asked again with nothing changed, nothing new is written.
+        await apply(t);
+        expect(linesOf(t.r.harness)).toHaveLength(2);
+      }
+    },
+    SLOW,
+  );
 
   test("the same verdict for another reason is written; for the same one it is not", async () => {
     const t = await setup();
@@ -836,53 +886,57 @@ describe("the delegated path", () => {
     ]);
   });
 
-  test("first decision wins", async () => {
-    const t = await setup();
-    ruleOf(await enable(t));
-    const granted = await decision(t.r.harness);
-    await t.r.service.decisions.resolve({
-      harnessDir: t.r.harness,
-      ref: granted.id,
-      choice: "grant",
-      actor: OWNER_LOCAL,
-      via: "cli",
-    });
-    const denied = await decision(t.r.harness);
-    await t.r.service.decisions.resolve({
-      harnessDir: t.r.harness,
-      ref: denied.id,
-      choice: "deny",
-      actor: OWNER_LOCAL,
-      via: "cli",
-    });
-    await apply(t);
-    expect(t.s.effects).toBe(0);
-    expect(decisionRow(t.r.harness, granted.id)).toMatchObject({ state: "granted" });
-    expect(decisionRow(t.r.harness, granted.id)?.resolvedBy).toBeUndefined();
-    expect(decisionRow(t.r.harness, denied.id)).toMatchObject({ state: "denied" });
+  test(
+    "first decision wins",
+    async () => {
+      const t = await setup();
+      ruleOf(await enable(t));
+      const granted = await decision(t.r.harness);
+      await t.r.service.decisions.resolve({
+        harnessDir: t.r.harness,
+        ref: granted.id,
+        choice: "grant",
+        actor: OWNER_LOCAL,
+        via: "cli",
+      });
+      const denied = await decision(t.r.harness);
+      await t.r.service.decisions.resolve({
+        harnessDir: t.r.harness,
+        ref: denied.id,
+        choice: "deny",
+        actor: OWNER_LOCAL,
+        via: "cli",
+      });
+      await apply(t);
+      expect(t.s.effects).toBe(0);
+      expect(decisionRow(t.r.harness, granted.id)).toMatchObject({ state: "granted" });
+      expect(decisionRow(t.r.harness, granted.id)?.resolvedBy).toBeUndefined();
+      expect(decisionRow(t.r.harness, denied.id)).toMatchObject({ state: "denied" });
 
-    const once = await decision(t.r.harness);
-    await Promise.all([apply(t), apply(t)]);
-    expect(t.s.effects).toBe(1);
-    expect(
-      linesOf(t.r.harness).filter((l) => l.event === "decided" && l.decision === once.id),
-    ).toHaveLength(1);
+      const once = await decision(t.r.harness);
+      await Promise.all([apply(t), apply(t)]);
+      expect(t.s.effects).toBe(1);
+      expect(
+        linesOf(t.r.harness).filter((l) => l.event === "decided" && l.decision === once.id),
+      ).toHaveLength(1);
 
-    const raced = await decision(t.r.harness);
-    const rule = readDelegations(t.r.harness);
-    const id = rule.state === "present" ? (rule.rows[0]?.id as string) : "";
-    const answers = await Promise.all(
-      [1, 2].map(() =>
-        t.r.service.decisions.resolveDelegated({
-          harnessDir: t.r.harness,
-          ref: raced.id,
-          delegation: { rule: id, revision: 1 },
-          appliedBy: "sys:scheduler",
-        }),
-      ),
-    );
-    expect(answers.map((a) => a.outcome).sort()).toEqual(["already-decided", "decided"]);
-  });
+      const raced = await decision(t.r.harness);
+      const rule = readDelegations(t.r.harness);
+      const id = rule.state === "present" ? (rule.rows[0]?.id as string) : "";
+      const answers = await Promise.all(
+        [1, 2].map(() =>
+          t.r.service.decisions.resolveDelegated({
+            harnessDir: t.r.harness,
+            ref: raced.id,
+            delegation: { rule: id, revision: 1 },
+            appliedBy: "sys:scheduler",
+          }),
+        ),
+      );
+      expect(answers.map((a) => a.outcome).sort()).toEqual(["already-decided", "decided"]);
+    },
+    SLOW,
+  );
 });
 
 describe("expiry", () => {
@@ -1207,44 +1261,52 @@ function handedBack(t: Awaited<ReturnType<typeof setup>>, id: string, reason: st
 }
 
 describe("a use is counted when it is claimed", () => {
-  test("two passes at once under a cap of one use act once, and leave no claim open", async () => {
-    const t = await setup();
-    ruleOf(await enable(t, { maxUses: 1 }));
-    const a = await decision(t.r.harness);
-    const b = await decision(t.r.harness);
-    await racedPasses(t);
-    expect(t.s.effects).toBe(1);
-    const lines = linesOf(t.r.harness);
-    const acted = lines.filter((l) => l.event === "acted");
-    expect(acted).toHaveLength(1);
-    const decided = lines.filter((l) => l.event === "decided");
-    expect(decided).toHaveLength(1);
-    expect(decided[0]?.decision).toBe(acted[0]?.decision as string);
-    const other = acted[0]?.decision === a.id ? b : a;
-    expect(decisionRow(t.r.harness, acted[0]?.decision as string)?.state).toBe("consumed");
-    const theirs = lines.filter((l) => l.decision === other.id);
-    if (theirs.length > 0) {
-      expect(theirs.at(-1)).toMatchObject({ event: "refused", reason: "uses-exhausted" });
-    }
-    const row = decisionRow(t.r.harness, other.id);
-    expect(row?.state).not.toBe("consumed");
-    if (row?.state === "superseded") handedBack(t, other.id, "re-asked");
-    else expect(row?.state).toBe("pending");
-  });
+  test(
+    "two passes at once under a cap of one use act once, and leave no claim open",
+    async () => {
+      const t = await setup();
+      ruleOf(await enable(t, { maxUses: 1 }));
+      const a = await decision(t.r.harness);
+      const b = await decision(t.r.harness);
+      await racedPasses(t);
+      expect(t.s.effects).toBe(1);
+      const lines = linesOf(t.r.harness);
+      const acted = lines.filter((l) => l.event === "acted");
+      expect(acted).toHaveLength(1);
+      const decided = lines.filter((l) => l.event === "decided");
+      expect(decided).toHaveLength(1);
+      expect(decided[0]?.decision).toBe(acted[0]?.decision as string);
+      const other = acted[0]?.decision === a.id ? b : a;
+      expect(decisionRow(t.r.harness, acted[0]?.decision as string)?.state).toBe("consumed");
+      const theirs = lines.filter((l) => l.decision === other.id);
+      if (theirs.length > 0) {
+        expect(theirs.at(-1)).toMatchObject({ event: "refused", reason: "uses-exhausted" });
+      }
+      const row = decisionRow(t.r.harness, other.id);
+      expect(row?.state).not.toBe("consumed");
+      if (row?.state === "superseded") handedBack(t, other.id, "re-asked");
+      else expect(row?.state).toBe("pending");
+    },
+    SLOW,
+  );
 
-  test("two passes at once for a one-at-a-time action act once", async () => {
-    const t = await setup();
-    ruleOf(await enable(t));
-    t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
-    const a = await decision(t.r.harness);
-    const b = await decision(t.r.harness);
-    await racedPasses(t);
-    expect(t.s.effects).toBe(1);
-    const lines = linesOf(t.r.harness);
-    expect(lines.filter((l) => l.event === "acted")).toHaveLength(1);
-    const states = [a, b].map((d) => decisionRow(t.r.harness, d.id)?.state);
-    expect(states.filter((state) => state === "consumed")).toHaveLength(1);
-  });
+  test(
+    "two passes at once for a one-at-a-time action act once",
+    async () => {
+      const t = await setup();
+      ruleOf(await enable(t));
+      t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
+      const a = await decision(t.r.harness);
+      const b = await decision(t.r.harness);
+      await racedPasses(t);
+      expect(t.s.effects).toBe(1);
+      const lines = linesOf(t.r.harness);
+      expect(lines.filter((l) => l.event === "acted")).toHaveLength(1);
+      const states = [a, b].map((d) => decisionRow(t.r.harness, d.id)?.state);
+      expect(states.filter((state) => state === "consumed")).toHaveLength(1);
+    },
+    SLOW,
+  );
 
   test("an action whose outcome is unknown keeps its use until it is settled", async () => {
     const outcomes: readonly [string, () => Promise<Settlement>][] = [
@@ -1314,22 +1376,27 @@ describe("a use is counted when it is claimed", () => {
     return { arrived: () => arrived, open: met.open };
   }
 
-  test("two executors that both read before either claims act once, under a cap or one at a time", async () => {
-    for (const rule of ["a cap of one use", "one at a time"] as const) {
-      const t = await setup();
-      ruleOf(await enable(t, rule === "a cap of one use" ? { maxUses: 1 } : {}));
-      if (rule === "one at a time") t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
-      await decision(t.r.harness);
-      await decision(t.r.harness);
-      const met = meetBeforeClaim(t);
-      await racedPasses(t, met.open);
-      expect([rule, met.arrived()]).toEqual([rule, 2]);
-      expect([rule, t.s.effects]).toEqual([rule, 1]);
-      const lines = linesOf(t.r.harness);
-      expect([rule, lines.filter((l) => l.event === "acted").length]).toEqual([rule, 1]);
-      expect([rule, lines.filter((l) => l.event === "decided").length]).toEqual([rule, 1]);
-    }
-  });
+  test(
+    "two executors that both read before either claims act once, under a cap or one at a time",
+    async () => {
+      for (const rule of ["a cap of one use", "one at a time"] as const) {
+        const t = await setup();
+        ruleOf(await enable(t, rule === "a cap of one use" ? { maxUses: 1 } : {}));
+        if (rule === "one at a time")
+          t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
+        await decision(t.r.harness);
+        await decision(t.r.harness);
+        const met = meetBeforeClaim(t);
+        await racedPasses(t, met.open);
+        expect([rule, met.arrived()]).toEqual([rule, 2]);
+        expect([rule, t.s.effects]).toEqual([rule, 1]);
+        const lines = linesOf(t.r.harness);
+        expect([rule, lines.filter((l) => l.event === "acted").length]).toEqual([rule, 1]);
+        expect([rule, lines.filter((l) => l.event === "decided").length]).toEqual([rule, 1]);
+      }
+    },
+    SLOW,
+  );
 
   test("a claim that cannot be written: nothing is spent, nothing acts, and a person decides", async () => {
     if (process.getuid?.() === 0) return; // root writes through a read-only file
@@ -1355,96 +1422,105 @@ describe("a use is counted when it is claimed", () => {
     expect(events(t.r.harness)).not.toContain("decided");
   });
 
-  test("a second execute for a claimed decision writes nothing, and its claim still counts", async () => {
-    for (const rule of ["a cap of one use", "one at a time"] as const) {
-      const t = await setup();
-      const ruleId = ruleOf(await enable(t, rule === "a cap of one use" ? { maxUses: 1 } : {}));
-      if (rule === "one at a time") t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
-      const d1 = await decision(t.r.harness);
-      const held = deferred();
-      // A safety net only: the test opens it itself once the second pass is done.
-      const timer = setTimeout(held.open, 2_000);
-      let started!: () => void;
-      const acting = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      let running = 0;
-      let maxRunning = 0;
-      t.s.duringEffect = async () => {
-        running += 1;
-        maxRunning = Math.max(maxRunning, running);
-        started();
-        await held.promise;
-        running -= 1;
-      };
-      const first = apply(t);
-      await acting;
-      // The same decision is sent to its executor again while its effect runs.
-      const again = await t.r.service.commands.submit({
-        kind: KINDS.execute,
-        actor: "sys:executor",
-        target: `${HRN}/decision/${d1.id}`,
-        ledger: { harness: t.r.harness },
-        via: "system",
-        authority: { kind: "delegation", rule: ruleId, revision: 1 },
-      });
-      expect(again.ok).toBe(true);
-      expect(
-        linesOf(t.r.harness)
-          .filter((l) => l.decision === d1.id)
-          .map((l) => l.event),
-      ).toEqual(["checked", "planned", "decided"]);
-      const d2 = await decision(t.r.harness);
-      t.r.clock.now += 2000;
-      await apply(t);
-      expect([rule, t.s.effects, maxRunning]).toEqual([rule, 1, 1]);
-      expect(decisionRow(t.r.harness, d2.id)?.state).not.toBe("consumed");
-      clearTimeout(timer);
-      held.open();
-      await first;
-      expect(
-        linesOf(t.r.harness)
-          .filter((l) => l.decision === d1.id)
-          .map((l) => l.event),
-      ).toEqual(["checked", "planned", "decided", "acted", "watch-started"]);
-    }
-  });
-
-  test("a refusal another pass logs for a claimed decision does not free the cap", async () => {
-    const t = await setup();
-    ruleOf(await enable(t, { maxUses: 1 }));
-    const d1 = await decision(t.r.harness);
-    await decision(t.r.harness);
-    const release = holdEffects(t);
-    const holding = t.s.duringEffect;
-    const acting = deferred();
-    t.s.duringEffect = async () => {
-      acting.open();
-      await holding?.();
-    };
-    const real = t.action.planRollback;
-    let d1Plans = 0;
-    (t.action as { planRollback: typeof real }).planRollback = async (subject, ctx) => {
-      if (subject.ref === d1.subject.ref) {
-        d1Plans += 1;
-        if (d1Plans === 2) {
-          // The other pass plans d1 once d1 is acting, and cannot plan it: it logs a
-          // refusal of its own for d1.
-          await Promise.race([acting.promise, Bun.sleep(1_000)]);
-          return undefined;
-        }
+  test(
+    "a second execute for a claimed decision writes nothing, and its claim still counts",
+    async () => {
+      for (const rule of ["a cap of one use", "one at a time"] as const) {
+        const t = await setup();
+        const ruleId = ruleOf(await enable(t, rule === "a cap of one use" ? { maxUses: 1 } : {}));
+        if (rule === "one at a time")
+          t.s.oneAtATime = (log) => !log.some((l) => l.event === "acted");
+        const d1 = await decision(t.r.harness);
+        const held = deferred();
+        // A safety net only: the test opens it itself once the second pass is done.
+        const timer = setTimeout(held.open, 2_000);
+        let started!: () => void;
+        const acting = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        let running = 0;
+        let maxRunning = 0;
+        t.s.duringEffect = async () => {
+          running += 1;
+          maxRunning = Math.max(maxRunning, running);
+          started();
+          await held.promise;
+          running -= 1;
+        };
+        const first = apply(t);
+        await acting;
+        // The same decision is sent to its executor again while its effect runs.
+        const again = await t.r.service.commands.submit({
+          kind: KINDS.execute,
+          actor: "sys:executor",
+          target: `${HRN}/decision/${d1.id}`,
+          ledger: { harness: t.r.harness },
+          via: "system",
+          authority: { kind: "delegation", rule: ruleId, revision: 1 },
+        });
+        expect(again.ok).toBe(true);
+        expect(
+          linesOf(t.r.harness)
+            .filter((l) => l.decision === d1.id)
+            .map((l) => l.event),
+        ).toEqual(["checked", "planned", "decided"]);
+        const d2 = await decision(t.r.harness);
+        t.r.clock.now += 2000;
+        await apply(t);
+        expect([rule, t.s.effects, maxRunning]).toEqual([rule, 1, 1]);
+        expect(decisionRow(t.r.harness, d2.id)?.state).not.toBe("consumed");
+        clearTimeout(timer);
+        held.open();
+        await first;
+        expect(
+          linesOf(t.r.harness)
+            .filter((l) => l.decision === d1.id)
+            .map((l) => l.event),
+        ).toEqual(["checked", "planned", "decided", "acted", "watch-started"]);
       }
-      return real(subject, ctx);
-    };
-    await Promise.all([apply(t).finally(release), apply(t).finally(release)]);
-    expect(d1Plans).toBe(2);
-    expect(
-      linesOf(t.r.harness).some(
-        (l) => l.decision === d1.id && l.event === "refused" && l.cmd === undefined,
-      ),
-    ).toBe(true);
-    expect(t.s.effects).toBe(1);
-  });
+    },
+    SLOW,
+  );
+
+  test(
+    "a refusal another pass logs for a claimed decision does not free the cap",
+    async () => {
+      const t = await setup();
+      ruleOf(await enable(t, { maxUses: 1 }));
+      const d1 = await decision(t.r.harness);
+      await decision(t.r.harness);
+      const release = holdEffects(t);
+      const holding = t.s.duringEffect;
+      const acting = deferred();
+      t.s.duringEffect = async () => {
+        acting.open();
+        await holding?.();
+      };
+      const real = t.action.planRollback;
+      let d1Plans = 0;
+      (t.action as { planRollback: typeof real }).planRollback = async (subject, ctx) => {
+        if (subject.ref === d1.subject.ref) {
+          d1Plans += 1;
+          if (d1Plans === 2) {
+            // The other pass plans d1 once d1 is acting, and cannot plan it: it logs a
+            // refusal of its own for d1.
+            await Promise.race([acting.promise, Bun.sleep(1_000)]);
+            return undefined;
+          }
+        }
+        return real(subject, ctx);
+      };
+      await Promise.all([apply(t).finally(release), apply(t).finally(release)]);
+      expect(d1Plans).toBe(2);
+      expect(
+        linesOf(t.r.harness).some(
+          (l) => l.decision === d1.id && l.event === "refused" && l.cmd === undefined,
+        ),
+      ).toBe(true);
+      expect(t.s.effects).toBe(1);
+    },
+    SLOW,
+  );
 });
 
 // Root writes a file whatever its mode says.
@@ -1746,49 +1822,57 @@ describe.skipIf(process.getuid?.() === 0)("what can't be written down changes no
     expect(t.s.effects).toBe(1);
   });
 
-  test("two passes at once ask again once for one grant", async () => {
-    const t = await setup();
-    ruleOf(await enable(t));
-    const d = await decision(t.r.harness);
-    t.s.duringRevision = async () => {
-      t.s.duringRevision = undefined;
-      chmodSync(decisionsFile(t), 0o400);
-    };
-    await apply(t);
-    chmodSync(decisionsFile(t), 0o600);
-    await Promise.all([apply(t), apply(t)]);
-    expect(askedAgain(t, d)).toHaveLength(1);
-    for (let pass = 0; pass < 2; pass += 1) await apply(t);
-    expect([t.s.effects, askedAgain(t, d).length]).toEqual([1, 1]);
-  });
+  test(
+    "two passes at once ask again once for one grant",
+    async () => {
+      const t = await setup();
+      ruleOf(await enable(t));
+      const d = await decision(t.r.harness);
+      t.s.duringRevision = async () => {
+        t.s.duringRevision = undefined;
+        chmodSync(decisionsFile(t), 0o400);
+      };
+      await apply(t);
+      chmodSync(decisionsFile(t), 0o600);
+      await Promise.all([apply(t), apply(t)]);
+      expect(askedAgain(t, d)).toHaveLength(1);
+      for (let pass = 0; pass < 2; pass += 1) await apply(t);
+      expect([t.s.effects, askedAgain(t, d).length]).toEqual([1, 1]);
+    },
+    SLOW,
+  );
 
-  test("asking again for one grant twice opens one decision, and a grant that is spent stays so", async () => {
-    const t = await setup();
-    const rule = ruleOf(await enable(t));
-    const d = await decision(t.r.harness);
-    await t.r.service.decisions.resolveDelegated({
-      harnessDir: t.r.harness,
-      ref: d.id,
-      delegation: { rule, revision: 1 },
-      appliedBy: "sys:scheduler",
-    });
-    const row = decisionRow(t.r.harness, d.id) as NonNullable<ReturnType<typeof decisionRow>>;
-    const again = () => reask(t.r.harness, row, "re-asked", undefined, t.r.clock.now);
-    chmodSync(decisionsFile(t), 0o400);
-    expect(await again()).toBeUndefined();
-    chmodSync(decisionsFile(t), 0o600);
-    expect(decisionRow(t.r.harness, d.id)?.state).toBe("granted");
-    const answers = await Promise.all([again(), again()]);
-    expect(answers.filter((id) => id !== undefined)).toHaveLength(1);
-    expect(askedAgain(t, d)).toHaveLength(1);
-    const e = await decision(t.r.harness);
-    await apply(t);
-    const spent = decisionRow(t.r.harness, e.id) as typeof row;
-    expect(spent.state).toBe("consumed");
-    const both = [1, 2].map(() => reask(t.r.harness, spent, "re-asked", undefined, NOW));
-    expect((await Promise.all(both)).filter((id) => id !== undefined)).toHaveLength(1);
-    expect(decisionRow(t.r.harness, e.id)?.state).toBe("consumed");
-  });
+  test(
+    "asking again for one grant twice opens one decision, and a grant that is spent stays so",
+    async () => {
+      const t = await setup();
+      const rule = ruleOf(await enable(t));
+      const d = await decision(t.r.harness);
+      await t.r.service.decisions.resolveDelegated({
+        harnessDir: t.r.harness,
+        ref: d.id,
+        delegation: { rule, revision: 1 },
+        appliedBy: "sys:scheduler",
+      });
+      const row = decisionRow(t.r.harness, d.id) as NonNullable<ReturnType<typeof decisionRow>>;
+      const again = () => reask(t.r.harness, row, "re-asked", undefined, t.r.clock.now);
+      chmodSync(decisionsFile(t), 0o400);
+      expect(await again()).toBeUndefined();
+      chmodSync(decisionsFile(t), 0o600);
+      expect(decisionRow(t.r.harness, d.id)?.state).toBe("granted");
+      const answers = await Promise.all([again(), again()]);
+      expect(answers.filter((id) => id !== undefined)).toHaveLength(1);
+      expect(askedAgain(t, d)).toHaveLength(1);
+      const e = await decision(t.r.harness);
+      await apply(t);
+      const spent = decisionRow(t.r.harness, e.id) as typeof row;
+      expect(spent.state).toBe("consumed");
+      const both = [1, 2].map(() => reask(t.r.harness, spent, "re-asked", undefined, NOW));
+      expect((await Promise.all(both)).filter((id) => id !== undefined)).toHaveLength(1);
+      expect(decisionRow(t.r.harness, e.id)?.state).toBe("consumed");
+    },
+    SLOW,
+  );
 
   test("an owner's yes that is claimed makes its rule, and one whose rule has no line yet is finished", async () => {
     const t = await setup();
@@ -1895,56 +1979,60 @@ describe.skipIf(process.getuid?.() === 0)("what can't be written down changes no
 });
 
 describe("a change that lands while the effect reads the subject wins", () => {
-  test("a revoke, a member's pause or a new revision of the rule: nothing acts", async () => {
-    const changes = {
-      revoke: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
-        expect(
-          await t.service.revoke(t.harness, { rule, actor: OWNER_LOCAL, cmd: mintId("cmd") }),
-        ).toMatchObject({ ok: true });
-      },
-      pause: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
-        expect(
-          await t.service.pause(t.harness, { rule, actor: OWNER_LOCAL, cmd: mintId("cmd") }),
-        ).toMatchObject({ ok: true });
-      },
-      change: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
-        const page = await t.service.previewRule(t.harness, {
-          rule,
-          mode: "change",
-          terms: { days: 3 },
-        });
-        if (!page.ok) throw new Error("no page");
-        expect(
-          await t.service.update(t.harness, {
+  test(
+    "a revoke, a member's pause or a new revision of the rule: nothing acts",
+    async () => {
+      const changes = {
+        revoke: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
+          expect(
+            await t.service.revoke(t.harness, { rule, actor: OWNER_LOCAL, cmd: mintId("cmd") }),
+          ).toMatchObject({ ok: true });
+        },
+        pause: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
+          expect(
+            await t.service.pause(t.harness, { rule, actor: OWNER_LOCAL, cmd: mintId("cmd") }),
+          ).toMatchObject({ ok: true });
+        },
+        change: async (t: Awaited<ReturnType<typeof setup>>, rule: string) => {
+          const page = await t.service.previewRule(t.harness, {
             rule,
-            expect: 1,
+            mode: "change",
             terms: { days: 3 },
-            consequencesDigest: page.page.consequencesDigest as string,
-            confirm: "codebase-steward",
-            actor: OWNER_LOCAL,
-            cmd: mintId("cmd"),
-          }),
-        ).toMatchObject({ ok: true });
-      },
-    } as const;
-    for (const [name, land] of Object.entries(changes)) {
-      const t = await setup();
-      const ruleId = ruleOf(await enable(t, { maxUses: 5 }));
-      const d = await decision(t.r.harness);
-      let calls = 0;
-      t.s.duringRevision = async () => {
-        calls += 1;
-        await land(t, ruleId);
-      };
-      await apply(t);
-      expect([name, calls]).toEqual([name, 1]);
-      expect([name, t.s.effects]).toEqual([name, 0]);
-      expect([name, decisionRow(t.r.harness, d.id)?.state]).not.toEqual([name, "consumed"]);
-      const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
-      expect([name, mine.some((l) => l.event === "decided")]).toEqual([name, false]);
-      expect([name, mine.at(-1)?.event]).toEqual([name, "refused"]);
-    }
-  });
+          });
+          if (!page.ok) throw new Error("no page");
+          expect(
+            await t.service.update(t.harness, {
+              rule,
+              expect: 1,
+              terms: { days: 3 },
+              consequencesDigest: page.page.consequencesDigest as string,
+              confirm: "codebase-steward",
+              actor: OWNER_LOCAL,
+              cmd: mintId("cmd"),
+            }),
+          ).toMatchObject({ ok: true });
+        },
+      } as const;
+      for (const [name, land] of Object.entries(changes)) {
+        const t = await setup();
+        const ruleId = ruleOf(await enable(t, { maxUses: 5 }));
+        const d = await decision(t.r.harness);
+        let calls = 0;
+        t.s.duringRevision = async () => {
+          calls += 1;
+          await land(t, ruleId);
+        };
+        await apply(t);
+        expect([name, calls]).toEqual([name, 1]);
+        expect([name, t.s.effects]).toEqual([name, 0]);
+        expect([name, decisionRow(t.r.harness, d.id)?.state]).not.toEqual([name, "consumed"]);
+        const mine = linesOf(t.r.harness).filter((l) => l.decision === d.id);
+        expect([name, mine.some((l) => l.event === "decided")]).toEqual([name, false]);
+        expect([name, mine.at(-1)?.event]).toEqual([name, "refused"]);
+      }
+    },
+    SLOW,
+  );
 });
 
 describe("every grant acts, goes back to a person, or stays counted", () => {
@@ -2597,6 +2685,511 @@ describe("watches", () => {
       reason: "kept-by-member",
     });
     expect(cmd).toMatch(/^cmd_/);
+  });
+});
+
+describe("a rollback that is followed across passes", () => {
+  type T = Awaited<ReturnType<typeof setup>>;
+  /** An action a rule took, watched, whose signal then fails. */
+  async function regressed(options: Parameters<typeof setup>[0] = { follow: "wait" }) {
+    const t = await setup(options);
+    const ruleId = ruleOf(await enable(t));
+    await decision(t.r.harness);
+    await apply(t);
+    t.s.signal = "regression";
+    const cmd = linesOf(t.r.harness).find((l) => l.event === "acted")?.cmd as string;
+    t.r.clock.now += 1000;
+    return { t, ruleId, cmd };
+  }
+  const later = (t: T) => {
+    t.r.clock.now += 60_000;
+    return apply(t);
+  };
+  const keep = (t: T, watch: string) =>
+    t.service.keepWatch(t.harness, { watch, actor: OWNER_LOCAL, cmd: mintId("cmd") });
+  const count = (t: T, event: string) => events(t.r.harness).filter((e) => e === event).length;
+  const why = (t: T, id: string) => {
+    const row = ruleState(t.r.harness, id);
+    return [row?.state, row?.reason];
+  };
+  /** Close what a rule's move is written to, its claims too; answers what opens it again. */
+  function closeRule(t: T, id: string): () => void {
+    const ledger = delegationsLedger(t.r.harness);
+    const file = join(t.r.harness, segmentRel(ledger.records, 1));
+    const claims = join(t.r.harness, ledger.claims, "gen", id);
+    chmodSync(file, 0o400);
+    chmodSync(claims, 0o500);
+    return () => {
+      chmodSync(claims, 0o700);
+      chmodSync(file, 0o600);
+    };
+  }
+  // A folder's mode stops no one on Windows, and root writes whatever a mode says.
+  const cannotClose = process.platform === "win32" || process.getuid?.() === 0;
+
+  test("once its last step is claimed nobody keeps the change, and it goes to its end", async () => {
+    const { t, ruleId, cmd } = await regressed({ follow: "ready" });
+    let kept: unknown;
+    t.s.duringLastStep = async () => {
+      kept = await keep(t, cmd);
+      return { state: "unknown", outcome: outcomeOf("unavailable") };
+    };
+    // Whether the step was done is not known: the watch stays open, and no keep is taken.
+    expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+    const refused = { ok: false, code: "conflict", reason: "Its revert is being merged now." };
+    expect(kept).toEqual(refused);
+    expect(await keep(t, cmd)).toEqual(refused);
+    t.s.duringLastStep = undefined;
+    expect(await later(t)).toMatchObject({ rolledBack: 1 });
+    expect([t.s.lastSteps, count(t, "rollback-merging"), count(t, "kept")]).toEqual([2, 1, 0]);
+    expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+    expect(await keep(t, cmd)).toMatchObject({ code: "not-found" });
+  });
+
+  test("a change kept before the last step is claimed stays, and the rule says a member did it", async () => {
+    const { t, ruleId, cmd } = await regressed();
+    await apply(t);
+    expect(why(t, ruleId)).toEqual(["suspended", "rollback-pending"]);
+    expect(await keep(t, cmd)).toEqual({ ok: true });
+    t.s.follow = "ready";
+    expect(await later(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+    expect([t.s.lastSteps, linesOf(t.r.harness).at(-1)?.event]).toEqual([0, "kept"]);
+    expect(why(t, ruleId)).toEqual(["suspended", "paused-by-member"]);
+  });
+
+  test.skipIf(cannotClose)("a keep that can't be written down is not taken", async () => {
+    const { t, cmd } = await regressed();
+    await apply(t);
+    const log = join(t.r.harness, segmentRel(delegationLogLedger(t.r.harness).records, 1));
+    chmodSync(log, 0o400);
+    const answer = await keep(t, cmd);
+    chmodSync(log, 0o600);
+    expect(answer).toMatchObject({ ok: false, code: "unavailable" });
+    expect(count(t, "kept")).toBe(0);
+  });
+
+  test("a rule paused when its rollback ended without saying so says it on the next pass", async () => {
+    const { t, ruleId, cmd } = await regressed();
+    await apply(t);
+    // What a process that stopped right after the closing line leaves.
+    const [begun] = linesOf(t.r.harness).filter((l) => l.event === "rollback-pending");
+    const { watch: _watch, ...base } = begun as DelegationLogLine;
+    await appendDelegationLog(t.r.harness, { ...base, event: "rollback-failed", cmd });
+    expect(why(t, ruleId)).toEqual(["suspended", "rollback-pending"]);
+    await later(t);
+    expect(why(t, ruleId)).toEqual(["suspended", "rollback-failed"]);
+  });
+
+  test.skipIf(cannotClose)(
+    "a pause that fails when the rollback begins is made before its end is written down",
+    async () => {
+      const { t, ruleId } = await regressed({ follow: "ready" });
+      const open = closeRule(t, ruleId);
+      let atStep: unknown;
+      t.s.duringLastStep = async () => {
+        atStep = why(t, ruleId);
+        open();
+        return undefined;
+      };
+      expect(await apply(t)).toMatchObject({ rolledBack: 1, suspended: 1 });
+      expect(atStep).toEqual(["enabled", undefined]);
+      expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+      expect(count(t, "rolled-back")).toBe(1);
+    },
+  );
+
+  test.skipIf(cannotClose)(
+    "while a rule can't be paused its rollback is not closed or counted, whether it takes one step or more",
+    async () => {
+      for (const follow of ["ready", undefined] as const) {
+        const { t, ruleId } = await regressed(follow === undefined ? {} : { follow });
+        const open = closeRule(t, ruleId);
+        expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0, suspended: 0 });
+        expect([why(t, ruleId)[0], count(t, "rolled-back")]).toEqual(["enabled", 0]);
+        open();
+        if (follow !== undefined) t.s.follow = "done";
+        expect(await later(t)).toMatchObject({ rolledBack: 1, suspended: 1 });
+        expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+        await later(t);
+        expect(count(t, "rolled-back")).toBe(1);
+      }
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "an end that can't be written down is neither counted nor audited, and the next pass writes it once",
+    async () => {
+      for (const follow of ["ready", undefined] as const) {
+        const outcomes: unknown[] = [];
+        const audit: AuditSinkFor = () => ({ append: (r) => void outcomes.push(r.outcome) });
+        const { t, ruleId } = await regressed({
+          audit,
+          ...(follow !== undefined ? { follow } : {}),
+        });
+        const log = join(t.r.harness, segmentRel(delegationLogLedger(t.r.harness).records, 1));
+        if (follow === undefined) chmodSync(log, 0o400);
+        t.s.duringLastStep = async () => {
+          chmodSync(log, 0o400);
+          return undefined;
+        };
+        expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+        chmodSync(log, 0o600);
+        expect(outcomes).not.toContain("rolled-back");
+        expect(count(t, "rolled-back")).toBe(0);
+        expect(why(t, ruleId)[0]).toBe("suspended");
+        if (follow !== undefined) t.s.follow = "done";
+        expect(await later(t)).toMatchObject({ rolledBack: 1 });
+        await later(t);
+        expect(outcomes.filter((o) => o === "rolled-back")).toHaveLength(1);
+        expect(count(t, "rolled-back")).toBe(1);
+        expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+      }
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "while part of the log can't be read no last step is taken and no keep, and then both go on",
+    async () => {
+      _setRollBytesForTest(200);
+      try {
+        for (const hidden of ["checked", "planned", "acted", "rollback-pending"]) {
+          const { t, ruleId, cmd } = await regressed();
+          await apply(t);
+          const { records } = delegationLogLedger(t.r.harness);
+          const dir = join(t.r.harness, dirname(segmentRel(records, 1)));
+          const segment = readdirSync(dir).find((name) =>
+            readFileSync(join(dir, name), "utf8").includes(`"event":"${hidden}"`),
+          ) as string;
+          chmodSync(join(dir, segment), 0);
+          t.s.follow = "ready";
+          let looks = 0;
+          t.s.afterLook = () => {
+            looks += 1;
+          };
+          const pass = await later(t);
+          // Without its plan it is not known what the rollback is of: nothing is asked about it.
+          expect([hidden, looks > 0]).toEqual([hidden, hidden !== "planned"]);
+          const kept = await keep(t, cmd);
+          chmodSync(join(dir, segment), 0o600);
+          expect([hidden, pass]).toMatchObject([hidden, { rolledBack: 0, rollbackFailed: 0 }]);
+          expect(kept).toMatchObject({ ok: false, code: "unavailable" });
+          expect([t.s.lastSteps, count(t, "kept"), count(t, "rollback-merging")]).toEqual([
+            0, 0, 0,
+          ]);
+          expect([hidden, await later(t)]).toMatchObject([hidden, { rolledBack: 1 }]);
+          expect([t.s.lastSteps, count(t, "rolled-back")]).toEqual([1, 1]);
+          expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+        }
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "a rollback that has not begun when part of the log can't be read is not given up",
+    async () => {
+      _setRollBytesForTest(200);
+      try {
+        // What it undoes is there, or is in the part that can't be read: then nothing is started.
+        for (const [hidden, started] of [
+          [["checked"], 1],
+          [["decided"], 1],
+          [["planned"], 0],
+          [["decided", "acted"], 0],
+        ] as const) {
+          const { t, ruleId } = await regressed();
+          // Its watch is on record already.
+          t.s.signal = "healthy";
+          await apply(t);
+          t.s.signal = "regression";
+          const { records } = delegationLogLedger(t.r.harness);
+          const segments = hidden.map((event) =>
+            join(t.r.harness, segmentRel(records, events(t.r.harness).indexOf(event) + 1)),
+          );
+          expect(segments.map((file) => readFileSync(file, "utf8")).join("")).toContain(
+            `"event":"${hidden.at(-1)}"`,
+          );
+          const modes = (mode: number) => {
+            for (const file of segments) chmodSync(file, mode);
+          };
+          modes(0);
+          const pass = await apply(t).finally(() => modes(0o600));
+          expect([hidden, pass]).toMatchObject([hidden, { rolledBack: 0, rollbackFailed: 0 }]);
+          expect([hidden, t.s.rollbacks, count(t, "rollback-pending")]).toEqual([
+            hidden,
+            started,
+            started,
+          ]);
+          t.s.follow = "ready";
+          expect([hidden, await later(t)]).toMatchObject([hidden, { rolledBack: 1 }]);
+          expect([t.s.lastSteps, count(t, "rolled-back")]).toEqual([1, 1]);
+          expect(why(t, ruleId)).toEqual(["suspended", "rolled-back"]);
+        }
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "a rule paused before the log could say that its rollback began says in the end how that ended",
+    async () => {
+      for (const steps of [["ready"], ["wait", "done"]] as const) {
+        const { t, ruleId } = await regressed();
+        const log = join(t.r.harness, segmentRel(delegationLogLedger(t.r.harness).records, 1));
+        chmodSync(log, 0o400);
+        const pass = await apply(t).finally(() => chmodSync(log, 0o600));
+        expect(pass).toMatchObject({ rolledBack: 0, rollbackFailed: 0, suspended: 1 });
+        expect(why(t, ruleId)).toEqual(["suspended", "rollback-failed"]);
+        for (const step of steps) {
+          t.s.follow = step;
+          await later(t);
+          const reason = step === "wait" ? "rollback-pending" : "rolled-back";
+          expect([step, why(t, ruleId)]).toEqual([step, ["suspended", reason]]);
+        }
+        expect(count(t, "rolled-back")).toBe(1);
+      }
+    },
+    SLOW,
+  );
+
+  test("a change kept between the pause and the end of a failed rollback stays, and the rule says so", async () => {
+    const { t, ruleId, cmd } = await regressed({});
+    t.s.rollbackOk = false;
+    let state: "waiting" | "looking" | "kept" = "waiting";
+    _setIoTapForTest({
+      open: () => {
+        if (state !== "waiting") return;
+        state = "looking";
+        const isPaused = why(t, ruleId)[0] === "suspended";
+        state = isPaused ? "kept" : "waiting";
+        if (!isPaused) return;
+        const at = new Date(t.r.clock.now).toISOString();
+        const line = { v: 1, at, event: "kept", rule: ruleId, revision: 1, cmd };
+        append(delegationLogLedger(t.r.harness), line as never);
+      },
+    });
+    const pass = await apply(t).finally(() => _setIoTapForTest(undefined));
+    expect(state as string).toBe("kept");
+    expect(pass).toMatchObject({ rolledBack: 0, rollbackFailed: 0, suspended: 1 });
+    expect([count(t, "kept"), count(t, "rollback-failed")]).toEqual([1, 0]);
+    expect(why(t, ruleId)).toEqual(["suspended", "paused-by-member"]);
+  });
+
+  test("how an earlier rollback of a rule ended says nothing about the pause for a later one", async () => {
+    const { t, ruleId } = await regressed({});
+    t.s.rollbackOk = false;
+    const [acted] = linesOf(t.r.harness).filter((l) => l.event === "acted");
+    const earlier = {
+      ...(acted as DelegationLogLine),
+      at: new Date(Date.parse(ruleState(t.r.harness, ruleId)?.at as string) - 1).toISOString(),
+      cmd: mintId("cmd"),
+    };
+    await appendDelegationLog(t.r.harness, { ...earlier, event: "rollback-pending" });
+    await appendDelegationLog(t.r.harness, { ...earlier, event: "rolled-back" });
+    for (let n = 0; n < 2; n += 1) {
+      await later(t);
+      expect(why(t, ruleId)).toEqual(["suspended", "rollback-failed"]);
+    }
+  });
+
+  /** A rollback that was given for a command, and what its process left: nothing in the log. */
+  const given = (t: T, rule: string, cmd: string, at: number) =>
+    plantReceipt(commandsLedgerOf(t.r.harness), {
+      id: mintId("cmd"),
+      kind: KINDS.rollback,
+      target: `${HRN}/cmd/${cmd}`,
+      actor: "sys:executor",
+      via: "system",
+      state: "failed",
+      acceptedAt: new Date(at).toISOString(),
+      authority: { kind: "delegation", rule, revision: 1, clause: "rollback" },
+    } as never);
+
+  test("a rule whose rollback was given and never closed decides nothing, and the pass closes it", async () => {
+    const { t, ruleId, cmd } = await regressed({});
+    t.s.rollbackOk = false;
+    given(t, ruleId, cmd, t.r.clock.now);
+    const d = await decision(t.r.harness);
+    expect(await later(t)).toMatchObject({ decided: 0, rollbackFailed: 1, suspended: 1 });
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "pending"]);
+    expect(why(t, ruleId)).toEqual(["suspended", "rollback-failed"]);
+  });
+
+  test(
+    "a rule written after its rollback was given, or whose watch is over, still decides",
+    async () => {
+      for (const what of ["written later", "over"]) {
+        const { t, ruleId, cmd } = await regressed({});
+        t.s.signal = "healthy";
+        const row = Date.parse(ruleState(t.r.harness, ruleId)?.at as string);
+        given(t, ruleId, cmd, what === "over" ? t.r.clock.now : row - 1);
+        if (what === "over") {
+          expect(await keep(t, cmd)).toEqual({ ok: true });
+        }
+        await decision(t.r.harness);
+        expect([what, await later(t)]).toMatchObject([what, { decided: 1 }]);
+        expect([what, t.s.effects]).toEqual([what, 2]);
+      }
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "a rollback that failed in one step while its rule can't be paused: the rule decides nothing meanwhile",
+    async () => {
+      const { t, ruleId } = await regressed({});
+      t.s.rollbackOk = false;
+      const open = closeRule(t, ruleId);
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 0, suspended: 0 });
+      const d = await decision(t.r.harness);
+      expect(await later(t)).toMatchObject({ decided: 0, rollbackFailed: 0 });
+      expect([why(t, ruleId)[0], t.s.effects]).toEqual(["enabled", 1]);
+      expect(decisionRow(t.r.harness, d.id)?.state).toBe("pending");
+      open();
+      expect(await later(t)).toMatchObject({ decided: 0, rollbackFailed: 1, suspended: 1 });
+    },
+  );
+
+  test.skipIf(cannotClose)(
+    "while the commands can't be read a rule with an open watch decides nothing",
+    async () => {
+      const { t } = await regressed({});
+      t.s.signal = "healthy";
+      const d = await decision(t.r.harness);
+      const file = join(t.r.harness, segmentRel(commandsLedgerOf(t.r.harness).records, 1));
+      chmodSync(file, 0);
+      const pass = await apply(t).finally(() => chmodSync(file, 0o600));
+      expect(pass).toMatchObject({ decided: 0 });
+      expect(decisionRow(t.r.harness, d.id)?.state).toBe("pending");
+      expect(await apply(t)).toMatchObject({ decided: 1 });
+    },
+  );
+
+  test("a rollback that is given between a rule's yes and its effect stops the effect", async () => {
+    const { t, ruleId, cmd } = await regressed({});
+    t.s.signal = "healthy";
+    const d = await decision(t.r.harness);
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      given(t, ruleId, cmd, t.r.clock.now);
+    };
+    await apply(t);
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "superseded"]);
+  });
+
+  test.skipIf(cannotClose)(
+    "part of the log that goes after the pass's look, or while the command asks the host, stops its last step",
+    async () => {
+      _setRollBytesForTest(200);
+      try {
+        for (const when of ["look", "command"]) {
+          const { t } = await regressed();
+          await apply(t);
+          const { records } = delegationLogLedger(t.r.harness);
+          // The segment of the line that says what the rollback undoes.
+          const acted = join(
+            t.r.harness,
+            segmentRel(records, events(t.r.harness).indexOf("acted") + 1),
+          );
+          expect(readFileSync(acted, "utf8")).toContain('"event":"acted"');
+          const hide = () => chmodSync(acted, 0);
+          if (when === "command") t.s.beforeClaim = hide;
+          else t.s.afterLook = hide;
+          t.s.follow = "ready";
+          const pass = await later(t).finally(() => chmodSync(acted, 0o600));
+          expect([when, pass]).toMatchObject([when, { rolledBack: 0, rollbackFailed: 0 }]);
+          expect(t.s.lastSteps).toBe(0);
+          t.s.beforeClaim = undefined;
+          t.s.afterLook = undefined;
+          expect(await later(t)).toMatchObject({ rolledBack: 1 });
+        }
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+    SLOW,
+  );
+
+  /** A rule still on although its rollback began: its process stopped before it paused the rule. */
+  async function stillOn() {
+    const { t, ruleId, cmd } = await regressed();
+    const [acted] = linesOf(t.r.harness).filter((l) => l.event === "acted");
+    const line: DelegationLogLine = {
+      ...(acted as DelegationLogLine),
+      at: new Date(t.r.clock.now).toISOString(),
+      event: "rollback-pending",
+      reason: "regression",
+      watch: {
+        pr: 13,
+        headSha: "c".repeat(40),
+        until: new Date(t.r.clock.now + 3_600_000).toISOString(),
+      },
+    };
+    await appendDelegationLog(t.r.harness, line);
+    expect(why(t, ruleId)).toEqual(["enabled", undefined]);
+    return { t, ruleId, cmd, line };
+  }
+
+  test("a rule whose rollback began is paused before any decision is looked at", async () => {
+    const { t, ruleId } = await stillOn();
+    const d = await decision(t.r.harness);
+    expect(await later(t)).toMatchObject({ decided: 0, suspended: 1 });
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "pending"]);
+    expect(why(t, ruleId)).toEqual(["suspended", "rollback-pending"]);
+  });
+
+  test.skipIf(cannotClose)(
+    "a rule whose rollback began and that can't be paused decides nothing, and its rollback is followed",
+    async () => {
+      const { t, ruleId } = await stillOn();
+      const d = await decision(t.r.harness);
+      const open = closeRule(t, ruleId);
+      t.s.follow = "ready";
+      expect(await later(t)).toMatchObject({ decided: 0, suspended: 0, rolledBack: 0 });
+      expect([t.s.effects, t.s.lastSteps]).toEqual([1, 1]);
+      expect(decisionRow(t.r.harness, d.id)?.state).toBe("pending");
+      open();
+      t.s.follow = "done";
+      expect(await later(t)).toMatchObject({ decided: 0, suspended: 1, rolledBack: 1 });
+      expect(t.s.effects).toBe(1);
+    },
+  );
+
+  test("a rule that was on when a member kept the change is paused all the same", async () => {
+    const { t, ruleId, cmd } = await stillOn();
+    expect(await keep(t, cmd)).toEqual({ ok: true });
+    await decision(t.r.harness);
+    expect(await later(t)).toMatchObject({ decided: 0, suspended: 1 });
+    expect(why(t, ruleId)).toEqual(["suspended", "paused-by-member"]);
+  });
+
+  test("a rollback that begins between a rule's yes and its effect stops the effect", async () => {
+    const { t, cmd } = await regressed();
+    t.s.signal = "healthy";
+    const d = await decision(t.r.harness);
+    const [acted] = linesOf(t.r.harness).filter((l) => l.event === "acted");
+    t.s.duringRevision = async () => {
+      t.s.duringRevision = undefined;
+      await appendDelegationLog(t.r.harness, {
+        ...(acted as DelegationLogLine),
+        at: new Date(t.r.clock.now).toISOString(),
+        event: "rollback-pending",
+        cmd,
+        watch: {
+          pr: 13,
+          headSha: "c".repeat(40),
+          until: new Date(t.r.clock.now + 3_600_000).toISOString(),
+        },
+      });
+    };
+    await apply(t);
+    expect([t.s.effects, decisionRow(t.r.harness, d.id)?.state]).toEqual([1, "superseded"]);
   });
 });
 

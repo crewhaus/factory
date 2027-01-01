@@ -2,7 +2,8 @@
  * The `delegation-alert` producer (#517): what an owner's merge rule did that a person
  * should hear of, read from the harness's own delegation records.
  *
- * - A merge its watch rolled back (`rolled-back`), and a rollback that could not finish
+ * - A merge that is being rolled back (`rollback-pending`, until the rollback ends), one its
+ *   watch rolled back (`rolled-back`), and a rollback that could not finish
  *   (`rollback-failed`): each heard of at once.
  * - A rule paused for another reason (its owner's access, the agreement, the code host's
  *   rules), and a live rule that ends within three days: each in the digest.
@@ -19,7 +20,13 @@ import {
   LIVE_RULE_STATES,
   isId,
 } from "@crewhaus/control-contract";
-import { controlPaths, readDelegationLog, readDelegations } from "@crewhaus/control-records";
+import {
+  controlPaths,
+  endedWatches,
+  readDelegationLog,
+  readDelegations,
+  rollbackPauseOf,
+} from "@crewhaus/control-records";
 import { type ProducedChoice, type ProducedItem, registerProducer } from "./producers";
 import type { ItemContext } from "./types";
 
@@ -85,13 +92,18 @@ export function delegationAlerts(dir: string, ctx: ItemContext): ProducedItem[] 
   }
   const read = readDelegationLog(dir, { maxLines: LOG_LINES });
   const lines = read.state === "present" ? read.lines : [];
+  const ended = endedWatches(lines);
   for (const line of lines) {
-    if (line.event !== "rolled-back" && line.event !== "rollback-failed") continue;
+    const pending = line.event === "rollback-pending";
+    if (!pending && line.event !== "rolled-back" && line.event !== "rollback-failed") continue;
+    // Said until the rollback ends, or a member keeps the change.
+    if (pending && line.cmd !== undefined && ended.has(line.cmd)) continue;
     if (!isId("rule", line.rule) || line.cmd === undefined || !isId("cmd", line.cmd)) continue;
     const pr = prOf(lines, line.decision);
     const key = `${line.event}:${line.cmd}`;
-    const template =
-      line.event === "rolled-back"
+    const template = pending
+      ? "delegation-alert.rollback-pending"
+      : line.event === "rolled-back"
         ? "delegation-alert.rolled-back"
         : "delegation-alert.rollback-failed";
     out.push({
@@ -119,11 +131,17 @@ export function delegationAlerts(dir: string, ctx: ItemContext): ProducedItem[] 
   const rules = readDelegations(dir);
   for (const rule of rules.state === "present" ? rules.rows : []) {
     if (rule.action !== "merge" || !isId("rule", rule.id)) continue;
+    // One paused for a rollback says how that stands by the log, whatever its own row says yet.
+    const how =
+      rule.reason === "rollback-pending" ? rollbackPauseOf(lines, rule.id)?.reason : rule.reason;
+    const reason = how ?? rule.reason;
+    // While a rollback is under way, or once one ended, its own alert above says it all.
     const paused =
       rule.state === "suspended" &&
-      rule.reason !== undefined &&
-      rule.reason !== "rolled-back" &&
-      rule.reason !== "rollback-failed";
+      reason !== undefined &&
+      how !== "rollback-pending" &&
+      how !== "rolled-back" &&
+      how !== "rollback-failed";
     const ends = Date.parse(rule.expiresAt);
     const ending =
       (LIVE_RULE_STATES as readonly string[]).includes(rule.state) &&
@@ -134,7 +152,7 @@ export function delegationAlerts(dir: string, ctx: ItemContext): ProducedItem[] 
     const key = `${paused ? "suspended" : "ending"}:${rule.id}-${rule.revision}`;
     const template = paused ? "delegation-alert.suspended" : "delegation-alert.ending";
     const params: Record<string, string | number> = paused
-      ? { reason: rule.reason as string, rule: rule.id }
+      ? { reason, rule: rule.id }
       : { date: rule.expiresAt.slice(0, 10), rule: rule.id };
     out.push({
       key,
@@ -158,9 +176,11 @@ export function delegationAlerts(dir: string, ctx: ItemContext): ProducedItem[] 
   return out;
 }
 
-/** A rollback, or one that could not finish, is heard of at once; the rest in the digest. */
+/** A rollback, under way or ended, is heard of at once; the rest in the digest. */
 export function delegationAlertUrgency(item: ProducedItem): "immediate" | "digest" {
-  return item.key.startsWith("rolled-back:") || item.key.startsWith("rollback-failed:")
+  return ["rollback-pending:", "rolled-back:", "rollback-failed:"].some((start) =>
+    item.key.startsWith(start),
+  )
     ? "immediate"
     : "digest";
 }
@@ -173,6 +193,7 @@ export function registerDelegationProducers(): void {
   registered = true;
   registerProducer("delegation-alert", {
     templates: [
+      "delegation-alert.rollback-pending",
       "delegation-alert.rolled-back",
       "delegation-alert.rollback-failed",
       "delegation-alert.suspended",

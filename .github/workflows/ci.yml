@@ -236,8 +236,10 @@ jobs:
   windows-supervision:
     name: ${{ matrix.name }}
     runs-on: windows-latest
-    # A green run takes about 10 min; see `ci` for why every job has a bound.
-    timeout-minutes: 20
+    # A green run takes between 12 and 30 min, by the runner and the part. Most of the
+    # control service's is its merge tests: each starts a code host and dozens of git
+    # programs, and a program starts slowly here. See `ci` for why every job has a bound.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

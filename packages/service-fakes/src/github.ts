@@ -163,6 +163,8 @@ export type FakeGitHub = FakeService & {
   rateLimitNext(count: number, retryAfterSeconds?: number): void;
   /** The next REST request whose path ends with `pathEnd` is answered `status`, once. */
   refuseNext(pathEnd: string, status: number): void;
+  /** Do `act` before the next REST request whose path ends with `pathEnd` is answered, once. */
+  beforeNext(pathEnd: string, act: () => unknown): void;
   /** Set a pull request's reviews, as `GET …/reviews` lists them; its own record moves too. */
   setReviews(
     fullName: string,
@@ -699,6 +701,7 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
   let limited = 0;
   let limitedWait: number | undefined;
   let refused: { readonly pathEnd: string; readonly status: number } | undefined;
+  let before: { readonly pathEnd: string; readonly act: () => unknown } | undefined;
   let interrupt: "error" | "hang" | undefined;
   const hanging: Array<ReadableStreamDefaultController<Uint8Array>> = [];
 
@@ -1133,6 +1136,11 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
         limitedWait !== undefined ? { "retry-after": String(limitedWait) } : {},
       );
     }
+    if (before !== undefined && url.pathname.endsWith(before.pathEnd)) {
+      const { act } = before;
+      before = undefined;
+      await act();
+    }
     if (refused !== undefined && url.pathname.endsWith(refused.pathEnd)) {
       const { status } = refused;
       refused = undefined;
@@ -1248,9 +1256,14 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     addCheckRun: (fullName, sha, run) => {
       const repo = repos.get(fullName);
       if (repo === undefined) throw new Error(`no repository ${fullName}`);
+      const name = run.name ?? "ci";
+      const running = repo.checks.findIndex(
+        (c) => c["head_sha"] === sha && c["name"] === name && c["status"] !== "completed",
+      );
+      if (running >= 0) repo.checks.splice(running, 1);
       repo.checks.push({
         id: ++nextId,
-        name: run.name ?? "ci",
+        name,
         head_sha: sha,
         status: run.status,
         conclusion: run.conclusion ?? null,
@@ -1291,6 +1304,9 @@ export function fakeGitHub(opts: FakeGitHubOptions = {}): FakeGitHub {
     },
     refuseNext: (pathEnd, status) => {
       refused = { pathEnd, status };
+    },
+    beforeNext: (pathEnd, act) => {
+      before = { pathEnd, act };
     },
     submitManifest: (manifest, owner) => app.submitManifest(manifest, owner),
     apps: () => app.apps(),

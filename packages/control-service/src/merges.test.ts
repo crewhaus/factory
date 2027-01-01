@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -20,10 +21,13 @@ import { type DelegationTermsRequest, mintId } from "@crewhaus/control-contract"
 import { CONSEQUENCE_TEMPLATES, RULE_PATH_RE } from "@crewhaus/control-contract/delegation";
 import {
   _setIoTapForTest,
+  _setRollBytesForTest,
+  append,
   appendDelegationLog,
   casAppend,
   clearWorkspaceBindings,
   decisionsLedger,
+  delegationLogLedger,
   deploymentsLedger,
   foldStates,
   openActionDecision,
@@ -75,6 +79,7 @@ import type { DelegationHarness } from "./delegations";
 import type { AreaRuntime } from "./executor";
 import { commandsLedgerOf } from "./ledgers";
 import {
+  CHECKS_SETTLE_MS,
   type MergeDeps,
   createMergeAction,
   mergeItemOf,
@@ -171,16 +176,6 @@ async function steward(
   writeFileSync(join(b.dir, ".env"), `${TOKEN_VARIABLE}=${b.token}\n`, { mode: 0o600 });
   writeHarnessIdentity(b.dir, { id: HRN, slug: "codebase-steward" });
   const runs: { argv: readonly string[]; worktree: string }[] = [];
-  // Between reads of a revert's readiness, the code host's checks on every newer pull
-  // request (a revert) finish green, unless a test says otherwise.
-  const hooks: { pr: number; onSleep?: () => void } = { pr: 0 };
-  hooks.onSleep = () => {
-    for (let n = hooks.pr + 1; n <= hooks.pr + 3; n += 1) {
-      const sha = (b.fake.pullOf(REPO, n)?.["head"] as { sha?: string } | undefined)?.sha;
-      if (sha !== undefined)
-        b.fake.addCheckRun(REPO, sha, { status: "completed", conclusion: "success" });
-    }
-  };
   const deps: MergeDeps = {
     now: () => Date.now(),
     engine: {
@@ -192,7 +187,6 @@ async function steward(
             ? null
             : over.checkRunner,
     },
-    sleep: async () => hooks.onSleep?.(),
   };
   const r = rig({
     harness: b.dir,
@@ -240,10 +234,9 @@ async function steward(
     return { wi, pr, head };
   };
   const { wi, pr, head } = await publishChange(over.change ?? PRODUCT_CHANGE);
-  hooks.pr = pr;
   const harness: DelegationHarness = { dir: b.dir, id: HRN, name: "codebase-steward" };
   const raise = () => raiseMergeDecisions(b.dir, { ...deps, submit: r.service.commands.submit });
-  return { b, r, deps, wi, pr, head, harness, runs, raise, hooks, publishChange, merge };
+  return { b, r, deps, wi, pr, head, harness, runs, raise, publishChange, merge };
 }
 
 let deployed = 0;
@@ -308,6 +301,24 @@ const receiptsOf = (dir: string): readonly Readonly<Record<string, unknown>>[] =
 };
 const apply = (t: Steward) =>
   t.r.service.delegations.apply(t.harness, { appliedBy: "sys:scheduler" });
+
+/** The commit a revert's pull request is at: the first one after the harness's own. */
+const revertHead = (t: Steward) =>
+  (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { sha: string }).sha;
+/** The revert's own checks pass. */
+const greenRevert = (t: Steward) =>
+  t.b.fake.addCheckRun(REPO, revertHead(t), { status: "completed", conclusion: "success" });
+/** One pass, this long after the last. */
+const later = (t: Steward, ms = 60_000) => {
+  t.r.clock.now += ms;
+  return apply(t);
+};
+/** The pass that opens a rollback, then, once the revert's checks pass, the one that ends it. */
+async function rollBack(t: Steward) {
+  expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+  greenRevert(t);
+  return later(t);
+}
 
 describe("the delegated merge path", () => {
   test(
@@ -838,6 +849,25 @@ describe("an earlier merge is waited for by the pull request its rule merged", (
   );
 
   test(
+    "one whose checks fail lets none through: the pass that finds it rolls it back and merges nothing",
+    async () => {
+      const { t, first } = await waiting();
+      t.b.fake.addCheckRun(REPO, first, { status: "completed", conclusion: "failure" });
+      expect(await later(t)).toMatchObject({ decided: 0, rolledBack: 0, rollbackFailed: 0 });
+      expect(merges(t)).toHaveLength(1);
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      expect(events(t.b.dir)).toContain("rollback-pending");
+      const revert = (t.b.fake.pullOf(REPO, t.pr + 2)?.["head"] as { sha: string }).sha;
+      t.b.fake.addCheckRun(REPO, revert, passed);
+      expect(await later(t)).toMatchObject({ decided: 0, rolledBack: 1 });
+      // The merge and its revert, and nothing of the one that waits.
+      expect(merges(t)).toHaveLength(2);
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ state: "open", merged: false });
+    },
+    SLOW,
+  );
+
+  test(
     "one the host puts on another branch keeps the next merge waiting",
     async () => {
       const { t, first } = await waiting();
@@ -938,7 +968,7 @@ describe("a regression rolls the merge back", () => {
         conclusion: "failure",
         name: "ci",
       });
-      const summary = await apply(t);
+      const summary = await rollBack(t);
       expect(summary).toMatchObject({ rolledBack: 1 });
       expect(merges(t)).toHaveLength(2);
       const revert = t.b.fake.pullOf(REPO, t.pr + 1);
@@ -967,6 +997,8 @@ describe("a regression rolls the merge back", () => {
       const t = await steward();
       const { rule, mergeSha } = await mergedUnderRule(t);
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+      await apply(t);
+      greenRevert(t);
       // The code host refuses to merge the revert.
       const merging = t.b.fake.requests().length;
       t.b.fake.refuseNext(`/pulls/${t.pr + 1}/merge`, 405);
@@ -1017,8 +1049,7 @@ describe("a regression rolls the merge back", () => {
       });
       expect(revoked.ok).toBe(true);
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-      const summary = await apply(t);
-      expect(summary).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
 
       const kept = await steward();
       const second = await mergedUnderRule(kept);
@@ -1062,7 +1093,7 @@ describe("a regression rolls the merge back", () => {
       expect(merges(t)).toHaveLength(1);
       const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({
         merged: true,
         head: { ref: `crewhaus/revert-${mergeSha.slice(0, 10)}` },
@@ -1081,7 +1112,7 @@ describe("a regression rolls the merge back", () => {
       t.b.fake.refuseNext(`/pulls/${t.pr}`, 503);
       expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
       expect(posts(t)).toHaveLength(opened);
-      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
     },
     SLOW,
   );
@@ -1148,7 +1179,7 @@ describe("a regression rolls the merge back", () => {
         }
         expect(readAttempts(t.b.dir).get(t.wi)?.at(-1)).toMatchObject({ attempt, state });
         t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-        expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+        expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
         expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({
           title: `Revert #${t.pr}`,
           head: { ref: `crewhaus/revert-${mergeSha.slice(0, 10)}` },
@@ -1178,7 +1209,7 @@ describe("a regression rolls the merge back", () => {
       });
       Object.assign(t.deps.engine as object, { git });
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
       expect(landing).toEqual([]);
     },
     SLOW,
@@ -1208,18 +1239,12 @@ describe("a regression rolls the merge back", () => {
       const t = await steward();
       const { mergeSha } = await mergedUnderRule(t);
       t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
-      let waits = 0;
-      t.hooks.onSleep = () => {
-        waits += 1;
-        if (waits > 1) return;
-        const head = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { sha: string }).sha;
-        for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
-          t.b.fake.addCheckRun(REPO, head, run);
-        }
-      };
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
+      for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
+        t.b.fake.addCheckRun(REPO, revertHead(t), run);
+      }
+      // The failing read ends it, not the time limit: the clock has not moved.
       expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
-      // The failing read ends it, not the time limit.
-      expect(waits).toBe(1);
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
       expect(merges(t)).toHaveLength(1);
     },
@@ -1234,8 +1259,677 @@ describe("a regression rolls the merge back", () => {
       for (const run of [...runs(100, "success"), ...runs(1, "failure")]) {
         t.b.fake.addCheckRun(REPO, mergeSha, run);
       }
-      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ title: `Revert #${t.pr}` });
+    },
+    SLOW,
+  );
+});
+
+describe("a rollback is followed until its revert's own checks settle", () => {
+  const lines = (t: Steward) => {
+    const read = readDelegationLog(t.b.dir);
+    return read.state === "present" ? read.lines : [];
+  };
+  const ruleRow = (t: Steward, id: string) => {
+    const read = readDelegations(t.b.dir);
+    return read.state === "present" ? read.rows.find((r) => r.id === id) : undefined;
+  };
+  const reverts = (t: Steward) => receiptsOf(t.b.dir).filter((r) => r["kind"] === "work.revert");
+  const posts = (t: Steward) =>
+    t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls")).length;
+  const view = (t: Steward) => mergeViewOf(t.b.dir, HRN, t.wi, Date.now());
+  const none = { rolledBack: 0, rollbackFailed: 0 };
+
+  /** A merge under a rule whose base's checks then failed. */
+  async function regressed(t: Steward) {
+    const rule = ruleOf(await enable(t));
+    await t.raise();
+    await apply(t);
+    const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+    t.b.fake.addCheckRun(REPO, mergeSha, { status: "completed", conclusion: "failure" });
+    const watched = lines(t).find((l) => l.event === "watch-started")?.cmd as string;
+    return { rule, mergeSha, watched };
+  }
+  /** The same, after the pass that opened the revert, whose check runs now. */
+  async function rolling(over: Parameters<typeof steward>[0] = {}) {
+    const t = await steward(over);
+    const made = await regressed(t);
+    expect(await apply(t)).toMatchObject({ ...none, suspended: 1 });
+    t.b.fake.addCheckRun(REPO, revertHead(t), { status: "in_progress" });
+    const line = lines(t).find((l) => l.event === "rollback-pending");
+    const until = Date.parse(String(line?.watch?.["until"]));
+    return { t, ...made, line, until };
+  }
+
+  test(
+    "while a check runs the revert stays open and its rule is paused; once it passes, one merge ends it",
+    async () => {
+      const { t, rule, watched, line, until } = await rolling();
+      expect(line).toMatchObject({
+        cmd: watched,
+        reason: "regression",
+        watch: { pr: t.pr + 1, headSha: revertHead(t) },
+      });
+      expect(until - Date.parse(line?.at as string)).toBe(CHECKS_SETTLE_MS);
+      expect(ruleRow(t, rule)).toMatchObject({ state: "suspended", reason: "rollback-pending" });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ state: "open", merged: false });
+      expect(view(t)).toMatchObject({ state: "merged", watch: "rolling-back", revertPr: t.pr + 1 });
+      expect(view(t)?.watchUntil).toBeUndefined();
+      const [log, receipts, opened] = [lines(t).length, receiptsOf(t.b.dir).length, posts(t)];
+      for (let n = 0; n < 3; n += 1) expect(await later(t)).toMatchObject(none);
+      expect([lines(t).length, receiptsOf(t.b.dir).length]).toEqual([log, receipts]);
+      expect(merges(t)).toHaveLength(1);
+      greenRevert(t);
+      expect(await later(t)).toMatchObject({ rolledBack: 1, rollbackFailed: 0 });
+      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: true });
+      expect(merges(t)).toHaveLength(2);
+      expect(ruleRow(t, rule)).toMatchObject({ state: "suspended", reason: "rolled-back" });
+      expect(view(t)).toMatchObject({ state: "reverted", revertPr: t.pr + 1 });
+      expect(posts(t)).toBe(opened);
+      // Over: nothing more is read, written or merged for it.
+      const end = lines(t).length;
+      expect(await later(t)).toMatchObject(none);
+      expect([lines(t).length, merges(t).length]).toEqual([end, 2]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert already open with its checks passed is merged by the pass that finds the failure",
+    async () => {
+      const t = await steward();
+      const { mergeSha } = await regressed(t);
+      const engine = t.b.engine({ bindings: () => t.b.bindings });
+      const opened = await engine.openRevert(t.wi, {
+        pr: t.pr,
+        mergeSha,
+        by: "rule",
+        failing: [],
+        actor: HARNESS,
+      });
+      expect(opened).toMatchObject({ state: "opened", pr: t.pr + 1 });
+      greenRevert(t);
+      const asked = posts(t);
+      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect([merges(t).length, posts(t), reverts(t).length]).toEqual([2, asked, 2]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a host that calls the revert blocked while its check runs is waited for",
+    async () => {
+      const { t } = await rolling();
+      for (const state of ["blocked", "behind", "unstable", "unknown"]) {
+        t.b.fake.setMergeableState(REPO, t.pr + 1, state);
+        expect(await later(t)).toMatchObject(none);
+      }
+      greenRevert(t);
+      t.b.fake.setMergeableState(REPO, t.pr + 1, "clean");
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  test(
+    "a check that fails on the revert ends the rollback on the next pass, whatever its time",
+    async () => {
+      const { t, rule } = await rolling();
+      t.b.fake.addCheckRun(REPO, revertHead(t), { status: "completed", conclusion: "failure" });
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 1 });
+      expect(merges(t)).toHaveLength(1);
+      expect(ruleRow(t, rule)).toMatchObject({ state: "suspended", reason: "rollback-failed" });
+      expect(view(t)).toMatchObject({ state: "revert-failed", revertPr: t.pr + 1 });
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert that never settles is a person's once its time is up, and not before",
+    async () => {
+      const { t, until } = await rolling();
+      t.r.clock.now = until - 1;
+      expect(await apply(t)).toMatchObject(none);
+      t.r.clock.now = until;
+      expect(await apply(t)).toMatchObject({ rollbackFailed: 1 });
+      expect(await later(t)).toMatchObject(none);
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge the host does not confirm is asked again before the time is up, and not after",
+    async () => {
+      const refused = (t: Steward) => t.b.fake.refuseNext(`/pulls/${t.pr + 1}/merge`, 503);
+      const { t } = await rolling();
+      greenRevert(t);
+      refused(t);
+      expect(await later(t)).toMatchObject(none);
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+      expect(merges(t)).toHaveLength(3);
+
+      const late = await rolling();
+      greenRevert(late.t);
+      refused(late.t);
+      late.t.r.clock.now = late.until;
+      expect(await apply(late.t)).toMatchObject({ rolledBack: 0, rollbackFailed: 1 });
+      expect(await later(late.t)).toMatchObject(none);
+      expect(merges(late.t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert that is ready merges also after its time, when Home was off meanwhile",
+    async () => {
+      const { t, until } = await rolling();
+      greenRevert(t);
+      t.r.clock.now = until + 3_600_000;
+      expect(await apply(t)).toMatchObject({ rolledBack: 1, rollbackFailed: 0 });
+    },
+    SLOW,
+  );
+
+  for (const [what, change] of [
+    [
+      "is at another commit",
+      (t: Steward) => {
+        const branch = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { ref: string }).ref;
+        const moved = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "later\n" }, "Later");
+        t.b.fake.addCheckRun(REPO, moved, { status: "completed", conclusion: "success" });
+      },
+    ],
+    [
+      "was merged at another commit",
+      (t: Steward) => {
+        const branch = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { ref: string }).ref;
+        t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "later\n" }, "Later");
+        t.b.fake.mergePull(REPO, t.pr + 1);
+      },
+    ],
+    [
+      "targets another base",
+      (t: Steward) => {
+        (t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } }).base.ref = "release";
+      },
+    ],
+    ["was closed", (t: Steward) => t.b.fake.closePull(REPO, t.pr + 1)],
+    [
+      "conflicts with its base",
+      (t: Steward) => t.b.fake.setMergeableState(REPO, t.pr + 1, "dirty"),
+    ],
+    [
+      "is on another branch than the revert's, though merged",
+      (t: Steward) => {
+        t.b.fake.mergePull(REPO, t.pr + 1);
+        const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { head: { ref: string } };
+        pull.head.ref = "someone/else";
+      },
+    ],
+  ] as const) {
+    test(
+      `a revert that ${what} is left to a person, and nothing is merged`,
+      async () => {
+        const { t } = await rolling();
+        greenRevert(t);
+        change(t);
+        expect(await later(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 1 });
+        expect(merges(t)).toHaveLength(1);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a revert merged on the code host ends the rollback as done, with no command",
+    async () => {
+      const { t } = await rolling();
+      const asked = reverts(t).length;
+      t.b.fake.mergePull(REPO, t.pr + 1);
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+      expect([merges(t).length, reverts(t).length]).toEqual([1, asked]);
+      expect(view(t)).toMatchObject({ state: "reverted", revertPr: t.pr + 1 });
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge a member kept while its revert was open stays, and the revert is not merged",
+    async () => {
+      const { t, watched } = await rolling();
+      const kept = await t.r.service.delegations.keepWatch(t.harness, {
+        watch: watched,
+        actor: OWNER_LOCAL,
+        cmd: mintId("cmd"),
+      });
+      expect(kept.ok).toBe(true);
+      greenRevert(t);
+      const log = lines(t).length;
+      expect(await later(t)).toMatchObject(none);
+      expect([lines(t).length, merges(t).length]).toEqual([log, 1]);
+      expect(view(t)).toMatchObject({ state: "merged", watch: "kept" });
+      expect(view(t)?.revertPr).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "a merge kept between a pass's look at the revert and its command stays",
+    async () => {
+      const { t, rule, watched } = await rolling();
+      greenRevert(t);
+      const from = t.b.fake.requests().length;
+      const status = `/commits/${revertHead(t)}/status`;
+      let kept = false;
+      _setIoTapForTest({
+        open: () => {
+          if (
+            kept ||
+            !t.b.fake
+              .requests()
+              .slice(from)
+              .some((r) => r.endsWith(status))
+          )
+            return;
+          kept = true;
+          const line = { v: 1, at: new Date().toISOString(), event: "kept", rule, revision: 1 };
+          append(delegationLogLedger(t.b.dir), { ...line, cmd: watched } as never);
+        },
+      });
+      expect(await later(t)).toMatchObject(none);
+      expect(kept).toBe(true);
+      expect(merges(t)).toHaveLength(1);
+      expect(reverts(t).at(-1)).toMatchObject({ state: "failed", outcome: { code: "conflict" } });
+      expect(lines(t).at(-1)?.event).toBe("kept");
+    },
+    SLOW,
+  );
+
+  /** A member's keep, as Home takes it. */
+  const keep = (t: Steward, watch: string) =>
+    t.r.service.delegations.keepWatch(t.harness, {
+      watch,
+      actor: OWNER_LOCAL,
+      cmd: mintId("cmd"),
+    });
+
+  test(
+    "a merge kept after the command's own look at the revert, before its merge is claimed, stays",
+    async () => {
+      const { t, watched } = await rolling();
+      greenRevert(t);
+      const status = `/commits/${revertHead(t)}/status`;
+      let kept: unknown;
+      // The pass looks once, then its command does.
+      t.b.fake.beforeNext(status, () =>
+        t.b.fake.beforeNext(status, async () => {
+          kept = await keep(t, watched);
+        }),
+      );
+      expect(await later(t)).toMatchObject(none);
+      expect(kept).toEqual({ ok: true });
+      expect(merges(t)).toHaveLength(1);
+      expect(reverts(t).at(-1)).toMatchObject({ state: "failed", outcome: { code: "conflict" } });
+      expect(view(t)).toMatchObject({ state: "merged", watch: "kept" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a keep asked for while the revert is being merged is refused, and the revert merges once",
+    async () => {
+      const { t, watched } = await rolling();
+      greenRevert(t);
+      let kept: unknown;
+      t.b.fake.beforeNext(`/pulls/${t.pr + 1}/merge`, async () => {
+        kept = await keep(t, watched);
+      });
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+      const refused = { ok: false, code: "conflict", reason: "Its revert is being merged now." };
+      expect(kept).toEqual(refused);
+      expect(merges(t)).toHaveLength(2);
+      expect(view(t)).toMatchObject({ state: "reverted", revertPr: t.pr + 1 });
+
+      // The same while the host has not confirmed the merge: the next pass ends it.
+      const open = await rolling();
+      greenRevert(open.t);
+      open.t.b.fake.refuseNext(`/pulls/${open.t.pr + 1}/merge`, 503);
+      expect(await later(open.t)).toMatchObject(none);
+      expect(await keep(open.t, open.watched)).toEqual(refused);
+      expect(await later(open.t)).toMatchObject({ rolledBack: 1 });
+      expect(events(open.t.b.dir).filter((e) => e === "rollback-merging")).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  // A file's mode stops no one on Windows, and root writes whatever a mode says.
+  const cannotClose = process.platform === "win32" || process.getuid?.() === 0;
+
+  test.skipIf(cannotClose)(
+    "a revert whose merge can't be claimed in the log is not merged, and the next pass merges it once",
+    async () => {
+      const { t } = await rolling();
+      greenRevert(t);
+      const log = join(t.b.dir, segmentRel(delegationLogLedger(t.b.dir).records, 1));
+      const status = `/commits/${revertHead(t)}/status`;
+      // From the command's own look at the revert on: the pass looks once before it.
+      t.b.fake.beforeNext(status, () => t.b.fake.beforeNext(status, () => chmodSync(log, 0o400)));
+      const pass = await later(t).finally(() => chmodSync(log, 0o600));
+      expect(pass).toMatchObject(none);
+      expect(merges(t)).toHaveLength(1);
+      expect(reverts(t).at(-1)).toMatchObject({ state: "unknown" });
+      expect(events(t.b.dir)).not.toContain("rollback-merging");
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  test.skipIf(cannotClose)(
+    "while the plan that names the pull request can't be read no revert is opened, and a person takes over in the end",
+    async () => {
+      _setRollBytesForTest(200);
+      try {
+        for (const isLate of [false, true]) {
+          const t = await steward();
+          await regressed(t);
+          const { records } = delegationLogLedger(t.b.dir);
+          const at = lines(t).findIndex((l) => l.event === "planned") + 1;
+          const plan = join(t.b.dir, segmentRel(records, at));
+          expect(readFileSync(plan, "utf8")).toContain('"event":"planned"');
+          const asked = posts(t);
+          chmodSync(plan, 0);
+          const pass = await later(t, isLate ? 86_400_000 : 60_000).finally(() =>
+            chmodSync(plan, 0o600),
+          );
+          expect(pass).toMatchObject({ rolledBack: 0, rollbackFailed: isLate ? 1 : 0 });
+          expect([posts(t), merges(t).length]).toEqual([asked, 1]);
+          if (isLate) continue;
+          expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
+          expect(posts(t)).toBe(asked + 1);
+        }
+      } finally {
+        _setRollBytesForTest(undefined);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert somebody merged on the code host just before Home's own merge ends as done",
+    async () => {
+      const { t } = await rolling();
+      greenRevert(t);
+      const path = `/pulls/${t.pr + 1}/merge`;
+      t.b.fake.beforeNext(path, () => {
+        t.b.fake.mergePull(REPO, t.pr + 1);
+        t.b.fake.refuseNext(path, 405);
+      });
+      expect(await later(t)).toMatchObject({ rolledBack: 1, rollbackFailed: 0 });
+      expect(view(t)).toMatchObject({ state: "reverted", revertPr: t.pr + 1 });
+      expect(reverts(t).at(-1)).toMatchObject({ state: "succeeded" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert whose merge the host turned down and that can't be read then waits for the next pass",
+    async () => {
+      const { t } = await rolling();
+      greenRevert(t);
+      const path = `/pulls/${t.pr + 1}/merge`;
+      t.b.fake.beforeNext(path, () => {
+        t.b.fake.mergePull(REPO, t.pr + 1);
+        t.b.fake.refuseNext(path, 405);
+        // Asked right after it: nothing is known about the revert.
+        t.b.fake.beforeNext(`/pulls/${t.pr + 1}`, () =>
+          t.b.fake.refuseNext(`/pulls/${t.pr + 1}`, 503),
+        );
+      });
+      expect(await later(t)).toMatchObject(none);
+      expect(await later(t)).toMatchObject({ rolledBack: 1, rollbackFailed: 0 });
+    },
+    SLOW,
+  );
+
+  test(
+    "a rollback that can't be read waits, whatever can't be read, and ends once it can",
+    async () => {
+      const { t } = await rolling();
+      greenRevert(t);
+      const log = lines(t).length;
+      for (const path of [
+        `/pulls/${t.pr + 1}`,
+        `/commits/${revertHead(t)}/check-runs`,
+        `/commits/${revertHead(t)}/status`,
+        `/pulls/${t.pr}`,
+      ]) {
+        const from = t.b.fake.requests().length;
+        t.b.fake.refuseNext(path, 503);
+        expect([path, await later(t)]).toMatchObject([path, none]);
+        expect(t.b.fake.requests().slice(from)).toContain(`GET /repos/${REPO}${path}`);
+      }
+      // While the bindings are another build's, there is nothing to read it with.
+      boot(t, OTHER_SPEC_HASH);
+      expect(await later(t)).toMatchObject(none);
+      // The same from the moment the host was asked about the merge, for the bindings and for the
+      // credential: the revert can't be asked for.
+      const env = t.b.env as Record<string, string | undefined>;
+      const token = env[TOKEN_VARIABLE];
+      for (const goes of [
+        () => boot(t, OTHER_SPEC_HASH),
+        () => {
+          env[TOKEN_VARIABLE] = undefined;
+        },
+      ]) {
+        boot(t);
+        t.b.fake.beforeNext(`/pulls/${t.pr}`, goes);
+        const asked = t.b.fake.requests().length;
+        expect(await later(t)).toMatchObject(none);
+        const paths = t.b.fake.requests().slice(asked);
+        expect(paths).toContain(`GET /repos/${REPO}/pulls/${t.pr}`);
+        expect(paths).not.toContain(`GET /repos/${REPO}/pulls/${t.pr + 1}`);
+      }
+      env[TOKEN_VARIABLE] = token;
+      // The merge is there, and the host does not name its commit.
+      boot(t);
+      const pull = t.b.fake.pullOf(REPO, t.pr) as Record<string, unknown>;
+      const { merge_commit_sha: mergeSha } = pull;
+      pull["merge_commit_sha"] = null;
+      expect(await later(t)).toMatchObject(none);
+      pull["merge_commit_sha"] = mergeSha;
+      expect([lines(t).length, merges(t).length]).toEqual([log, 1]);
+      expect(await later(t)).toMatchObject({ rolledBack: 1, rollbackFailed: 0 });
+      expect(merges(t)).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  test(
+    "a command that can't read the revert any more waits too",
+    async () => {
+      const { t } = await rolling();
+      greenRevert(t);
+      const status = `/commits/${revertHead(t)}/status`;
+      // Right after the pass read it as ready.
+      t.b.fake.beforeNext(status, () =>
+        t.b.fake.beforeNext(`/pulls/${t.pr}`, () => t.b.fake.refuseNext(`/pulls/${t.pr}`, 503)),
+      );
+      expect(await later(t)).toMatchObject(none);
+      // The bindings go, after the pass's look.
+      t.b.fake.beforeNext(status, () => boot(t, OTHER_SPEC_HASH));
+      expect(await later(t)).toMatchObject(none);
+      expect(merges(t)).toHaveLength(1);
+      boot(t);
+      expect(await later(t)).toMatchObject({ rolledBack: 1 });
+    },
+    SLOW,
+  );
+
+  test(
+    "while the bindings stay another build's, a rollback is a person's once its time is up",
+    async () => {
+      const { t, until } = await rolling();
+      greenRevert(t);
+      boot(t, OTHER_SPEC_HASH);
+      t.r.clock.now = until - 1;
+      expect(await apply(t)).toMatchObject(none);
+      t.r.clock.now = until;
+      expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 1 });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule turned off meanwhile still finishes its rollback; one its owner resumed stays on",
+    async () => {
+      const off = await rolling();
+      const revoked = await off.t.r.service.delegations.revoke(off.t.harness, {
+        rule: off.rule,
+        actor: OWNER_LOCAL,
+        cmd: mintId("cmd"),
+      });
+      expect(revoked.ok).toBe(true);
+      greenRevert(off.t);
+      expect(await later(off.t)).toMatchObject({ rolledBack: 1 });
+      expect(ruleRow(off.t, off.rule)).toMatchObject({ state: "revoked" });
+
+      const on = await rolling();
+      on.t.r.clock.now += 1000;
+      expect((await resume(on.t, on.rule)).ok).toBe(true);
+      expect(await later(on.t)).toMatchObject(none);
+      expect(ruleRow(on.t, on.rule)).toMatchObject({ state: "resumed" });
+      greenRevert(on.t);
+      expect(await later(on.t)).toMatchObject({ rolledBack: 1 });
+      expect(ruleRow(on.t, on.rule)).toMatchObject({ state: "resumed" });
+    },
+    SLOW,
+  );
+
+  test(
+    "a rule still on, older than the rollback under way, is paused by the next pass",
+    async () => {
+      const t = await steward();
+      const { rule, watched } = await regressed(t);
+      const row = ruleRow(t, rule);
+      // What a process that stopped right after it wrote the line leaves.
+      const engine = t.b.engine({ bindings: () => t.b.bindings });
+      const mergeSha = t.b.fake.pullOf(REPO, t.pr)?.["merge_commit_sha"] as string;
+      const opened = await engine.openRevert(t.wi, {
+        pr: t.pr,
+        mergeSha,
+        by: "rule",
+        failing: [],
+        actor: HARNESS,
+      });
+      if (opened.state !== "opened") throw new Error(opened.state);
+      const [acted] = lines(t).filter((l) => l.event === "acted");
+      t.r.clock.now += 60_000;
+      await appendDelegationLog(t.b.dir, {
+        ...(acted as NonNullable<typeof acted>),
+        at: new Date(t.r.clock.now).toISOString(),
+        event: "rollback-pending",
+        cmd: watched,
+        reason: "regression",
+        watch: {
+          pr: opened.pr,
+          headSha: opened.headSha,
+          until: new Date(t.r.clock.now + CHECKS_SETTLE_MS).toISOString(),
+        },
+      });
+      expect(row?.state).toBe("enabled");
+      expect(await later(t)).toMatchObject({ ...none, suspended: 1 });
+      expect(ruleRow(t, rule)).toMatchObject({ state: "suspended", reason: "rollback-pending" });
+    },
+    SLOW,
+  );
+
+  test(
+    "no rule merges anything else into a base while a merge into it is being rolled back",
+    async () => {
+      const { t } = await rolling();
+      t.r.clock.now += 1000;
+      ruleOf(await enable(t));
+      await t.publishChange({ "src/other.ts": "export const other = 1;\n" });
+      await t.raise();
+      expect(await later(t)).toMatchObject({ decided: 0 });
+      expect(gateOf(t.b.dir, "one_at_a_time")).toMatchObject({ outcome: "pending" });
+      expect(merges(t)).toHaveLength(1);
+      greenRevert(t);
+      expect(await later(t)).toMatchObject({ rolledBack: 1, decided: 0 });
+      await t.raise();
+      expect(await later(t)).toMatchObject({ decided: 1 });
+      expect(merges(t)).toHaveLength(3);
+    },
+    SLOW,
+  );
+
+  test(
+    "a Home that starts again goes on with the open revert, and opens no other",
+    async () => {
+      const { t } = await rolling();
+      const [first] = reverts(t);
+      expect(first).toMatchObject({ state: "unknown" });
+      const asked = posts(t);
+      const next = rig({
+        harness: t.b.dir,
+        hangarRoot: t.r.hangarRoot,
+        pid: 2000,
+        areas: withMerge(t.deps),
+      });
+      next.clock.now = t.r.clock.now + 60_000;
+      const here = { harness: t.b.dir };
+      const pass = () => next.service.delegations.apply(t.harness, { appliedBy: "sys:scheduler" });
+      await next.service.commands.recover(here);
+      await next.service.commands.reconcile(here);
+      expect(await pass()).toMatchObject(none);
+      expect(reverts(t)[0]).toMatchObject({ id: first?.["id"], state: "unknown" });
+      expect([posts(t), merges(t).length]).toEqual([asked, 1]);
+      greenRevert(t);
+      expect(await pass()).toMatchObject({ rolledBack: 1 });
+      expect([posts(t), merges(t).length]).toEqual([asked, 2]);
+      await next.service.commands.reconcile(here);
+      expect(reverts(t).map((r) => r["state"])).toEqual(["succeeded", "succeeded"]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a rollback stopped after its revert opened and before it was written down goes on with that one",
+    async () => {
+      const t = await steward();
+      const { rule, mergeSha, watched } = await regressed(t);
+      const cmd = mintId("cmd");
+      plantReceipt(commandsLedgerOf(t.b.dir), {
+        id: cmd,
+        kind: "work.revert",
+        target: `${HRN}/cmd/${watched}`,
+        actor: "sys:executor",
+        via: "system",
+        state: "running",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        authority: { kind: "delegation", rule, revision: 1, clause: "rollback" },
+        retry: { retryable: true, safety: "reconcile-first" },
+      } as never);
+      const engine = t.b.engine({ bindings: () => t.b.bindings });
+      const opened = await engine.openRevert(t.wi, {
+        pr: t.pr,
+        mergeSha,
+        by: "rule",
+        failing: [],
+        actor: HARNESS,
+      });
+      expect(opened.state).toBe("opened");
+      const asked = posts(t);
+      await t.r.service.commands.recover({ harness: t.b.dir });
+      expect(reverts(t).find((r) => r["id"] === cmd)).toMatchObject({ state: "unknown" });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
+      expect([posts(t), merges(t).length]).toEqual([asked, 2]);
+      expect(t.b.fake.pullOf(REPO, t.pr + 2)).toBeUndefined();
     },
     SLOW,
   );
@@ -1295,9 +1989,10 @@ async function grant(t: Steward): Promise<string> {
 }
 
 /** A person's command on a decision or a work item, as a terminal submits it. */
-const command = (t: Steward, kind: "work.merge" | "work.revert", target: string) =>
+const command = (t: Steward, kind: "work.merge" | "work.revert", target: string, actor?: string) =>
   t.r.service.commands.submit({
     kind,
+    ...(actor !== undefined ? { actor } : {}),
     target: `${HRN}/${target}`,
     ledger: { harness: t.b.dir },
     via: "cli",
@@ -1470,7 +2165,7 @@ describe("only the running build's bindings act", () => {
       expect(await signal()).toBe("unknown");
       expect(await apply(t)).toMatchObject({ rolledBack: 0, rollbackFailed: 0 });
       boot(t);
-      expect(await apply(t)).toMatchObject({ rolledBack: 1 });
+      expect(await rollBack(t)).toMatchObject({ rolledBack: 1 });
     },
     SLOW,
   );
@@ -1551,9 +2246,18 @@ describe("what Home posts links to Home's own address", () => {
         expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
           receipt: { state: "succeeded" },
         });
+        const view = () => mergeViewOf(t.b.dir, HRN, t.wi, Date.now());
+        expect(await command(t, "work.revert", `work/${t.wi}`)).toMatchObject({
+          receipt: { state: "failed", outcome: { code: "precondition_failed" } },
+        });
+        // Open, and not merged: the change is still in, and that is what is said.
+        expect(view()).toMatchObject({ state: "merged", by: "person" });
+        expect(view()?.revertPr).toBeUndefined();
+        greenRevert(t);
         expect(await command(t, "work.revert", `work/${t.wi}`)).toMatchObject({
           receipt: { state: "succeeded" },
         });
+        expect(view()?.revertPr).toBe(t.pr + 1);
         const posted = {
           comment: t.b.fake.commentsOn(REPO, t.pr).join("\n"),
           body: String(t.b.fake.pullOf(REPO, t.pr + 1)?.["body"]),
@@ -1906,6 +2610,621 @@ describe("the code host refuses a person's merge", () => {
       expect(second).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
       expect(merges(t)).toHaveLength(2);
       expect(t.b.fake.pullOf(REPO, t.pr)).toMatchObject({ merged: true });
+    },
+    SLOW,
+  );
+});
+
+describe("a person's grant while the code host would not merge", () => {
+  const DAY = 86_400_000;
+  const handed = (t: Steward) =>
+    receiptsOf(t.b.dir).filter((r) => r["kind"] === "work.merge" && r["actor"] === "sys:executor");
+  /** One raise at `at`, with the keys its hand-overs were given. */
+  const raiseAt = (t: Steward, at: number, keys: string[] = []) =>
+    raiseMergeDecisions(t.b.dir, {
+      ...t.deps,
+      now: () => at,
+      submit: ((request: { idempotency: string }) => {
+        keys.push(request.idempotency);
+        return t.r.service.commands.submit(request as never);
+      }) as never,
+    });
+  const states = (t: Steward) => mergeRows(t.b.dir).map((r) => r.state);
+  const view = (t: Steward) => mergeViewOf(t.b.dir, HRN, t.wi, Date.now());
+
+  test(
+    "given while it is blocked, it stays ready, adds nothing per pass, and merges once it is clean",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      const id = await grant(t);
+      const decidedAt = Date.parse(mergeRows(t.b.dir)[0]?.decidedAt as string);
+      const mergesUntil = new Date(decidedAt + CHECKS_SETTLE_MS).toISOString();
+      const ready = { state: "ready", decision: id, mergesUntil, base: "main" } as const;
+      expect(view(t)).toEqual(ready);
+      expect(await t.raise()).toMatchObject({ submitted: 1 });
+      expect([merges(t).length, handed(t).length]).toEqual([0, 1]);
+      expect(view(t)).toEqual(ready);
+      for (let n = 0; n < 2; n += 1) {
+        expect(await t.raise()).toEqual({ raised: 0, superseded: 0, submitted: 0 });
+      }
+      expect(handed(t)).toHaveLength(1);
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      expect(await t.raise()).toMatchObject({ submitted: 1 });
+      expect(await t.raise()).toMatchObject({ submitted: 0, raised: 0 });
+      expect([merges(t).length, states(t)]).toEqual([1, ["consumed"]]);
+      expect(view(t)).toMatchObject({ state: "merged", by: "person" });
+    },
+    SLOW,
+  );
+
+  test(
+    "one that is past its time is over: the pull request gets a new decision, and nothing merges",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await grant(t);
+      await t.raise();
+      expect(await raiseAt(t, Date.now() + 31 * DAY)).toMatchObject({ raised: 1, submitted: 0 });
+      expect(states(t)).toEqual(["granted", "pending"]);
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      expect(await raiseAt(t, Date.now() + 31 * DAY)).toMatchObject({ raised: 0, submitted: 0 });
+      expect(merges(t)).toHaveLength(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "Home merges it by itself for two hours after it was given; then it waits for a person's own merge",
+    async () => {
+      const MINUTE = 60_000;
+      for (const [minutes, puts] of [
+        [119, 1],
+        [121, 0],
+      ] as const) {
+        const t = await steward();
+        await t.raise();
+        t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+        const id = await grant(t);
+        await t.raise();
+        t.b.fake.setMergeableState(REPO, t.pr, "clean");
+        const given = Date.parse(mergeRows(t.b.dir)[0]?.decidedAt as string);
+        t.r.clock.now = given + minutes * MINUTE;
+        for (let n = 0; n < 2; n += 1) {
+          expect(await raiseAt(t, t.r.clock.now)).toMatchObject({ raised: 0 });
+        }
+        expect([minutes, merges(t).length]).toEqual([minutes, puts]);
+        if (puts === 1) continue;
+        // The approval is valid as it was, and its button uses it.
+        expect([handed(t).length, states(t)]).toEqual([1, ["granted"]]);
+        const seen = mergeViewOf(t.b.dir, HRN, t.wi, t.r.clock.now);
+        expect(seen).toMatchObject({ state: "ready", decision: id });
+        expect(Date.parse(seen?.mergesUntil as string)).toBeLessThan(t.r.clock.now);
+        expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
+          receipt: { state: "succeeded" },
+        });
+        expect(merges(t)).toHaveLength(1);
+      }
+    },
+    SLOW,
+  );
+
+  for (const [what, held, open] of [
+    ["paused", { intake: { paused: true } }, { intake: { paused: false } }],
+    ["disabled", { deployment: { disabled: true } }, { deployment: { disabled: false } }],
+  ] as const) {
+    test(
+      `while the harness is ${what} Home carries out no approval, tried already or not; then each once`,
+      async () => {
+        for (const isTried of [true, false]) {
+          const t = await steward();
+          await t.raise();
+          t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+          await grant(t);
+          if (isTried) await t.raise();
+          const tries = handed(t).length;
+          await writeOperatorRecord(t.b.dir, held);
+          t.b.fake.setMergeableState(REPO, t.pr, "clean");
+          expect(await t.raise()).toMatchObject({ submitted: 0, raised: 0 });
+          expect([merges(t).length, handed(t).length, states(t)]).toEqual([0, tries, ["granted"]]);
+          await writeOperatorRecord(t.b.dir, open);
+          expect(await t.raise()).toMatchObject({ submitted: 1 });
+          expect(await t.raise()).toMatchObject({ submitted: 0 });
+          expect([merges(t).length, states(t)]).toEqual([1, ["consumed"]]);
+        }
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "a harness paused while the host is asked spends nothing of Home's own; a person's click still merges",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      const id = await grant(t);
+      t.b.fake.beforeNext(`/pulls/${t.pr}`, () =>
+        writeOperatorRecord(t.b.dir, { intake: { paused: true } }),
+      );
+      await t.raise();
+      expect([merges(t).length, handed(t).length, states(t)]).toEqual([0, 1, ["granted"]]);
+      expect(await command(t, "work.merge", `decision/${id}`)).toMatchObject({
+        receipt: { state: "succeeded" },
+      });
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  for (const [what, end, reason] of [
+    ["closed", (t: Steward) => t.b.fake.closePull(REPO, t.pr), "closed"],
+    ["merged there", (t: Steward) => t.b.fake.mergePull(REPO, t.pr), "merged-elsewhere"],
+  ] as const) {
+    test(
+      `an approval of a pull request that is ${what} ends, and nothing is ready to merge`,
+      async () => {
+        const t = await steward();
+        await t.raise();
+        t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+        await grant(t);
+        await t.raise();
+        end(t);
+        expect(await t.raise()).toMatchObject({ superseded: 1, raised: 0 });
+        expect(mergeRows(t.b.dir)).toMatchObject([
+          { state: "superseded", supersededReason: reason },
+        ]);
+        expect(view(t)).toBeUndefined();
+        expect(await t.raise()).toEqual({ raised: 0, superseded: 0, submitted: 0 });
+        expect(merges(t)).toHaveLength(0);
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "one that the tracker already saw closed is not shown as ready",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      await grant(t);
+      expect(view(t)).toMatchObject({ state: "ready" });
+      await appendOutcome(
+        t.b.dir,
+        {
+          v: 1,
+          at: new Date().toISOString(),
+          id: t.wi,
+          pr: t.pr,
+          state: "closed",
+          by: "sys:outcomes",
+        },
+        () => false,
+        () => undefined,
+      );
+      expect(view(t)).toBeUndefined();
+    },
+    SLOW,
+  );
+
+  test(
+    "two passes at once hand it over once when the pull request turns clean",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await grant(t);
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      await Promise.all([t.raise(), t.raise()]);
+      expect([merges(t).length, handed(t).length, states(t)]).toEqual([1, 2, ["consumed"]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a host that did not answer the first try is asked again, and it merges once",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      await grant(t);
+      t.b.fake.refuseNext(`/pulls/${t.pr}`, 503);
+      await t.raise();
+      await t.raise();
+      expect(handed(t)[0]).toMatchObject({ state: "failed", outcome: { code: "unavailable" } });
+      expect([merges(t).length, states(t)]).toEqual([1, ["consumed"]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "after a blocked try and a stopped one there is one more each time, and no key is used twice",
+    async () => {
+      const t = await steward();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await grant(t);
+      const keys: string[] = [];
+      await raiseAt(t, Date.now(), keys);
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      // The next one is stopped before it does anything, and recovery ends it.
+      await raiseMergeDecisions(t.b.dir, {
+        ...t.deps,
+        submit: ((request: { idempotency: string }) => {
+          keys.push(request.idempotency);
+          return t.r.service.commands.submit(request as never, async () => ({ value: 1 }));
+        }) as never,
+      });
+      expect(await raiseAt(t, Date.now(), keys)).toMatchObject({ submitted: 0 });
+      const stopped = handed(t).at(-1) as { id: string };
+      const ledger = commandsLedgerOf(t.b.dir);
+      const at = new Date().toISOString();
+      const running = { ...stopped, state: "running", startedAt: at };
+      await casAppend(ledger, stopped.id, "accepted", running as never);
+      const ended = { ...running, state: "failed", settledAt: at };
+      await casAppend(ledger, stopped.id, "running", ended as never);
+      expect(merges(t)).toHaveLength(0);
+      expect(await raiseAt(t, Date.now(), keys)).toMatchObject({ submitted: 1 });
+      expect(await raiseAt(t, Date.now(), keys)).toMatchObject({ submitted: 0 });
+      expect([merges(t).length, handed(t).length, states(t)]).toEqual([1, 3, ["consumed"]]);
+      expect(keys).toHaveLength(3);
+      expect(new Set(keys).size).toBe(3);
+    },
+    SLOW,
+  );
+});
+
+describe("a merge granted by somebody who may not decide it now", () => {
+  const ANA = mintId("prn");
+  const OWNER = mintId("prn");
+  const REMAINS = mintId("prn");
+  /** A member who may run things here, and decides no merge. */
+  const OPERATOR = mintId("prn");
+  type Who = { state: "unreadable" | "present"; members: readonly string[] };
+  /** A steward whose approver list the test changes: maintainers, and the owner. */
+  async function listed() {
+    const who: Who = { state: "present", members: [ANA, REMAINS] };
+    let root = "";
+    const t = await steward({
+      approvers: () =>
+        who.state === "unreadable"
+          ? { state: "unreadable", reason: "closed" }
+          : ({
+              state: "present",
+              projection: {
+                v: 1,
+                epoch: 1,
+                generatedAt: new Date().toISOString(),
+                harness: HRN,
+                owner: OWNER,
+                governedSince: new Date().toISOString(),
+                members: [
+                  ...who.members.map((principal) => ({ principal, decide: "maintainer" })),
+                  { principal: OPERATOR, decide: "operator" },
+                ],
+                links: [],
+                accessRoot: root,
+              },
+            } as never),
+    });
+    root = realpathSync(t.r.hangarRoot);
+    const decide = async (principal: string) => {
+      const ref = mergeRows(t.b.dir).find((r) => r.state === "pending")?.id as string;
+      const actor = { kind: "principal", principal } as const;
+      const said = { harnessDir: t.b.dir, ref, choice: "grant", actor } as const;
+      expect(await t.r.service.decisions.resolve(said as never)).toMatchObject({
+        outcome: "decided",
+      });
+      return ref;
+    };
+    return { t, who, decide };
+  }
+  const rows = (t: Steward) => mergeRows(t.b.dir).map((r) => [r.state, r.supersededReason]);
+  const refused = { ok: true, receipt: { state: "failed", outcome: { code: "forbidden" } } };
+  /** The same, with what its effect says. */
+  const refusedFor = (note: string) => ({
+    ok: true,
+    receipt: { ...refused.receipt, effects: [{ kind: "work.merge", status: "failed", note }] },
+  });
+
+  test(
+    "is refused and asked again at its revision; a remaining maintainer's yes merges exactly once",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      Object.assign(who, { members: [REMAINS] });
+      expect(await command(t, "work.merge", `decision/${id}`, REMAINS)).toMatchObject(
+        refusedFor(
+          "whoever approved this may not decide it any more. It needs a new decision: a maintainer or the owner of this harness can merge it again",
+        ),
+      );
+      expect(merges(t)).toHaveLength(0);
+      expect(rows(t)).toEqual([
+        ["superseded", "decider-revoked"],
+        ["pending", undefined],
+      ]);
+      const [old, fresh] = mergeRows(t.b.dir);
+      expect(fresh?.subject).toEqual(old?.subject as never);
+      expect(old?.supersededBy).toBe(fresh?.id as string);
+      expect(await t.raise()).toMatchObject({ raised: 0, submitted: 0 });
+      await decide(REMAINS);
+      await t.raise();
+      await t.raise();
+      expect(merges(t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "whose access ends while the host is asked: nothing is spent or merged, and it is asked again",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      t.b.fake.beforeNext(`/pulls/${t.pr}`, () => Object.assign(who, { members: [REMAINS] }));
+      expect(await command(t, "work.merge", `decision/${id}`, REMAINS)).toMatchObject(refused);
+      expect(merges(t)).toHaveLength(0);
+      expect(rows(t)).toEqual([
+        ["superseded", "decider-revoked"],
+        ["pending", undefined],
+      ]);
+      await decide(REMAINS);
+      await t.raise();
+      expect(merges(t)).toHaveLength(1);
+
+      // A list that can't be read by then: refused, and the grant stays as it is.
+      const closed = await listed();
+      await closed.t.raise();
+      const other = await closed.decide(ANA);
+      closed.t.b.fake.beforeNext(`/pulls/${closed.t.pr}`, () =>
+        Object.assign(closed.who, { state: "unreadable" }),
+      );
+      expect(await command(closed.t, "work.merge", `decision/${other}`, ANA)).toMatchObject(
+        refused,
+      );
+      expect([merges(closed.t).length, rows(closed.t)]).toEqual([0, [["granted", undefined]]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "is used by hand only by somebody who may decide it: anybody else spends nothing, and it stays",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      const merge = (actor: string) => command(t, "work.merge", `decision/${id}`, actor);
+      const asked = t.b.fake.requests().length;
+      expect(await merge(OPERATOR)).toMatchObject(
+        refusedFor("a maintainer or the owner of this harness may merge this"),
+      );
+      expect(t.b.fake.requests()).toHaveLength(asked);
+      expect(rows(t)).toEqual([["granted", undefined]]);
+      // The same for somebody who may no more by the time the host has answered.
+      t.b.fake.beforeNext(`/pulls/${t.pr}`, () => Object.assign(who, { members: [ANA] }));
+      expect(await merge(REMAINS)).toMatchObject(refused);
+      expect([merges(t).length, rows(t)]).toEqual([0, [["granted", undefined]]]);
+      expect(await merge(ANA)).toMatchObject({ receipt: { state: "succeeded" } });
+      expect(merges(t)).toHaveLength(1);
+
+      // Home's own hand-over asks only for whoever granted it.
+      const own = await listed();
+      await own.t.raise();
+      await own.decide(ANA);
+      expect(await own.t.raise()).toMatchObject({ submitted: 1 });
+      expect(merges(own.t)).toHaveLength(1);
+    },
+    SLOW,
+  );
+
+  test(
+    "one whose time ends while the host is asked is not spent",
+    async () => {
+      const { t, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      t.b.fake.beforeNext(`/pulls/${t.pr}`, () => {
+        t.r.clock.now += 31 * 86_400_000;
+      });
+      expect(await command(t, "work.merge", `decision/${id}`, ANA)).toMatchObject({
+        receipt: { state: "failed", outcome: { code: "not_found" } },
+      });
+      expect([merges(t).length, rows(t)]).toEqual([0, [["granted", undefined]]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "is refused, and stays as it is, while the list of who may decide can't be read",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      Object.assign(who, { state: "unreadable" });
+      expect(await command(t, "work.merge", `decision/${id}`, ANA)).toMatchObject(
+        refusedFor("who may decide this can't be read now. Try again in a moment"),
+      );
+      expect(rows(t)).toEqual([["granted", undefined]]);
+      expect(merges(t)).toHaveLength(0);
+    },
+    SLOW,
+  );
+
+  test(
+    "a press of Merge that is refused to whoever asked leaves Home's own hand-over as it is",
+    async () => {
+      // Where the presses come: before Home's first try, after it, or both.
+      for (const presses of [["before"], ["after"], ["before", "after", "after"]]) {
+        const { t, decide } = await listed();
+        await t.raise();
+        t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+        const id = await decide(ANA);
+        const press = async (when: string) => {
+          for (const one of presses.filter((p) => p === when)) {
+            const said = await command(t, "work.merge", `decision/${id}`, OPERATOR);
+            expect([one, said]).toMatchObject([when, refused]);
+          }
+        };
+        await press("before");
+        expect(await t.raise()).toMatchObject({ submitted: 1 });
+        await press("after");
+        // Blocked still: nothing is added by a pass.
+        expect(await t.raise()).toMatchObject({ submitted: 0 });
+        t.b.fake.setMergeableState(REPO, t.pr, "clean");
+        expect(await t.raise()).toMatchObject({ submitted: 1 });
+        expect(await t.raise()).toMatchObject({ submitted: 0 });
+        expect([presses, merges(t).length, rows(t)]).toEqual([
+          presses,
+          1,
+          [["consumed", undefined]],
+        ]);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "a refused press beside a hand-over that is still going makes no second one",
+    async () => {
+      const { t, decide } = await listed();
+      await t.raise();
+      const id = await decide(ANA);
+      // Handed over, and not carried out yet.
+      await raiseMergeDecisions(t.b.dir, {
+        ...t.deps,
+        submit: ((request: unknown) =>
+          t.r.service.commands.submit(request as never, async () => ({ value: 1 }))) as never,
+      });
+      expect(await command(t, "work.merge", `decision/${id}`, OPERATOR)).toMatchObject(refused);
+      expect(await t.raise()).toMatchObject({ submitted: 0 });
+      expect([merges(t).length, rows(t)]).toEqual([0, [["granted", undefined]]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "Home's own hand-over that met a list it could not read goes again, and merges once",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      await decide(ANA);
+      Object.assign(who, { state: "unreadable" });
+      expect(await t.raise()).toMatchObject({ submitted: 1 });
+      expect([merges(t).length, rows(t)]).toEqual([0, [["granted", undefined]]]);
+      Object.assign(who, { state: "present" });
+      expect(await t.raise()).toMatchObject({ submitted: 1 });
+      expect(await t.raise()).toMatchObject({ submitted: 0 });
+      expect([merges(t).length, rows(t)]).toEqual([1, [["consumed", undefined]]]);
+    },
+    SLOW,
+  );
+
+  test(
+    "while the pull request was blocked, it is asked again once it is clean, and nothing merges",
+    async () => {
+      const { t, who, decide } = await listed();
+      await t.raise();
+      t.b.fake.setMergeableState(REPO, t.pr, "blocked");
+      await decide(ANA);
+      await t.raise();
+      Object.assign(who, { members: [REMAINS] });
+      t.b.fake.setMergeableState(REPO, t.pr, "clean");
+      await t.raise();
+      expect(merges(t)).toHaveLength(0);
+      expect(rows(t)).toEqual([
+        ["superseded", "decider-revoked"],
+        ["pending", undefined],
+      ]);
+    },
+    SLOW,
+  );
+});
+
+describe("a rule tries a revision once", () => {
+  const lines = (t: Steward) => {
+    const read = readDelegationLog(t.b.dir);
+    return read.state === "present" ? read.lines : [];
+  };
+  const states = (t: Steward) => mergeRows(t.b.dir).map((r) => r.state);
+
+  for (const status of [405, 403]) {
+    test(
+      `a merge the host answers ${status} is a person's from there, until the base moves`,
+      async () => {
+        const t = await steward();
+        ruleOf(await enable(t));
+        await t.raise();
+        t.b.fake.refuseNext("/merge", status);
+        await apply(t);
+        const sizes: number[] = [];
+        for (let n = 0; n < 3; n += 1) {
+          await t.raise();
+          expect(await later(t)).toMatchObject({ decided: 0, notApplied: 1 });
+          sizes.push(lines(t).length);
+        }
+        expect(new Set(sizes).size).toBe(1);
+        expect([merges(t).length, states(t)]).toEqual([1, ["consumed", "pending"]]);
+        expect(lines(t).at(-1)).toMatchObject({ event: "not-applied", reason: "already-tried" });
+        expect(mergeViewOf(t.b.dir, HRN, t.wi, Date.now())).toMatchObject({
+          state: "ready",
+          notMerged: { gate: "host" },
+        });
+        // A new base is a new revision: the rule acts again.
+        t.b.fake.commitOnBranch(REPO, "main", "Someone else's change");
+        await t.raise();
+        expect(await later(t)).toMatchObject({ decided: 1 });
+        expect(merges(t)).toHaveLength(2);
+        expect(t.b.fake.pullOf(REPO, t.pr)).toMatchObject({ merged: true });
+      },
+      SLOW,
+    );
+  }
+
+  test(
+    "no other rule tries it either, nor a command handed over past the pass; a person's yes merges it",
+    async () => {
+      const t = await steward();
+      const first = ruleOf(await enable(t));
+      await t.raise();
+      t.b.fake.refuseNext("/merge", 405);
+      await apply(t);
+      t.r.clock.now += 1000;
+      const second = ruleOf(await enable(t));
+      const revoked = await t.r.service.delegations.revoke(t.harness, {
+        rule: first,
+        actor: OWNER_LOCAL,
+        cmd: mintId("cmd"),
+      });
+      expect(revoked.ok).toBe(true);
+      expect(await later(t)).toMatchObject({ decided: 0, notApplied: 1 });
+      expect(lines(t).at(-1)).toMatchObject({ rule: second, reason: "already-tried" });
+
+      const waiting = mergeRows(t.b.dir).at(-1)?.id as string;
+      const delegation = { rule: second, revision: 1 };
+      const resolved = await t.r.service.decisions.resolveDelegated({
+        harnessDir: t.b.dir,
+        ref: waiting,
+        delegation,
+        appliedBy: "sys:scheduler",
+      });
+      expect(resolved.outcome).toBe("decided");
+      const answer = await t.r.service.commands.submit({
+        kind: "work.merge",
+        actor: "sys:executor",
+        target: `${HRN}/decision/${waiting}`,
+        ledger: { harness: t.b.dir },
+        via: "system",
+        authority: { kind: "delegation", ...delegation },
+      });
+      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(merges(t)).toHaveLength(1);
+      expect(lines(t).at(-1)).toMatchObject({ event: "refused", reason: "already-tried" });
+      expect(states(t)).toEqual(["consumed", "superseded", "pending"]);
+
+      expect(await personMerge(t)).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(merges(t)).toHaveLength(2);
     },
     SLOW,
   );
@@ -2275,6 +3594,15 @@ describe("a person's revert", () => {
     });
   const posts = (t: Steward) =>
     t.b.fake.requests().filter((r) => r.startsWith("POST ") && r.endsWith("/pulls"));
+  /** What a revert answers while its pull request is open and its checks have not passed. */
+  const openRevert = (t: Steward) => ({
+    ok: true,
+    receipt: {
+      state: "failed",
+      outcome: { code: "precondition_failed" },
+      effects: [{ kind: "work.revert", status: "failed", observed: String(t.pr + 1) }],
+    },
+  });
   /** Merged on the code host by a person there, with a real merge commit. */
   const mergedOnHost = async (t: Steward, sha = t.head, method = "squash") => {
     const merged = await fetch(`${t.b.fake.url}/repos/${REPO}/pulls/${t.pr}/merge`, {
@@ -2308,8 +3636,11 @@ describe("a person's revert", () => {
     async () => {
       const t = await steward({ approvers: projection });
       await mergedOnHost(t);
-      const answer = await revert(t, OWNER);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(await revert(t, OWNER)).toMatchObject(openRevert(t));
+      const opened = posts(t).length;
+      greenRevert(t);
+      expect(await revert(t, OWNER)).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(posts(t)).toHaveLength(opened);
       const pull = t.b.fake.pullOf(REPO, t.pr + 1);
       expect(pull).toMatchObject({ merged: true });
       // What the host reads says a person asked for it.
@@ -2323,6 +3654,50 @@ describe("a person's revert", () => {
   );
 
   test(
+    "a member whose access ends while the host is asked opens and merges no revert",
+    async () => {
+      let read = projection();
+      const gone = () => {
+        const { projection: list } = read as { projection: object };
+        read = { ...read, projection: { ...list, owner: OPERATOR } } as never;
+      };
+      const t = await steward({ approvers: () => read });
+      await mergedOnHost(t);
+      const forbidden = { receipt: { state: "failed", outcome: { code: "forbidden" } } };
+      const before = posts(t).length;
+      t.b.fake.beforeNext(`/pulls/${t.pr}`, gone);
+      expect(await revert(t, OWNER)).toMatchObject(forbidden);
+      expect(posts(t)).toHaveLength(before);
+      // And before the merge of one that is open and ready.
+      read = projection();
+      expect(await revert(t, OWNER)).toMatchObject(openRevert(t));
+      greenRevert(t);
+      t.b.fake.beforeNext(`/commits/${revertHead(t)}/status`, gone);
+      const puts = merges(t).length;
+      expect(await revert(t, OWNER)).toMatchObject(forbidden);
+      expect(merges(t)).toHaveLength(puts);
+    },
+    SLOW,
+  );
+
+  test(
+    "a revert somebody merged on the code host just before Home's own merge is done",
+    async () => {
+      const t = await steward();
+      await mergedOnHost(t);
+      expect(await revert(t)).toMatchObject(openRevert(t));
+      greenRevert(t);
+      const path = `/pulls/${t.pr + 1}/merge`;
+      t.b.fake.beforeNext(path, () => {
+        t.b.fake.mergePull(REPO, t.pr + 1);
+        t.b.fake.refuseNext(path, 405);
+      });
+      expect(await revert(t)).toMatchObject({ receipt: { state: "succeeded" } });
+    },
+    SLOW,
+  );
+
+  test(
     "a person's revert of a pull request of two commits, merged by rebase, undoes both",
     async () => {
       const t = await steward();
@@ -2330,8 +3705,9 @@ describe("a person's revert", () => {
       const head = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "a note\n" }, "Second");
       const before = t.b.fake.branchSha(REPO, "main") as string;
       await mergedOnHost(t, head, "rebase");
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(await revert(t)).toMatchObject(openRevert(t));
+      greenRevert(t);
+      expect(await revert(t)).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
       await fetchIntoClone(t.b, "main");
       const clone = join(t.b.dir, ".crewhaus/workspaces/app/repo");
       const tree = (sha: string) => gitIn(clone, ["rev-parse", `${sha}^{tree}`]);
@@ -2418,10 +3794,10 @@ describe("a person's revert", () => {
     async () => {
       const t = await steward();
       await mergedOnHost(t);
-      // The revert's checks never finish.
-      t.hooks.onSleep = undefined;
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      // Its checks never finish, however often it is asked.
+      expect(await revert(t)).toMatchObject(openRevert(t));
+      t.b.fake.addCheckRun(REPO, revertHead(t), { status: "in_progress" });
+      expect(await revert(t)).toMatchObject(openRevert(t));
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
       // Only the person's own merge on the host: the revert was never merged.
       expect(merges(t)).toHaveLength(1);
@@ -2451,8 +3827,9 @@ describe("a person's revert", () => {
         () => undefined,
       );
       expect(readOutcomes(t.b.dir).get(t.wi)).toMatchObject({ state: "merged", mergeSha: t.head });
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
+      expect(await revert(t)).toMatchObject(openRevert(t));
+      greenRevert(t);
+      expect(await revert(t)).toMatchObject({ ok: true, receipt: { state: "succeeded" } });
       const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { head: { ref: string } };
       expect(pull.head.ref).toBe(`crewhaus/revert-${mergeSha.slice(0, 10)}`);
       expect(t.b.fake.branchSha(REPO, `crewhaus/revert-${t.head.slice(0, 10)}`)).toBeUndefined();
@@ -2484,74 +3861,57 @@ describe("a person's revert", () => {
     SLOW,
   );
 
-  test(
-    "a revert is merged only at the head it was opened at",
-    async () => {
-      const t = await steward();
-      await mergedOnHost(t);
-      let fired = false;
-      t.hooks.onSleep = () => {
-        if (fired) return;
-        fired = true;
+  for (const [what, change, code] of [
+    [
+      "at the head it was opened at",
+      (t: Steward) => {
         const branch = (t.b.fake.pullOf(REPO, t.pr + 1)?.["head"] as { ref: string }).ref;
         const moved = t.b.fake.writeOnBranch(REPO, branch, { "NOTES.md": "later\n" }, "Later");
         t.b.fake.addCheckRun(REPO, moved, { status: "completed", conclusion: "success" });
-      };
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
-      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
-      // Only the person's own merge on the host: no merge was asked for the revert.
-      expect(merges(t)).toHaveLength(1);
-    },
-    SLOW,
-  );
-
-  test(
-    "a revert is merged only while its pull request targets the binding's base",
-    async () => {
-      const t = await steward();
-      await mergedOnHost(t);
-      const green = t.hooks.onSleep;
-      let fired = false;
-      t.hooks.onSleep = () => {
-        green?.();
-        if (fired) return;
-        fired = true;
-        // Someone points the revert's pull request at another branch.
+      },
+      "conflict",
+    ],
+    [
+      "while its pull request targets the binding's base",
+      (t: Steward) => {
         const pull = t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } };
         pull.base.ref = "release";
-        expect((t.b.fake.pullOf(REPO, t.pr + 1) as { base: { ref: string } }).base.ref).toBe(
-          "release",
-        );
-      };
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
-      expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
-      // Only the person's own merge on the host: no merge was asked for the revert.
-      expect(merges(t)).toHaveLength(1);
-    },
-    SLOW,
-  );
+      },
+      "conflict",
+    ],
+  ] as const) {
+    test(
+      `a revert is merged only ${what}`,
+      async () => {
+        const t = await steward();
+        await mergedOnHost(t);
+        expect(await revert(t)).toMatchObject(openRevert(t));
+        greenRevert(t);
+        change(t);
+        const answer = await revert(t);
+        expect(answer).toMatchObject({ ok: true, receipt: { state: "failed", outcome: { code } } });
+        expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false });
+        // Only the person's own merge on the host: no merge was asked for the revert.
+        expect(merges(t)).toHaveLength(1);
+      },
+      SLOW,
+    );
+  }
 
   test(
-    "a revert is merged only while its pull request is open",
+    "a revert closed on the code host stays closed: asked again, another one is opened and merges",
     async () => {
       const t = await steward();
       await mergedOnHost(t);
-      const green = t.hooks.onSleep;
-      let fired = false;
-      t.hooks.onSleep = () => {
-        green?.();
-        if (fired) return;
-        fired = true;
-        // Closed on the host, though the host still calls it clean.
-        t.b.fake.closePull(REPO, t.pr + 1);
-        t.b.fake.setMergeableState(REPO, t.pr + 1, "clean");
-      };
-      const answer = await revert(t);
-      expect(answer).toMatchObject({ ok: true, receipt: { state: "failed" } });
+      expect(await revert(t)).toMatchObject(openRevert(t));
+      greenRevert(t);
+      t.b.fake.closePull(REPO, t.pr + 1);
+      // The host still calls it clean.
+      t.b.fake.setMergeableState(REPO, t.pr + 1, "clean");
+      await revert(t);
       expect(t.b.fake.pullOf(REPO, t.pr + 1)).toMatchObject({ merged: false, state: "closed" });
-      expect(merges(t)).toHaveLength(1);
+      expect(t.b.fake.pullOf(REPO, t.pr + 2)).toMatchObject({ merged: true });
+      expect(merges(t)).toHaveLength(2);
     },
     SLOW,
   );

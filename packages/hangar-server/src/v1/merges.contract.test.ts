@@ -169,11 +169,29 @@ describe("a person's merge", () => {
         expect(JSON.stringify(kept.body)).toContain("000001.jsonl");
         expect(JSON.stringify(kept.body)).not.toContain(h.dir);
       }
+      // While the code host does not allow it, the answer and the item say until when it goes by itself.
+      b.fake.setMergeableState(REPO, published.pr as number, "blocked");
+      const waits = await home.call("POST", `/api/v1/work/${h.id}/work/${wi}/merge`, {
+        body: {},
+        headers: { [IDEMPOTENCY_HEADER]: mintId("cmd") },
+      });
+      expect(problemsOf("workMergeAnswer", waits.body)).toEqual([]);
+      expect(waits.body["receipt"]).toMatchObject({ outcome: { code: "precondition_failed" } });
+      const until = waits.body["mergesUntil"];
+      expect(Date.parse(String(until))).toBeGreaterThan(Date.now());
+      const waiting = await home.call("GET", `/api/v1/work/${h.id}/work/${wi}/workspace`);
+      expect(problemsOf("workspaceAnswer", waiting.body)).toEqual([]);
+      expect((waiting.body["workspace"] as Record<string, unknown>)["merge"]).toMatchObject({
+        state: "ready",
+        mergesUntil: until,
+      });
+      b.fake.setMergeableState(REPO, published.pr as number, "clean");
       const merged = await home.call("POST", `/api/v1/work/${h.id}/work/${wi}/merge`, {
         body: {},
         headers: { [IDEMPOTENCY_HEADER]: key },
       });
       expect(merged.status).toBe(200);
+      expect(merged.body).not.toHaveProperty("mergesUntil");
       expect(problemsOf("workMergeAnswer", merged.body)).toEqual([]);
       expect(merged.body["receipt"]).toMatchObject({ kind: "work.merge", state: "succeeded" });
       expect(merged.body["pr"]).toBe(published.pr);
