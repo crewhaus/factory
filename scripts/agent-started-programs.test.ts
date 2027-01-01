@@ -129,6 +129,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     starts: 2,
     none: "the shared way to run a program synchronously: its callers choose the environment and are listed here themselves",
   },
+  "packages/tool-safety/src/streams/process-tree.ts": {
+    starts: 2,
+    none: `${FIXED}: the system's own process listing, to a file or through a pipe`,
+  },
   "packages/tool-safety/src/streams/index.ts": { starts: 0, none: "passes that one on" },
 };
 

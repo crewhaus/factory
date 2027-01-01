@@ -217,6 +217,16 @@ describe("how a program ends", () => {
     expect(run(["touch", marker]).exitCode).toBe(0);
     expect(existsSync(marker)).toBe(true);
   });
+
+  test.if(posix)("`filesIn` is where its files are made, whatever the temp folder is", () => {
+    const missing = join(scratch, "no-such-temp");
+    const input = { stdin: "in and out", filesIn: scratch };
+    const ran = withVariable("TMPDIR", missing, () => run(["cat"], input));
+    expect(ran).toMatchObject({ ...CLEAN_END, stdout: "in and out" });
+    const refused = run(["cat"], { filesIn: missing });
+    expect(refused.spawnError).toContain(missing);
+    expect(refused.exitCode).toBeNull();
+  });
 });
 
 describe("how often it is started", () => {

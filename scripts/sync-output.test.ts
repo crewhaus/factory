@@ -25,8 +25,14 @@ import { isTestOnly } from "./test-only";
 const ROOT = dirname(import.meta.dir);
 const NAMES: ReadonlySet<string> = new Set(["spawnSync", "execFileSync", "execSync"]);
 const HELPER = "packages/tool-safety/src/streams/run-to-end.ts";
-/** The one file that reads it itself: once to files, and once through pipes, on Windows. */
-const EXEMPT: Readonly<Record<string, number>> = { [HELPER]: 2 };
+/** The files that read it themselves. */
+const EXEMPT: Readonly<Record<string, number>> = {
+  // Once to files, and once through pipes, on Windows.
+  [HELPER]: 2,
+  // The system's process listing, through a pipe when no folder has room for it. One that is
+  // lost lacks this process itself, so it counts as none and is asked for again.
+  "packages/tool-safety/src/streams/process-tree.ts": 1,
+};
 /** The starts whose output nobody reads. */
 const UNREAD: Readonly<Record<string, number>> = {
   "apps/cli/src/hidden-input.ts": 1,

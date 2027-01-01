@@ -129,7 +129,7 @@ A caller's `AbortSignal` is watched without ever being left listener-less. Measu
 
 ### `spawnBounded({ cmd, cwd, env, stdin, timeoutMs, maxStdoutBytes, maxStderrBytes, signal, … })`
 
-`spawnBounded` runs argv without a shell. The child leads its own process group. A timeout or abort sends SIGTERM to the whole group, then SIGKILL after `killGraceMs`, even when the child itself has already exited: another member of its group may ignore SIGTERM. On Windows it runs `taskkill /T /F`, best effort. `timeoutMs: Infinity` means no timeout.
+`spawnBounded` runs argv without a shell. The child leads its own process group. A timeout or abort sends SIGTERM to the whole group, then SIGKILL after `killGraceMs`, even when the child itself has already exited: another member of its group may ignore SIGTERM. With `ends: "tree"` the child stays in the host's process group instead, and the same signals go to the child and every program that descends from it, whatever group each is in. They are found in the system's table of processes, and the child stays stopped until one could be read, for `killGraceMs` at most. A program whose parent has ended, or that runs as another user, is out of that reach. On Windows it runs `taskkill /T /F`, best effort, either way. `timeoutMs: Infinity` means no timeout.
 
 The result carries:
 
@@ -140,17 +140,17 @@ The result carries:
 
 The caps are in bytes. For a cap in characters, collect three bytes per character (no UTF-16 code unit takes more than three bytes of UTF-8), cut the decoded text, and add the bytes of the text cut off to `…OmittedBytes`.
 
-When a grandchild keeps a pipe open after the child exits, reading stops after `drainGraceMs`. The helper returns the bytes that did arrive, with `outputComplete: false`. It never reports an empty string as if it were the output.
+When a grandchild keeps a pipe open after the child exits, reading stops after `drainGraceMs`. The helper returns the bytes that did arrive, with `outputComplete: false`. It never reports an empty string as if it were the output. The pipe is then closed, so what the grandchild writes later fails; with `onLeftOpen: "discard"` it is read on, keeping nothing, until the grandchild ends.
 
 `onOverflow: "kill"` stops a producer at its cap. That grandchild itself is not killed after a normal exit, because it may be a daemon the command meant to start.
 
 Two hooks serve a caller whose child is only a client of the process doing the work. `onKill(reason)` is called once when a timeout, abort or overflow starts the kill, before the group is signalled: `@crewhaus/sandbox` runs `docker kill <name>` from it, because killing the `docker` CLI attached to a container leaves the container running. It is not awaited, and a throw is ignored. `onStdoutChunk` / `onStderrChunk` see each chunk as it arrives, before the cap drops any of it, with the running byte total, for output shown live.
 
-**When the host goes away.** A child in its own group does not get the terminal's Ctrl-C. So while a command runs, its group is killed if the host exits (`process.exit`, or the event loop ending), and on SIGINT, SIGTERM or SIGHUP when nothing else in the process listens for that signal; the host then dies of the signal as it would have. A host with its own handler keeps its policy, a `process.once` handler included: the listener is prepended, so it counts the host's handler before the once-wrapper removes itself. A signal the host was started ignoring (`nohup` for SIGHUP, a shell's background job for SIGINT) is never listened for, because a listener would replace the ignore and removing it leaves the default: the host keeps ignoring it. Adopters must pass `ctx.signal`, so a turn aborted by the first Ctrl-C kills the group. `setHostExitCleanup(false)` turns the hooks off.
+**When the host goes away.** A child in its own group does not get the terminal's Ctrl-C. So while a command runs, its group (or, with `ends: "tree"`, its tree) is killed if the host exits (`process.exit`, or the event loop ending), and on SIGINT, SIGTERM or SIGHUP when nothing else in the process listens for that signal; the host then dies of the signal as it would have. A host with its own handler keeps its policy, a `process.once` handler included: the listener is prepended, so it counts the host's handler before the once-wrapper removes itself. A signal the host was started ignoring (`nohup` for SIGHUP, a shell's background job for SIGINT) is never listened for, because a listener would replace the ignore and removing it leaves the default: the host keeps ignoring it. Adopters must pass `ctx.signal`, so a turn aborted by the first Ctrl-C kills the group. `setHostExitCleanup(false)` turns the hooks off.
 
 `addHostExitHook(fn)` registers synchronous work for those same moments, run after the groups are killed. It is for a child that is only a client: killing a `docker` CLI leaves its container running, and the timeout that would have stopped it lived in the host, so `@crewhaus/sandbox` runs `docker kill` from a hook (and starts `docker rm -f` without waiting for it). The hook must be bounded (`Bun.spawnSync` with a `timeout`). It returns a function that unregisters the hook.
 
-### `runToEnd({ cmd, cwd?, env?, stdin?, timeoutMs, maxOutputBytes })`
+### `runToEnd({ cmd, cwd?, env?, stdin?, timeoutMs, maxOutputBytes, filesIn? })`
 
 For a caller that has to stay synchronous, from `@crewhaus/tool-safety/run-to-end`. On macOS, Bun 1.3.14 can lose all output of a program started with `Bun.spawnSync`, or with `spawnSync` or `execFileSync` of `node:child_process`, while the machine is busy. The answer is then exit code 0 and an empty text. `runToEnd` sends the output to files without a name instead (mode 0600, unlinked before the program starts) and reads them back when the program has ended. On Windows it reads pipes.
 
@@ -164,6 +164,7 @@ Use `spawnBounded` for whatever can be awaited. Use `runToEnd` where nothing can
 - On Linux, a program that opens `/dev/stdout` or `/dev/stderr` again with `>` empties what it had printed there before, and can lose more when it goes on printing through both. `truncated` does not say so.
 - On Linux, a Bun program that prints 2 MiB or more with one `writeFileSync(1, text)` comes back with zero bytes in front of the text, as many as the text is long. Bun 1.3.14 makes room for the text first, and the text then lands behind it.
 - `spawnErrorCode` is `ENOENT` for a program that is not installed, for a script whose interpreter is gone, and for a `cwd` that does not exist.
+- The files are made in the temp folder, or in `filesIn`.
 - When no file for the output can be made, the program is not started. `spawnError` says why, and `spawnErrorCode` stays absent, so a missing temp folder never reads as a missing program.
 - Left out, `env` is `process.env` as it is at the call.
 
