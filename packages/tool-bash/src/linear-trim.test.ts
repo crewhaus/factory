@@ -72,6 +72,10 @@ function fakeChild(out: string): void {
           stdout: streamOf(out),
           stderr: streamOf(out),
           exited: Promise.resolve(0),
+          // What tool-safety's `spawnBounded` reads; no process can have this pid.
+          pid: 2 ** 31 - 1,
+          exitCode: 0,
+          signalCode: null,
           kill: mock((_sig?: unknown) => {}),
         }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn,
     ),

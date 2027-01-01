@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
+import { constants } from "node:os";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { agentChildEnv } from "@crewhaus/tool-safety/env";
+import { type SpawnBoundedResult, spawnBounded } from "@crewhaus/tool-safety/streams";
 import type { TraceEventBus } from "@crewhaus/trace-event-bus";
 import { z } from "zod";
 import { withoutTrailingNewlines } from "./trailing";
@@ -10,10 +12,10 @@ import { withoutTrailingNewlines } from "./trailing";
  * Built-in Bash tool family. Layer R4. Pairs with the `target-cli` codegen
  * contract (`bash`/`bashOutput`/`killShell` exports).
  *
- * `Bash` spawns `sh -c` via `Bun.spawn` and captures stdout + stderr:
- *   - Foreground (default): waits for the command, enforces a 30s default
- *     (max 10min) timeout by SIGKILLing on the deadline, and returns a
- *     human-readable string encoding both streams + the exit code.
+ * `Bash` runs `sh -c` and captures stdout + stderr:
+ *   - Foreground (default): waits for the command, with a 30s default (max
+ *     10min) timeout, and returns a human-readable string encoding both
+ *     streams + the exit code.
  *   - Background (`background: true`): spawns the command, registers it in a
  *     per-process registry keyed by a `bash_<hex>` id, and returns
  *     immediately WITHOUT waiting. The command keeps running across turns;
@@ -22,15 +24,30 @@ import { withoutTrailingNewlines } from "./trailing";
  *     dev servers, watchers, and other long-running processes that must
  *     outlive a single tool call.
  *
- * Linux note (foreground): when `sh` forks a long-running grandchild (e.g.
- * `sleep 10`), SIGKILL on the shell does not propagate to the orphan, which
- * keeps the pipe write-end alive and prevents `text()` from ever EOFing.
- * After the shell exits we give each stream a fixed drain grace window
- * before falling back to an empty string.
+ * How a foreground command ends: it runs through tool-safety's
+ * `spawnBounded` with `ends: "tree"`. A stop (`ctx.signal`) and the timeout
+ * send SIGTERM to the shell and to every program that descends from it, and
+ * SIGKILL to what is left of them 2 s later: what stands after `cd x &&`,
+ * each part of a pipe, a subshell, a `cmd &`, a program with a process group
+ * of its own. The call returns once the shell has ended and its pipes are
+ * closed, at most `DRAIN_GRACE_MS` after the shell, with what was printed
+ * until then; a program that ignores SIGTERM can outlive the call until the
+ * SIGKILL. The same programs are killed when the host exits, and on SIGINT,
+ * SIGTERM or SIGHUP when the host has no handler for it.
+ *   - The command is in its host's process group: what is sent to that group
+ *     reaches it.
+ *   - Not reached: a program whose parent has ended, so that nothing of the
+ *     command is above it (`(cmd &)`, a daemon), and one that runs as another
+ *     user.
+ *   - A command that has ended by itself is over: its time limit and its stop
+ *     end with it. The output of a program it left running with `&` is read on
+ *     and dropped while the host runs, so that program can still write.
+ *   - On Windows the tree is ended with `taskkill /T /F`, best effort, and a
+ *     host that exits ends nothing.
  *
- * Cleanup: still-running background processes are SIGKILLed when the host
- * process exits (a `process.on("exit")` backstop installed lazily on the
- * first background spawn). For the CLI REPL, process exit == session end.
+ * Cleanup (background): still-running background processes are SIGKILLed when
+ * the host process exits (a `process.on("exit")` backstop installed lazily on
+ * the first background spawn). For the CLI REPL, process exit == session end.
  * A background process is otherwise reaped when it exits on its own or when
  * `KillShell` stops it. (If the host is SIGKILLed outright the backstop
  * cannot run and the OS reparents the children — the usual orphan caveat.)
@@ -167,6 +184,19 @@ function publishProgramOutput(
   });
 }
 
+/**
+ * The `[exit]` number: the command's own code, 128 + the signal's number when
+ * a signal ended it, or -1 when it was never reaped. A call whose signal had
+ * already fired starts nothing and reads as stopped.
+ */
+function exitStatus(r: SpawnBoundedResult): number {
+  if (r.exitCode !== null) return r.exitCode;
+  const signal = r.aborted && r.pid === undefined ? "SIGTERM" : r.signal;
+  const n =
+    signal === null ? undefined : (constants.signals as Record<string, number | undefined>)[signal];
+  return n === undefined ? -1 : 128 + n;
+}
+
 function formatResult(out: BashOutputResult): string {
   const parts: string[] = [];
   if (out.stdout.length > 0) parts.push(withoutTrailingNewlines(out.stdout));
@@ -262,46 +292,32 @@ export const bash: RegisteredTool = buildTool({
       return startBackground(input.command);
     }
     const timeoutMs = input.timeout ?? DEFAULT_TIMEOUT_MS;
-    const t0 = performance.now();
-    const proc = Bun.spawn(["sh", "-c", input.command], {
-      stdout: "pipe",
-      stderr: "pipe",
+    const run = await spawnBounded({
+      cmd: ["sh", "-c", input.command],
       env: agentToolEnv(),
-      // When the orchestrator aborts the turn (Ctrl-C, recovery exhaustion),
-      // Bun forwards the signal as SIGTERM to the spawned shell.
+      timeoutMs,
+      // Bash returns all a command printed.
+      maxStdoutBytes: Number.MAX_SAFE_INTEGER,
+      maxStderrBytes: Number.MAX_SAFE_INTEGER,
+      drainGraceMs: DRAIN_GRACE_MS,
+      ends: "tree",
+      onLeftOpen: "discard",
       ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
     });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Process already exited between the timer firing and the kill call.
-      }
-    }, timeoutMs);
-    try {
-      const stdoutText = new Response(proc.stdout).text();
-      const stderrText = new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
-      const drainFallback = (): Promise<string> =>
-        new Promise((resolve) => setTimeout(() => resolve(""), DRAIN_GRACE_MS));
-      const [stdout, stderr] = await Promise.all([
-        Promise.race([stdoutText, drainFallback()]),
-        Promise.race([stderrText, drainFallback()]),
-      ]);
-      // G59 — publish the per-process summary at exit (byte counts + exit code
-      // + duration only) for the runtime feedback channel.
+    if (run.spawnError !== undefined) throw new Error(run.spawnError);
+    const { stdout, stderr, timedOut } = run;
+    const exitCode = exitStatus(run);
+    // G59 — publish the per-process summary at exit (byte counts + exit code
+    // + duration only) for the runtime feedback channel. No process, no summary.
+    if (run.pid !== undefined) {
       publishProgramOutput(resolveEventBus(ctx), {
         stdout,
         stderr,
         exitCode,
-        durationMs: performance.now() - t0,
+        durationMs: run.durationMs,
       });
-      return formatResult({ stdout, stderr, exitCode, timedOut, timeoutMs });
-    } finally {
-      clearTimeout(timer);
     }
+    return formatResult({ stdout, stderr, exitCode, timedOut, timeoutMs });
   },
 });
 

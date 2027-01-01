@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { processTable } from "./process-tree";
 import { spawnBounded } from "./spawn";
 
 const scratch = mkdtempSync(join(tmpdir(), "tool-safety-spawn-"));
@@ -142,6 +143,283 @@ function killGroup(pid: number | undefined): void {
     // already gone
   }
 }
+
+/**
+ * Waits for the file `go`, then prints more than a pipe holds and makes the
+ * file `ok` when every line could be written. Run in a folder of its own, and
+ * gone when that folder is.
+ */
+const WRITES_AFTER_GO =
+  'until [ -e go ]; do [ -e "$PWD" ] || exit; sleep 0.05; done; i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789 || exit; i=$((i+1)); done; touch ok';
+
+describe.if(posix)("onLeftOpen: a pipe a program left running still holds", () => {
+  /** Starts that program with `&`, lets it write once the result is there, and waits for its end. */
+  async function left(
+    name: string,
+    onLeftOpen: "discard" | undefined,
+  ): Promise<{ r: Awaited<ReturnType<typeof spawnBounded>>; seen: number; ok: boolean }> {
+    const cwd = join(scratch, name);
+    mkdirSync(cwd);
+    let seen = 0;
+    const r = await spawnBounded({
+      cmd: ["sh", "-c", `(${WRITES_AFTER_GO}) & echo $! > pid; echo bg`],
+      cwd,
+      timeoutMs: 60_000,
+      maxStdoutBytes: 1_000,
+      maxStderrBytes: 1_000,
+      onStdoutChunk: (_chunk, total) => {
+        seen = total;
+      },
+      ...(onLeftOpen === undefined ? {} : { onLeftOpen }),
+    });
+    try {
+      const pid = Number(readFileSync(join(cwd, "pid"), "utf8").trim());
+      expect(alive(pid)).toBe(true);
+      writeFileSync(join(cwd, "go"), "");
+      expect(await waitGone(pid, 15_000)).toBe(true);
+      return { r, seen, ok: existsSync(join(cwd, "ok")) };
+    } finally {
+      killGroup(r.pid);
+    }
+  }
+
+  test("discard: the result is what had arrived, and the program can go on writing", async () => {
+    const { r, seen, ok } = await left("left-discard", "discard");
+    expect(r).toMatchObject({ exitCode: 0, stdout: "bg\n", stdoutBytes: 3, outputComplete: false });
+    expect(ok).toBe(true);
+    // What came after the result was read and kept nowhere.
+    expect(seen).toBe(3);
+  }, 30_000);
+
+  test("by default the pipe is closed with the result", async () => {
+    const { r, ok } = await left("left-default", undefined);
+    expect(r).toMatchObject({ exitCode: 0, stdout: "bg\n", stdoutBytes: 3, outputComplete: false });
+    expect(ok).toBe(false);
+  }, 30_000);
+
+  test("discard: output read to its end is complete, on both streams", async () => {
+    const r = await spawnBounded({
+      cmd: ["sh", "-c", "echo out; echo err >&2; exit 3"],
+      timeoutMs: 60_000,
+      maxStdoutBytes: 1_000,
+      maxStderrBytes: 1_000,
+      onLeftOpen: "discard",
+    });
+    expect(r).toMatchObject({
+      exitCode: 3,
+      stdout: "out\n",
+      stderr: "err\n",
+      outputComplete: true,
+    });
+  }, 20_000);
+
+  test("discard: once a time limit has started the kill, the pipe is closed", async () => {
+    const cwd = join(scratch, "left-killed");
+    mkdirSync(cwd);
+    // It ignores SIGTERM, so it is still there when the result is. The kill
+    // grace is long enough for it to try to write.
+    const { r, fired, problem } = await withHeldDeadline(300, (fire) =>
+      spawnBounded({
+        cmd: [
+          "sh",
+          "-c",
+          `(trap '' TERM; until [ -s pid ]; do sleep 0.05; done; echo ready; ${WRITES_AFTER_GO}) & echo $! > pid; wait`,
+        ],
+        cwd,
+        timeoutMs: 300,
+        killGraceMs: 10_000,
+        maxStdoutBytes: 1_000,
+        maxStderrBytes: 1_000,
+        onLeftOpen: "discard",
+        onStdoutChunk: fire,
+      }),
+    );
+    try {
+      expect({ fired, problem }).toEqual({ fired: true, problem: undefined });
+      expect(r).toMatchObject({ timedOut: true, stdout: "ready\n", outputComplete: false });
+      const pid = Number(readFileSync(join(cwd, "pid"), "utf8").trim());
+      expect(alive(pid)).toBe(true);
+      writeFileSync(join(cwd, "go"), "");
+      expect(await waitGone(pid, 15_000)).toBe(true);
+      expect(existsSync(join(cwd, "ok"))).toBe(false);
+    } finally {
+      killGroup(r.pid);
+    }
+  }, 30_000);
+});
+
+describe.if(posix)('ends: "tree"', () => {
+  /** The pid in `file`, once its whole line is there. */
+  async function pidIn(file: string): Promise<number> {
+    const until = performance.now() + 15_000;
+    while (!existsSync(file) || !readFileSync(file, "utf8").endsWith("\n")) {
+      if (performance.now() > until) throw new Error(`nothing wrote ${file}`);
+      await Bun.sleep(20);
+    }
+    return Number(readFileSync(file, "utf8"));
+  }
+  const end = (pid: number): void => {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  };
+
+  test("an overflow kill ends the whole tree, and the child is not in a group of its own", async () => {
+    const file = join(scratch, "tree-overflow.pid");
+    let led: boolean | undefined;
+    const r = await spawnBounded({
+      cmd: ["sh", "-c", `sh -c 'echo $$ > ${file}; exec yes'; :`],
+      timeoutMs: 60_000,
+      maxStdoutBytes: 1_000,
+      maxStderrBytes: 1_000,
+      onOverflow: "kill",
+      ends: "tree",
+      onKill: () => {
+        const pid = Number(readFileSync(file, "utf8"));
+        try {
+          process.kill(-pid, 0);
+          led = true;
+        } catch {
+          led = false;
+        }
+      },
+    });
+    const pid = await pidIn(file);
+    try {
+      expect(r).toMatchObject({ killedForOverflow: true, signal: "SIGTERM" });
+      expect(led).toBe(false);
+      expect(await waitGone(pid, 10_000)).toBe(true);
+    } finally {
+      end(pid);
+    }
+  }, 30_000);
+
+  test("a child that ended by itself is over: a stop during the drain changes nothing", async () => {
+    const file = join(scratch, "tree-over.pid");
+    const shell = join(scratch, "tree-over.shell");
+    const stop = new AbortController();
+    const run = spawnBounded({
+      cmd: ["sh", "-c", `echo $$ > ${shell}; sh -c 'echo $$ > ${file}; exec sleep 60' & echo bg`],
+      timeoutMs: 60_000,
+      // The program holds the output, so the drain goes on until the test ends it.
+      drainGraceMs: 60_000,
+      maxStdoutBytes: 1_000,
+      maxStderrBytes: 1_000,
+      ends: "tree",
+      signal: stop.signal,
+    });
+    const pid = await pidIn(file);
+    try {
+      expect(await waitGone(await pidIn(shell), 15_000)).toBe(true);
+      stop.abort();
+      expect(alive(pid)).toBe(true);
+    } finally {
+      end(pid);
+    }
+    expect(await run).toMatchObject({
+      exitCode: 0,
+      signal: null,
+      aborted: false,
+      timedOut: false,
+      stdout: "bg\n",
+      outputComplete: true,
+    });
+  }, 30_000);
+
+  /** A run that is stopped while there is no table. */
+  async function withoutTable(file: string): Promise<Awaited<ReturnType<typeof spawnBounded>>> {
+    const none = spyOn(processTable, "read").mockImplementation(() => undefined);
+    try {
+      const stop = new AbortController();
+      const run = spawnBounded({
+        cmd: ["sh", "-c", `echo before; sh -c 'echo $$ > ${file}; exec sleep 60'; :`],
+        timeoutMs: 60_000,
+        killGraceMs: 200,
+        maxStdoutBytes: 1_000,
+        maxStderrBytes: 1_000,
+        ends: "tree",
+        signal: stop.signal,
+      });
+      await pidIn(file);
+      stop.abort();
+      return await run;
+    } finally {
+      none.mockRestore();
+    }
+  }
+
+  test("with no table at all the call still ends, and says how", async () => {
+    const file = join(scratch, "tree-none.pid");
+    const r = await withoutTable(file);
+    end(await pidIn(file));
+    expect(r).toMatchObject({
+      aborted: true,
+      abandoned: false,
+      signal: "SIGKILL",
+      stdout: "before\n",
+    });
+  }, 30_000);
+
+  /**
+   * A host with a command that ignores SIGTERM. `body` stops it; the host exits
+   * after the first question that finds no table, and its exit finds one.
+   */
+  async function hostThatExits(name: string, body: string): Promise<number> {
+    const file = join(scratch, `${name}.pid`);
+    const script = join(scratch, `${name}.ts`);
+    writeFileSync(
+      script,
+      [
+        'import { existsSync, readFileSync } from "node:fs";',
+        `import { processTable } from ${JSON.stringify(join(import.meta.dir, "process-tree.ts"))};`,
+        `import { spawnBounded } from ${JSON.stringify(join(import.meta.dir, "spawn.ts"))};`,
+        "let none = false;",
+        "const real = processTable.read;",
+        // The first question without a table is the last thing before the host exits.
+        "const leave = () => setImmediate(() => { none = false; process.exit(0); });",
+        "processTable.read = (tries) => { if (!none) return real(tries); leave(); return undefined; };",
+        "const stop = new AbortController();",
+        // The short drain: the call has its result before the SIGKILL.
+        `void spawnBounded({ drainGraceMs: 10, cmd: ["sh", "-c", ${JSON.stringify(`(trap '' TERM; sh -c 'echo $$ > ${file}; exec sleep 60'; :); :`)}], timeoutMs: 120_000, killGraceMs: 200, maxStdoutBytes: 100, maxStderrBytes: 100, ends: "tree", signal: stop.signal });`,
+        `while (!existsSync(${JSON.stringify(file)}) || !readFileSync(${JSON.stringify(file)}, "utf8").endsWith("\\n")) await Bun.sleep(20);`,
+        body,
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    const host = Bun.spawn([process.execPath, script], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const pid = await pidIn(file);
+      expect(await host.exited).toBe(0);
+      return pid;
+    } finally {
+      host.kill("SIGKILL");
+    }
+  }
+
+  for (const [name, title, body] of [
+    [
+      "exit-waiting",
+      "a host that exits while the first signal waits for a table ends the command",
+      "none = true; stop.abort();",
+    ],
+    [
+      "exit-killing",
+      "a host that exits after a SIGKILL without a table ends what is left",
+      "stop.abort(); none = true;",
+    ],
+  ] as const) {
+    test(title, async () => {
+      const pid = await hostThatExits(name, body);
+      try {
+        expect(await waitGone(pid, 10_000)).toBe(true);
+      } finally {
+        end(pid);
+      }
+    }, 30_000);
+  }
+});
 
 describe.if(posix)("spawnBounded", () => {
   test("stdin in, stdout out, a clean exit reads as complete", async () => {
@@ -627,7 +905,8 @@ describe.if(posix)("when the host goes away", () => {
           : "",
         `void spawnBounded({ cmd: ["sh", "-c", ${JSON.stringify(`echo $$ > ${pidFile}; exec sleep 60`)}], timeoutMs: 120_000, maxStdoutBytes: 100, maxStderrBytes: 100 });`,
         exits
-          ? `const t = setInterval(() => { if (require("node:fs").existsSync(${JSON.stringify(pidFile)})) process.exit(0); }, 20);`
+          ? // The whole line: the shell makes the file before it writes its pid.
+            `const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(${JSON.stringify(pidFile)}) && fs.readFileSync(${JSON.stringify(pidFile)}, "utf8").endsWith("\\n")) process.exit(0); }, 20);`
           : "setInterval(() => {}, 1000);",
       ].join("\n"),
     );

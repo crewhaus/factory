@@ -1,15 +1,11 @@
 /**
- * Isolated coverage for the stream **drain-fallback** path in the Bash tool.
+ * A command whose output never ends: the shell has exited, and a program it
+ * left running still holds both pipes. The call waits `DRAIN_GRACE_MS` for
+ * the rest, then returns what had arrived, with the shell's own exit code.
  *
- * On Linux, when the spawned `sh` forks a long-running grandchild and is
- * SIGKILLed, the orphan keeps the pipe's write-end open, so
- * `new Response(proc.stdout).text()` never EOFs. The tool guards against this
- * by racing each stream read against a fixed `DRAIN_GRACE_MS` fallback that
- * resolves to `""`. That fallback closure (`() => resolve("")`) cannot be
- * reached with a real, well-behaved subprocess — both pipes EOF immediately —
- * so we exercise it here with a fully mocked `Bun.spawn` whose streams never
- * close, plus a synchronous `setTimeout` so there is zero wall-clock delay and
- * no leaked timer handle.
+ * `Bun.spawn` is a fake whose streams emit one chunk and never close, and the
+ * short timers fire at once, so nothing here waits on the clock. Its pid is
+ * one no process can have, and the test checks that no signal is sent to it.
  *
  * Everything (spawn + timers) is mocked and restored in `afterEach`, and this
  * lives in its own file so the stubs never leak into the real-subprocess
@@ -18,14 +14,15 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { bash } from "./index";
 
-/** A ReadableStream that emits one chunk and then NEVER closes — modelling the
- * orphaned-grandchild pipe that keeps the write-end alive. `Response.text()`
- * on this stream never resolves, forcing the drain fallback to win the race. */
-function neverClosingStream(): ReadableStream<Uint8Array> {
+/** A pid no process can have: a signal sent to it would reach nobody. */
+const NO_PID = 2 ** 31 - 1;
+
+/** A stream that emits one chunk and never closes: a program left running holds the pipe. */
+function neverClosingStream(text: string): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode("partial-output-no-eof"));
-      // Deliberately no controller.close() → the stream hangs open forever.
+      controller.enqueue(new TextEncoder().encode(text));
+      // Deliberately no controller.close(): the pipe stays open.
     },
   });
 }
@@ -36,74 +33,85 @@ afterEach(() => {
   for (const s of spies.splice(0)) s.mockRestore();
 });
 
-describe("Bash tool — stream drain fallback (orphaned-pipe guard)", () => {
-  test("falls back to empty streams when neither pipe EOFs before the grace window", async () => {
-    const killMock = mock((_sig?: unknown) => {});
-    // Fake proc: exits cleanly, but its stdout/stderr never close.
-    spies.push(
-      spyOn(Bun, "spawn").mockImplementation(
-        ((): ReturnType<typeof Bun.spawn> =>
-          ({
-            stdout: neverClosingStream(),
-            stderr: neverClosingStream(),
-            exited: Promise.resolve(0),
-            kill: killMock,
-          }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn,
-      ),
-    );
-    // Fire ONLY the short DRAIN_GRACE (500ms) fallback timers synchronously —
-    // their `() => resolve("")` bodies are the target of this test. The long
-    // command-timeout timer (30s default) must NOT fire, or the run would be
-    // wrongly marked timed-out; for it we return an inert handle.
-    spies.push(
-      spyOn(globalThis, "setTimeout").mockImplementation(((
-        fn: (...a: unknown[]) => void,
-        ms?: number,
-      ) => {
-        if (ms !== undefined && ms <= 500) fn();
-        return 0 as unknown as ReturnType<typeof setTimeout>;
-      }) as unknown as typeof setTimeout),
-    );
-    spies.push(
-      spyOn(globalThis, "clearTimeout").mockImplementation(
-        (() => {}) as unknown as typeof clearTimeout,
-      ),
-    );
+/** Runs `command` against a shell that has exited with `code` while its pipes stay open. */
+async function runLeftOpen(command: string, code: number): Promise<{ out: string; kills: number }> {
+  const killMock = mock((_sig?: unknown) => {});
+  spies.push(
+    spyOn(Bun, "spawn").mockImplementation(
+      ((): ReturnType<typeof Bun.spawn> =>
+        ({
+          pid: NO_PID,
+          stdout: neverClosingStream("printed so far\n"),
+          stderr: neverClosingStream("warned so far\n"),
+          exited: Promise.resolve(code),
+          exitCode: code,
+          signalCode: null,
+          kill: killMock,
+        }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn,
+    ),
+  );
+  const killSpy = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
+  spies.push(killSpy);
+  // Only the short drain timer (500 ms) fires. The command's own deadline (30 s
+  // by default) stays inert, or the run would be marked as timed out.
+  spies.push(
+    spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: (...a: unknown[]) => void,
+      ms?: number,
+    ) => {
+      // After the chunks that are already there, as a real timer would.
+      if (ms !== undefined && ms <= 500) setImmediate(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout),
+  );
+  spies.push(
+    spyOn(globalThis, "clearTimeout").mockImplementation(
+      (() => {}) as unknown as typeof clearTimeout,
+    ),
+  );
+  const out = String(await bash.execute({ command }));
+  return { out, kills: killMock.mock.calls.length + killSpy.mock.calls.length };
+}
 
-    const out = await bash.execute({ command: "sleep 999" });
-
-    // Both streams drained to "" via the fallback, so the formatted result is
-    // just the exit line (no stdout/stderr sections) and the run is not marked
-    // as timed out (the process `exited` resolved on its own).
-    expect(out).toBe("[exit] 0");
-    expect(out).not.toContain("partial-output-no-eof");
-    expect(out).not.toContain("[stderr]");
-    expect(out).not.toContain("timed out");
+describe("Bash tool: output that is still open when the shell has exited", () => {
+  test("the call returns what both streams had printed, and signals nothing", async () => {
+    expect(await runLeftOpen("serve &", 0)).toEqual({
+      out: "printed so far\n[stderr]\nwarned so far\n[exit] 0",
+      kills: 0,
+    });
   });
 
-  test("drain fallback still reports a non-zero exit code from a hung-pipe process", async () => {
-    const killMock = mock((_sig?: unknown) => {});
+  test("the shell's own non-zero exit code is reported beside that text", async () => {
+    expect(await runLeftOpen("serve & exit 42", 42)).toEqual({
+      out: "printed so far\n[stderr]\nwarned so far\n[exit] 42",
+      kills: 0,
+    });
+  });
+});
+
+describe("Bash tool: a shell that is never reaped", () => {
+  test("a time limit that can't end it reads as -1, not as a success", async () => {
+    const LIMIT_MS = 123_456;
     spies.push(
       spyOn(Bun, "spawn").mockImplementation(
         ((): ReturnType<typeof Bun.spawn> =>
           ({
-            stdout: neverClosingStream(),
-            stderr: neverClosingStream(),
-            exited: Promise.resolve(42),
-            kill: killMock,
+            pid: NO_PID,
+            stdout: neverClosingStream("printed so far\n"),
+            stderr: neverClosingStream("warned so far\n"),
+            exited: new Promise<number>(() => {}),
+            exitCode: null,
+            signalCode: null,
+            kill: mock((_sig?: unknown) => {}),
           }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn,
       ),
     );
-    // Same selective firing as the first test: only the short DRAIN_GRACE
-    // (≤500ms) fallback timers run synchronously; the 30s command-timeout timer
-    // must stay inert, otherwise the run would be wrongly flagged as timed out
-    // and the exit line would read "[exit] 42 (timed out after 30000ms)".
+    const killSpy = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
+    spies.push(killSpy);
+    // The limit, the grace before the kill and the one after it are over at once, in that order.
     spies.push(
-      spyOn(globalThis, "setTimeout").mockImplementation(((
-        fn: (...a: unknown[]) => void,
-        ms?: number,
-      ) => {
-        if (ms !== undefined && ms <= 500) fn();
+      spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void) => {
+        setImmediate(fn);
         return 0 as unknown as ReturnType<typeof setTimeout>;
       }) as unknown as typeof setTimeout),
     );
@@ -112,8 +120,18 @@ describe("Bash tool — stream drain fallback (orphaned-pipe guard)", () => {
         (() => {}) as unknown as typeof clearTimeout,
       ),
     );
-
-    const out = await bash.execute({ command: "exit 42" });
-    expect(out).toBe("[exit] 42");
+    const out = String(await bash.execute({ command: "sleep 60", timeout: LIMIT_MS }));
+    expect(out).toBe(
+      `printed so far\n[stderr]\nwarned so far\n[exit] -1 (timed out after ${LIMIT_MS}ms)`,
+    );
+    // Each signal went to the shell alone, and the last one lets it go on.
+    expect(killSpy.mock.calls).toEqual([
+      [NO_PID, "SIGSTOP"],
+      [NO_PID, "SIGTERM"],
+      [NO_PID, "SIGCONT"],
+      [NO_PID, "SIGSTOP"],
+      [NO_PID, "SIGKILL"],
+      [NO_PID, "SIGCONT"],
+    ]);
   });
 });

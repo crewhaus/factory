@@ -6,8 +6,8 @@
  * machine is busy: the answer is exit code 0 and an empty text, never a part of it. A
  * caller then takes "" for "clean", "not a repository" or "no id". It does not happen
  * when the output goes to a file, so on macOS and Linux this sends it to files. They
- * have no name (made with mode 0600 in the temp folder, and unlinked before the program
- * starts), and are read back when it has ended. On Windows it reads pipes: an open file
+ * have no name (made with mode 0600 in the temp folder or in `filesIn`, and unlinked before
+ * the program starts), and are read back when it has ended. On Windows it reads pipes: an open file
  * can't be unlinked there in the same way, and no loss is known.
  *
  * Which one to use:
@@ -42,6 +42,8 @@ export type RunToEndOptions = {
    * the disk is not bounded by this, only by the time limit.
    */
   readonly maxOutputBytes: number;
+  /** The folder the files for the output are made in. Left out, it is the temp folder. */
+  readonly filesIn?: string;
 };
 
 export type RunToEndResult = {
@@ -92,8 +94,8 @@ function notStarted(spawnError: string, code?: unknown): RunToEndResult {
  * the start, and what comes after must not land on top of that. The cost on Linux is the
  * second of the two lines about it at {@link runToEnd}; it is far rarer.
  */
-function namelessFile(opened: number[], flags: "wx+" | "ax+"): number {
-  const path = join(tmpdir(), `crewhaus-run-${randomBytes(16).toString("hex")}`);
+function namelessFile(opened: number[], flags: "wx+" | "ax+", folder = tmpdir()): number {
+  const path = join(folder, `crewhaus-run-${randomBytes(16).toString("hex")}`);
   const fd = openSync(path, flags, 0o600);
   opened.push(fd);
   unlinkSync(path);
@@ -188,10 +190,10 @@ export function runToEnd(options: RunToEndOptions): RunToEndResult {
     let stdout: number;
     let stderr: number;
     try {
-      stdout = namelessFile(opened, "ax+");
-      stderr = namelessFile(opened, "ax+");
+      stdout = namelessFile(opened, "ax+", options.filesIn);
+      stderr = namelessFile(opened, "ax+", options.filesIn);
       if (input !== undefined) {
-        stdin = namelessFile(opened, "wx+");
+        stdin = namelessFile(opened, "wx+", options.filesIn);
         writeWhole(stdin, input);
       }
     } catch (err) {
