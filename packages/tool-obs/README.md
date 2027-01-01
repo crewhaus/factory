@@ -37,10 +37,12 @@ The tools that hand on what a log says (`EventQuery`, `EventCounts`,
 `ToolCallStats`, `ErrorCluster`, `RunTimeline` and `IncidentBundle`) leave out a
 conversation that used a person's profile, and one that it started, with the
 trace beside its log. They count these as `conversationsLeftOut`; when which ones
-they are can't be told, they read none and say so. `CostReport` hands on numbers
-and adds them all up. `EmitTraceEvent` writes nothing into another conversation's
-log for such a conversation, or when it can't be told whether the caller is one,
-only into its own.
+they are can't be told, they read none and say so. Where a profile was used, a log
+that can't be read whole, or whose name is no conversation's, is left out too, and
+one asked for by name says which it was. `CostReport` hands on numbers and adds them
+all up. For such a conversation, or when it can't be told whether the caller is one,
+`EmitTraceEvent` writes only into the caller's own log, in the folder the runtime
+keeps it in.
 
 Every path goes through the same workspace containment as `@crewhaus/tool-fs`,
 including the symlink-aware check, so an in-workspace link pointing at `/etc` is

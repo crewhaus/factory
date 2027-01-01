@@ -11,6 +11,7 @@ import {
   type TouchedAnswer,
   holdsPeopleRecords,
   isSessionId,
+  peopleHeldInHarness,
   touchedInHarness,
 } from "@crewhaus/control-records";
 import {
@@ -132,6 +133,7 @@ export function withoutTouched(
   sessionIds: readonly string[],
 ): LearningSessions {
   const people = touchedIn(harnessDir, sessionsDir);
+  const held = () => peopleHeldInHarness(harnessDir, [sessionsDir]);
   if (people.undetermined) {
     const leftOut = sessionIds.length;
     return { ...NONE, leftOut, undetermined: true };
@@ -148,7 +150,7 @@ export function withoutTouched(
     const { says } = gone.has(id)
       ? ({ says: "used" } as const)
       : isSessionId(id)
-        ? readOwnConversation(own, id)
+        ? readOwnConversation(own, id, held)
         : ({ says: "unread" } as const);
     // One whose log is not there says nothing of a profile.
     if (says === "plain" || says === "absent") kept.push(id);

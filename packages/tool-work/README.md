@@ -5,7 +5,9 @@ Work items: what a harness was asked to do, and their delivery as pull requests.
 
 A work item (`wi_…`) is a content-free log line per event under `.crewhaus/run/control/work/`
 and an immutable content revision per change under `.crewhaus/run/control/work/items/<wi>/`,
-each text field recording the origin it came through. Items move `proposed → open → closed`
+each text field recording the origin it came through and, when a run wrote it, the conversation
+it was written in, by id. An edit adds its own conversation and takes none away; an
+emptied field starts anew. Items move `proposed → open → closed`
 and reopen.
 
 ## The tools
@@ -96,7 +98,8 @@ tool_config:
 ```
 
 - **One managed clone per repository**, `.crewhaus/workspaces/<binding>/repo`, and a worktree
-  per item (`…/wt/<name>`) on a branch minted once from the item. The harness keeps working
+  per item (`…/wt/<name>`) on a branch minted once from the item: its id, and its title's words
+  when a person gave all of them. The harness keeps working
   from its own directory; the tools point at the worktree. Each binding's git directory is on
   the runtime-state floor, so an agent's file tools cannot write it.
 - **The token reaches one git process.** Every fetch and push gets it as one

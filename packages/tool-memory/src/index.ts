@@ -88,6 +88,9 @@ function runSessionId(ctx: ToolExecuteContext | undefined): string | undefined {
   return typeof id === "string" && SESSION_ID_RE.test(id) ? id : undefined;
 }
 
+/** Who a tombstone names when a run forgot and can't say which conversation it is part of. */
+const UNNAMED_SESSION = "sess_unnamed";
+
 const rememberSchema = z.object({
   text: z.string().min(1).describe("The fact to remember. One short, self-contained sentence."),
   tags: z
@@ -220,17 +223,17 @@ export function createMemoryTools(opts: CreateMemoryToolsOptions): MemoryToolBun
     // Pillar 3 intent gate: erasing memory is a high-leverage side effect —
     // every call must justify itself against the spec's instructions.
     requireJustification: true,
-    execute: async (input) => {
+    execute: async (input, ctx) => {
       const hasId = input.id !== undefined;
       const hasQuery = input.query !== undefined;
       if (hasId === hasQuery) {
         return "MemoryForget: provide exactly one of `id` or `query`.";
       }
       const target = (hasId ? input.id : input.query) as string;
-      const forgotten = await store.forget(
-        target,
-        input.reason !== undefined ? { reason: input.reason } : {},
-      );
+      const forgotten = await store.forget(target, {
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        session: runSessionId(ctx) ?? UNNAMED_SESSION,
+      });
       if (forgotten.length === 0) {
         return `nothing to forget — no live memory matched ${hasId ? `id ${target}` : `"${target}"`}`;
       }

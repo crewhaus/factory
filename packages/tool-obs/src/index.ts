@@ -39,10 +39,17 @@
  * string rather than an exception.
  */
 import { Buffer } from "node:buffer";
-import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import {
+  closeSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import * as path from "node:path";
-import { callerLeftOut, conversationsLeftOut } from "@crewhaus/control-records";
-import { saysPeopleUse } from "@crewhaus/event-log";
+import { type LeftOutWhy, callerLeftOut, conversationsLeftOut } from "@crewhaus/control-records";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import {
@@ -263,32 +270,20 @@ function loadEvents(
   const skipped: string[] = [];
   let malformedLines = 0;
   let truncated = false;
-  // The last file read is kept: the one asked about is the one read next.
-  let last: { readonly name: string; readonly read: Loaded<string> } | undefined;
-  const readLog = (name: string): Loaded<string> => {
-    if (last?.name !== name) {
-      const rel = toPosix(path.join(dirRel, name));
-      last = { name, read: readContained(toolName, rel, MAX_LOG_BYTES) };
-    }
-    return last.read;
-  };
   const people =
-    handsOn === "numbers"
-      ? undefined
-      : conversationsLeftOut(dirRel, workspaceRoot(), process.env, (name) => {
-          const read = readLog(name);
-          return read.ok && saysPeopleUse(read.value);
-        });
+    handsOn === "numbers" ? undefined : conversationsLeftOut(dirRel, workspaceRoot(), process.env);
   for (const name of names) {
     if (events.length >= maxEvents) {
       truncated = true;
       break;
     }
-    if (people?.leaves(name) === true) {
-      if (sessionId !== undefined) return { ok: false, message: leftOutMessage(people) };
+    // Read before it is asked about: what is handed on is then no newer than the answer.
+    const read = readContained(toolName, toPosix(path.join(dirRel, name)), MAX_LOG_BYTES);
+    const why = people?.why(name, read.ok ? read.value : undefined);
+    if (why !== undefined) {
+      if (sessionId !== undefined) return { ok: false, message: LEFT_OUT_WORDS[why] };
       continue;
     }
-    const read = readLog(name);
     if (!read.ok) {
       if (sessionId !== undefined) return read;
       skipped.push(`${name}: ${read.message}`);
@@ -320,11 +315,14 @@ const PEOPLE_UNTOLD =
   "which conversations used a person's profile could not be read whole (.crewhaus/run/control/people/touched.jsonl, and the session logs), so nothing was read";
 
 /** Why a session that is asked for by name is not read. */
-function leftOutMessage(people: { readonly undetermined: boolean }): string {
-  return people.undetermined
-    ? PEOPLE_UNTOLD
-    : "that conversation used a person's profile, or one that did may have started it, so its log is not read here";
-}
+const LEFT_OUT_WORDS: Readonly<Record<LeftOutWhy, string>> = {
+  undetermined: PEOPLE_UNTOLD,
+  used: "that conversation used a person's profile, or one that did may have started it, so its log is not read here",
+  unnamed:
+    "a conversation here used a person's profile, and whose log this is can't be told by its name, so it is not read here",
+  untold:
+    "that log, or the trace beside it, can't be read whole, so whether the conversation used a person's profile can't be told, and it is not read here",
+};
 
 /** The read-provenance fields every local result carries. */
 function sourceOf(loaded: LoadedEvents): Record<string, unknown> {
@@ -959,6 +957,30 @@ function ambientFrom(ctx: ToolExecuteContext | undefined): AmbientRead {
 }
 
 /**
+ * Whether `real` is the log of the conversation a call was made in: `<id>.jsonl` in the folder
+ * the runtime writes this run's logs to. The runtime's bridge names that folder, and keeps this
+ * run's file tools from writing it (`protectedRoots`); where it says neither, no file is known
+ * to be the caller's own.
+ */
+function isOwnLog(
+  real: string,
+  ctx: ToolExecuteContext | undefined,
+  roots: readonly string[],
+  sessionId: string | undefined,
+): boolean {
+  if (sessionId === undefined) return false;
+  const named = (ctx?.bridge as { readonly sessionRootDir?: unknown } | undefined)?.sessionRootDir;
+  if (named !== undefined && (typeof named !== "string" || named === "")) return false;
+  const folder = path.resolve(workspaceRoot(), named ?? DEFAULT_SESSIONS_DIR);
+  if (!roots.some((root) => path.resolve(root) === folder)) return false;
+  try {
+    return real === path.join(realpathSync(folder), `${sessionId}.jsonl`);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when the log does not end in a newline, so the append must start with
  * one.
  *
@@ -1079,11 +1101,6 @@ export const emitTraceEvent: RegisteredTool = buildTool({
     if (canonicalSession === "" || canonicalSession.startsWith(".")) {
       return `"${renderPath(sessionId)}" is not a session id — it names a hidden file rather than a session`;
     }
-    if (canonicalSession !== ambient.context?.sessionId) {
-      // The caller's own words, in a log that is another conversation's.
-      const leftOut = callerLeftOut(ctx, workspaceRoot(), process.env);
-      if (leftOut !== undefined) return leftOut;
-    }
     const dirRel = input.dir ?? DEFAULT_SESSIONS_DIR;
     const rel = toPosix(path.join(dirRel, file.value));
     // The gate is on the path that is ACTED on, so `dir` is covered by the
@@ -1104,9 +1121,14 @@ export const emitTraceEvent: RegisteredTool = buildTool({
       if (err instanceof ToolPermissionError) return err.message;
       throw err;
     }
+    const roots = protectedRootsOf(ctx);
+    if (!isOwnLog(target.real, ctx, roots, ambient.context?.sessionId)) {
+      // The caller's own words, in a log that is not its conversation's.
+      const leftOut = callerLeftOut(ctx, workspaceRoot(), process.env);
+      if (leftOut !== undefined) return leftOut;
+    }
     // The floor reads the directory the call names. The line lands where the
     // log resolves, and the files that control a run are not a log's to reach.
-    const roots = protectedRootsOf(ctx);
     if (protectedRootLinkedInto(target.abs, target.real, roots, workspaceRoot()) !== undefined) {
       return protectedWriteRefusal("EmitTraceEvent", `the session log "${shown}"`);
     }

@@ -25,8 +25,10 @@ import {
   PEOPLE_MARKER,
   appendCarriedRun,
   appendTouchedChildren,
+  appendTouchedFrom,
   appendTouchedRow,
   holdsPeopleRecords,
+  mayHaveLostRecords,
   readTouchedConversation,
   readTouchedSessions,
   runStartersIn,
@@ -1588,6 +1590,189 @@ describe("appendTouchedChildren", () => {
 });
 
 // Last in the file: the hook at the top has bun's five seconds for all that is left here.
+describe("appendTouchedFrom", () => {
+  const other = row(UNTOUCHED, { run: mintRunId() });
+  const linesIn = (root: string): string[] =>
+    readFileSync(join(root, controlPaths(root).peopleTouchedFile), "utf8")
+      .trim()
+      .split("\n");
+  const sessionsOf = (root: string) => readTouchedSessions(root).sessions;
+
+  test("adds each row that is not here, and a row for each it knows of without one, once", async () => {
+    const [from, to] = [tempDir(), tempDir()];
+    const mine = [row(S1, { run: mintRunId(), slot: "asker" }), other];
+    touched(from, mine);
+    // One started by it, and one whose use only its log says.
+    log(from, S1, [started(CHILD)]);
+    log(from, S2, [projected(GRANT)]);
+    touched(to, [other]);
+    for (const _ of [1, 2]) {
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+      expect(linesIn(to).slice(0, 2)).toEqual([other, mine[0] as string]);
+      expect(
+        linesIn(to)
+          .slice(2)
+          .map((line) => JSON.parse(line).session)
+          .sort(),
+      ).toEqual([CHILD, S2].sort());
+      expect(sessionsOf(to)).toEqual([S1, S2, CHILD, UNTOUCHED].sort());
+      expect(touchedUndetermined(readTouchedSessions(to))).toBe(false);
+    }
+    expect(linesIn(from)).toEqual(mine);
+  });
+
+  test("ties each run there to its conversation, by whatever record says it", async () => {
+    const at = Date.parse("2026-11-20T01:00:00.000Z");
+    const ids = Array.from({ length: 9 }, () => mintId("run"));
+    const [root = "", mid = "", own = "", later = "", kid = ""] = ids;
+    const [quiet = "", helper = "", saved = "", moved = ""] = ids.slice(5);
+    const [GONE, MOVED] = ["sess_00000000000000d1", "sess_00000000000000d2"];
+    const from = tempDir();
+    touched(from, [row(S1, { run: own })]);
+    const stamped = (run: string, parent?: string) => ({
+      kind: "run_stamp",
+      ts: at,
+      payload: { run, parent },
+    });
+    // Two starts above the first run, a later one of the same conversation, and what that
+    // started: one in a conversation of its own, one in none that is on record.
+    for (const each of [
+      { id: root },
+      { id: mid, parent: root },
+      { id: own, session: S1, parent: mid },
+      { id: later, session: S1 },
+      { id: kid, session: CHILD, parent: later },
+      { id: quiet, parent: kid },
+    ]) {
+      append(runsLedger(from), { state: "running", ...each });
+    }
+    // Known by a line of its log, by a saved summary alone, and by a log in another folder.
+    log(from, CHILD, [stamped(kid, later), started(GRANDCHILD, helper)]);
+    const summaries = join(from, ".crewhaus", "sessions-index");
+    mkdirSync(summaries);
+    writeFileSync(
+      join(summaries, `${GONE}.json`),
+      JSON.stringify({ outcome: "x", runs: [{ run: saved, parent: kid }] }),
+    );
+    const elsewhere = join(from, ".crewhaus", "older", "logs");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, `${MOVED}.jsonl`), `${JSON.stringify(stamped(moved, kid))}\n`);
+    // A file of the run ledger has the name of one that is here, so that one never comes in.
+    const to = tempDir();
+    append(runsLedger(to), { id: mintId("run"), state: "running", session: UNTOUCHED });
+    for (const _ of [1, 2]) {
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+      const said = linesIn(to).map((line) => JSON.parse(line));
+      const tied = said.map(({ session, run, parent }) => [session, run, parent]);
+      expect(tied.slice(0, 1)).toEqual([[S1, own, undefined]]);
+      const expected = [
+        [S1, own, mid],
+        [S1, own, root],
+        [S1, later, undefined],
+        [CHILD, kid, later],
+        [CHILD, quiet, kid],
+        [GRANDCHILD, helper, kid],
+        [GONE, saved, kid],
+        [MOVED, moved, kid],
+      ];
+      expect(tied.slice(1).sort()).toEqual(expected.sort());
+      const read = readTouchedSessions(to);
+      expect(read.sessions).toEqual([S1, CHILD, GRANDCHILD, GONE, MOVED].sort());
+      expect(read.runs).toEqual([own, later, kid, quiet, helper, saved, moved].sort());
+      expect(read.startedBy).toEqual([root, mid].sort());
+      expect(touchedUndetermined(read)).toBe(false);
+    }
+  });
+
+  test("names one there that can't be placed, and says when its rows are missing", async () => {
+    const [from, to] = [tempDir(), tempDir()];
+    touched(from, [row(S1)]);
+    // A start that is no run's id: whoever it was may have used a profile.
+    log(from, S2, [{ kind: "run_stamp", ts: 1, payload: { run: mintId("run"), parent: "?" } }]);
+    // A use at a time no date has.
+    log(from, CHILD, [{ ...projected(GRANT), ts: 1e20 }]);
+    expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+    expect(sessionsOf(to)).toEqual([S1, S2, CHILD].sort());
+    expect(touchedUndetermined(readTouchedSessions(to))).toBe(false);
+    // Nothing there says that one did, and the caller knows better.
+    const [silent, into] = [tempDir(), tempDir()];
+    log(silent, S1, []);
+    for (const _ of [1, 2]) {
+      const state = join(silent, ".crewhaus");
+      expect(await appendTouchedFrom(into, state, { isMissing: true })).toBe(true);
+      expect(linesIn(into)).toHaveLength(1);
+      expect(touchedUndetermined(readTouchedSessions(into))).toBe(true);
+    }
+  });
+
+  test("has a row for a use that says no run, and one for a run that says no conversation", async () => {
+    const [from, to] = [tempDir(), tempDir()];
+    const [later, helper, known, above] = ["run", "run", "run", "run"].map((at) =>
+      mintId(at as "run"),
+    );
+    // Its use is above the first stamp of its log, and a run of it is below.
+    log(from, S2, [projected(GRANT), { kind: "run_stamp", ts: 1, payload: { run: later } }]);
+    // A sub-agent's run in no conversation of its own, and nothing above it says a run.
+    touched(from, [row(S1)]);
+    log(from, S1, [{ kind: "sub_agent_start", payload: { childRunId: helper } }]);
+    // A run that a row here names already, with what started it, is not said again.
+    append(runsLedger(from), { id: known, state: "running", session: S1 });
+    const mine = row(S1, { run: known, parent: above });
+    touched(to, [mine]);
+    for (const _ of [1, 2]) {
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+      const said = linesIn(to).map((line) => JSON.parse(line));
+      expect(said.map(({ session, run }) => `${session} ${run}`).sort()).toEqual(
+        [
+          `${S1} ${known}`,
+          `${S1} undefined`,
+          `${S1} ${helper}`,
+          `${S2} undefined`,
+          `${S2} ${later}`,
+        ].sort(),
+      );
+    }
+  });
+
+  test("makes it untold here where it is untold there, once, and writes nothing for a harness without", async () => {
+    const [from, to, plain] = [tempDir(), tempDir(), tempDir()];
+    touched(from, [row(S1), "not a row"]);
+    for (const _ of [1, 2]) {
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+      expect(linesIn(to)).toHaveLength(2);
+    }
+    const read = readTouchedSessions(to);
+    expect([read.sessions, touchedUndetermined(read)]).toEqual([[S1], true]);
+    // The mark without the record: there were uses, and which is not said.
+    const marked = tempDir();
+    mkdirSync(join(marked, "sessions"));
+    writeFileSync(join(marked, "sessions", PEOPLE_MARKER), "");
+    touched(plain, [other]);
+    expect(await appendTouchedFrom(plain, marked)).toBe(true);
+    expect(touchedUndetermined(readTouchedSessions(plain))).toBe(true);
+    const nobody = tempDir();
+    log(nobody, S1, []);
+    const into = tempDir();
+    expect(await appendTouchedFrom(into, join(nobody, ".crewhaus"))).toBe(true);
+    expect(readdirSync(into)).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "answers no where the record here is a link",
+    async () => {
+      const [from, to] = [tempDir(), tempDir()];
+      touched(from, [row(S1)]);
+      touched(to, [other]);
+      const at = join(to, controlPaths(to).peopleTouchedFile);
+      const away = join(tempDir(), "away.jsonl");
+      renameSync(at, away);
+      symlinkSync(away, at);
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(false);
+      expect(readFileSync(away, "utf8")).toBe(`${other}\n`);
+    },
+  );
+});
+
 describe("what a touched run started, by the logs that are left", () => {
   const [PARENT_RUN, CHILD_RUN, GRANDCHILD_RUN, OTHER_RUN, ROOT] = [
     "d1",
@@ -2214,7 +2399,9 @@ describe("the mark in a session folder", () => {
       expect(touchedAnswerOf(read)).toEqual({
         sessions: new Set([S1, ...ids.slice(1)]),
         undetermined: false,
+        untold: ids.slice(1),
       });
+      expect(mayHaveLostRecords(touchedAnswerOf(read))).toBe(true);
       // One that changed is not what it was.
       save(second, [{ run: "run_00000000000000d1" }]);
       save(third, [{ run: "run_00000000000000d2" }, { run: "run_00000000000000d6" }]);
@@ -2340,6 +2527,7 @@ describe("appendCarriedRun", () => {
 test("touchedAnswerOf: the conversations, and whether that could be told", () => {
   const read = { sessions: [S1], unread: 0, truncated: false };
   expect(touchedAnswerOf(read)).toEqual({ sessions: new Set([S1]), undetermined: false });
+  expect(mayHaveLostRecords(touchedAnswerOf(read))).toBe(false);
   expect(touchedAnswerOf({ ...read, unread: 1 }).undetermined).toBe(true);
   expect(touchedAnswerOf({ ...read, truncated: true }).undetermined).toBe(true);
 });

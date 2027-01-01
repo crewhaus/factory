@@ -28,7 +28,6 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { isBesideLogs, isSessionId } from "@crewhaus/control-records";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import { type SafePath, ToolPermissionError, resolveSafe, toPosix } from "../paths";
 import { type Loaded, compareStrings, fail, renderGiven } from "./result";
 
@@ -128,12 +127,18 @@ export type JsonlRead = {
   readonly malformed: number;
   /** True when the record cap cut the read short. */
   readonly truncated: boolean;
-  /** Whether any line of the file, read or cut, says that a person's profile was used. */
-  readonly usedProfile: boolean;
 };
 
-/** Read one contained `.jsonl` as objects, counting the lines that were not. */
-export function readJsonl(toolName: string, rel: string, maxRecords: number): Loaded<JsonlRead> {
+/**
+ * Read one contained `.jsonl` as objects, counting the lines that were not. `seen` is handed
+ * the whole text, also of what is past `maxRecords`.
+ */
+export function readJsonl(
+  toolName: string,
+  rel: string,
+  maxRecords: number,
+  seen?: (text: string) => void,
+): Loaded<JsonlRead> {
   const shown = renderGiven(rel);
   let safe: SafePath;
   try {
@@ -166,6 +171,7 @@ export function readJsonl(toolName: string, rel: string, maxRecords: number): Lo
     // the caller did not supply and does not need.
     return fail("unreadable", `"${shown}" could not be read`);
   }
+  seen?.(text);
   const records: unknown[] = [];
   let malformed = 0;
   let truncated = false;
@@ -182,8 +188,7 @@ export function readJsonl(toolName: string, rel: string, maxRecords: number): Lo
       malformed += 1;
     }
   }
-  const usedProfile = saysPeopleUse(text);
-  return { ok: true, value: { records, malformed, truncated, usedProfile } };
+  return { ok: true, value: { records, malformed, truncated } };
 }
 
 /** The path of a session transcript inside the sessions directory. */
@@ -202,7 +207,7 @@ export function traceRel(dirRel: string, id: string): string {
  * open the log": a directory whose every file is unreadable yields zero
  * records, and zero records is an ANSWER only when something was read.
  */
-export type AuditRead = Omit<JsonlRead, "usedProfile"> & {
+export type AuditRead = JsonlRead & {
   /** Audit files opened successfully. */
   readonly filesRead: number;
   /** Audit files that are there and could not be read, with why. Never folded

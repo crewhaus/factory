@@ -94,7 +94,9 @@ enormous log.
 **Private conversations.** `SessionSummarize` and `TraceQuery` leave out a
 conversation that used a person's profile, and one that it started, and count
 them (`conversationsLeftOut`). When which ones they are can't be told, they read
-none and say so. `CostSummarize` hands on numbers and adds them all up.
+none and say so. Where a profile was used, a log that can't be read whole, or whose
+name is no conversation's, is left out too, and one asked for by name says which it
+was. `CostSummarize` hands on numbers and adds them all up.
 
 **Honest limits.** A permission report that overstates its reach is worse than
 none, so each tool says what it cannot see. `PermissionAudit` matches the

@@ -28,7 +28,6 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { conversationsLeftOut } from "@crewhaus/control-records";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import { type SessionEvents, parseJsonlObjects } from "@crewhaus/harness-advice";
 import { isInside, workspaceRoot } from "../paths";
 import { APPROVALS_FILENAME } from "./approvals";
@@ -221,13 +220,11 @@ export function readRecentSessions(
   const sessions: SessionEvents[] = [];
   const truncatedFiles: string[] = [];
   let tornLines = 0;
-  const people = conversationsLeftOut(folder, root, process.env, (name) => {
-    const located = locateLog(path.join(dirReal, name), rootReal);
-    return located.ok && saysPeopleUse(readTailCapped(located.real, MAX_SESSION_BYTES).text);
-  });
+  const people = conversationsLeftOut(folder, root, process.env);
   for (const { file, real } of chosen) {
-    if (people.leaves(file)) continue;
+    // Read before it is asked about: what is counted is then no newer than the answer.
     const read = readTailCapped(real, MAX_SESSION_BYTES);
+    if (people.leaves(file, read.text)) continue;
     if (read.state.kind === "missing") {
       failures.push({ file, reason: "the log was removed between listing it and reading it" });
       continue;

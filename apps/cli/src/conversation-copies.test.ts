@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -21,22 +22,46 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { createContinuityStore, moveToTrash } from "@crewhaus/continuity-store";
+import {
+  createContinuityStore,
+  moveToTrash,
+  withScopeLocks,
+  writersOf,
+  writingAs,
+} from "@crewhaus/continuity-store";
 import { mintId } from "@crewhaus/control-contract";
-import { PEOPLE_MARKER, appendTouchedRow, readTouchedSessions } from "@crewhaus/control-records";
+import {
+  PEOPLE_MARKER,
+  appendTouchedRow,
+  readTouchedSessions,
+  touchedInHarness,
+} from "@crewhaus/control-records";
+import { wireMemory } from "@crewhaus/memory-service";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { DATASET_TOOLS } from "@crewhaus/tool-dataset";
 import { specPin } from "@crewhaus/tool-deploy";
 import { hooksManage } from "@crewhaus/tool-fleet";
+import { createMemoryTools } from "@crewhaus/tool-memory";
 import { experimentLedger, routeControl } from "@crewhaus/tool-routing";
 import { STATE_TOOLS } from "@crewhaus/tool-state";
+import { createWorkTools } from "@crewhaus/tool-work";
+import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { createWorkspaceTools } from "../../../packages/tool-work/src/workspace-tools";
+import { PERSON, bench } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { touchedForCopyOf } from "./people-touched";
 import { type HeavyRetireSteps, _setRetireCommandSeamsForTest, retireCommand } from "./retire-cmd";
 import {
   _setBackupSeamsForTest,
+  _setMergeSeamsForTest,
   conversationsLeftOutLines,
   createStateBackup,
+  heldBackLines,
+  isFilterRecord,
+  mayHoldRecords,
+  mergeAllFromArchive,
+  mergeFeedbackFromArchive,
   namesShown,
   restoreStateArchive,
 } from "./state-backup";
@@ -149,11 +174,16 @@ async function harness(): Promise<{ dir: string; state: string }> {
 }
 
 /** The conversation used a profile; its logs are in `sessions`, a folder of the harness's state. */
-const touch = async (dir: string, sessions = "sessions", session: string = USED): Promise<void> => {
+const touch = async (
+  dir: string,
+  sessions = "sessions",
+  session: string = USED,
+  run = session === USED ? USED_RUN : PLAIN_RUN,
+): Promise<void> => {
   const row = {
     at: AT,
     session,
-    run: session === USED ? USED_RUN : PLAIN_RUN,
+    run,
     parent: JOB,
     grant: mintId("pgr"),
     rev: 1,
@@ -235,18 +265,31 @@ async function retired(
   return { result, root, tarball, archived: join(root, "archive", "crewhaus-state") };
 }
 
+/** An archive of `state` as somebody packs it by hand: every byte, and no manifest. */
+async function packedByHand(state: string): Promise<string> {
+  const archiveFile = join(tempDir(), "by-hand.tar.gz");
+  const tar = Bun.spawn(["tar", "-czf", archiveFile, "-C", state, "."]);
+  expect(await tar.exited).toBe(0);
+  return archiveFile;
+}
+
 /** What each count is for {@link saves}, once. */
 const ONE_CONVERSATION = {
   facts: 1,
+  forgetReasons: 0,
   wikiVersions: 1,
   workingMemory: 1,
   trash: 1,
   evidenceQuotes: 0,
+  workItems: [],
   unread: 0,
   unreadPlaces: [],
   approvals: 1,
   ratings: 3,
   reviews: 3,
+  rules: 0,
+  questions: 0,
+  drafts: 0,
 };
 
 describe("a default backup", () => {
@@ -295,7 +338,10 @@ describe("a default backup", () => {
       includePeople: { record: async () => true },
       excludeGlobs: ["run/**"],
     });
-    expect(files(cut.restored).filter((rel) => rel.startsWith("run/"))).toEqual([]);
+    // What is there says that the record is gone, and is new in the restored harness.
+    expect(files(cut.restored).filter((rel) => rel.startsWith("run/"))).toEqual([
+      "run/control/people/touched.jsonl",
+    ]);
     expect(readTouchedSessions(cut.restored, { layout: "state" }).sessions).toEqual([USED]);
   });
 
@@ -460,6 +506,1031 @@ describe("what the built-in tools of such a conversation wrote", () => {
     expect(holding(join(restored, "datasets"), ORDINARY).length).toBeGreaterThan(0);
     expect(result.placesLeftOut).toEqual([]);
   }, 20_000); // a mine, a put and a backup
+});
+
+describe("what such a conversation wrote into the state and the work items it shares", () => {
+  type Tools = Record<string, (session: string, input: object) => Promise<string>>;
+  /** The harness's own plan and work tools, as its runs call them. */
+  async function toolsOf(dir: string): Promise<Tools> {
+    const catalog: RegisteredTool[] = [];
+    await wireMemory({ specName: "helper", continuity: {} }, {
+      catalog: { register: (each: RegisteredTool) => catalog.push(each) },
+      cwd: dir,
+    } as never);
+    const all = [...catalog, ...Object.values(createWorkTools({ harnessDir: dir }))];
+    return Object.fromEntries(
+      all.map((each) => [
+        each.name,
+        async (sessionId: string, input: object) =>
+          String(await each.execute(input, { bridge: { runContext: { sessionId } } } as never)),
+      ]),
+    );
+  }
+  /** Each conversation writes the focus, a plan, a goal, a work item and a note on the first. */
+  async function shared(): Promise<{ dir: string; state: string; items: string[] }> {
+    const { dir, state } = await harness();
+    const tools = await toolsOf(dir);
+    const call = async (name: string, session: string, input: object): Promise<string> =>
+      (await tools[name]?.(session, input)) ?? `no tool ${name}`;
+    const items: string[] = [];
+    for (const [session, word] of [
+      [USED, CANARY],
+      [PLAIN, ORDINARY],
+    ] as const) {
+      await call("FocusWrite", session, { focus: `on ${word}` });
+      await call("PlanUpdate", session, { action: "create", title: word, steps: [word] });
+      await call("GoalWrite", session, { title: word });
+      const said = await call("WorkPropose", session, {
+        title: word,
+        goal: word,
+        kind: "fix",
+        basis: "user-pain",
+        assessment: {
+          problem: word,
+          evidence: [{ label: "observed", kind: "observed-usage", ref: "run:a", note: word }],
+          counterEvidence: [],
+        },
+      });
+      items.push(/wi_[0-9A-Z]{26}/i.exec(said)?.[0] ?? said);
+      await call("WorkUpdate", session, { work: items[0], note: `noted ${word}` });
+    }
+    return { dir, state, items };
+  }
+  const NAMED = "left out words that conversations that used a profile wrote in 1 work item(s): ";
+
+  test("is in no default copy, a retired one too, and each item that lost words is named", async () => {
+    const { dir, state, items } = await shared();
+    await touch(dir);
+    const live = hashes(state);
+    const { result, restored } = await backedUp(state);
+    expect(hashes(state)).toEqual(live);
+    expect(result.conversationsLeftOut.workItems).toEqual([items[0] as string]);
+    const lines = conversationsLeftOutLines(result.conversationsLeftOut);
+    expect(lines.join("\n")).toContain(`${NAMED}${items[0]} (--include-people keeps them)`);
+    const { result: planned } = await retired(dir, { dryRun: true });
+    expect([planned.exitCode, hashes(state)]).toEqual([0, live]);
+    const { result: gone, archived } = await retired(dir);
+    expect([gone.exitCode, gone.lines.join("\n")]).toEqual([0, expect.stringContaining(NAMED)]);
+    for (const copy of [restored, archived]) {
+      expect(holding(copy, CANARY)).toEqual([]);
+      expect(files(copy).filter((rel) => rel.endsWith("writers.jsonl"))).toEqual([]);
+      // The other's own plan stays, and its item, and its note on the one that lost its words.
+      expect(files(copy).filter((rel) => rel.startsWith("state/helper/plans/"))).toHaveLength(1);
+      const kept = holding(copy, ORDINARY).filter((rel) => rel.includes("/work/items/"));
+      expect(kept.some((rel) => rel.includes(items[1] as string))).toBe(true);
+      expect(kept.some((rel) => rel.includes(items[0] as string))).toBe(true);
+    }
+  }, 30_000); // a backup and two retirements
+
+  for (const glob of ["*.jsonl", "writers.jsonl", "**/writers.jsonl"]) {
+    test(`is in no copy that leaves ${glob} out, live or cleared, and the record neither`, async () => {
+      const { dir, state } = await shared();
+      await touch(dir);
+      const tools = await toolsOf(dir);
+      // One cleared by the conversation itself and one by the other, beside what lies live.
+      await tools["MemoryClear"]?.(USED, { scope: "focus" });
+      await tools["FocusWrite"]?.(PLAIN, { focus: ORDINARY });
+      await tools["MemoryClear"]?.(PLAIN, { scope: "focus" });
+      await tools["FocusWrite"]?.(USED, { focus: CANARY });
+      expect(holding(join(state, "trash"), CANARY).length).toBeGreaterThan(0);
+      const { result, restored } = await backedUp(state, { excludeGlobs: [glob] });
+      expect(holding(restored, CANARY)).toEqual([]);
+      // What the other cleared now, and what it had cleared before.
+      expect(holding(join(restored, "trash"), ORDINARY)).toHaveLength(2);
+      expect(files(restored).filter((rel) => rel.endsWith("writers.jsonl"))).toEqual([]);
+      expect([result.conversationsLeftOut.trash, result.conversationsLeftOut.unread]).toEqual([
+        2, 0,
+      ]);
+      // Without such a conversation, the globs say what is left out and nothing else does.
+      const other = await shared();
+      const all = await backedUp(other.state, { excludeGlobs: [glob] });
+      const isKept = (rel: string) =>
+        all.result.manifest.totals.files > 0 && !rel.endsWith(".jsonl");
+      expect(files(all.restored).filter(isKept)).toEqual(files(other.state).filter(isKept));
+      expect(files(all.restored).filter((rel) => rel.endsWith("writers.jsonl"))).toEqual([]);
+    }, 20_000); // two backups
+  }
+
+  /** An archive with everything of `state`, as `--include-people` makes it. */
+  async function archiveOf(state: string, excludeGlobs: readonly string[] = []): Promise<string> {
+    const archiveFile = join(tempDir(), "all.tar.gz");
+    const includePeople = { record: async () => true };
+    await createStateBackup({
+      stateDir: state,
+      outFile: archiveFile,
+      crewhausVersion: "t",
+      includePeople,
+      excludeGlobs,
+    });
+    return archiveFile;
+  }
+
+  test("is in no copy of a harness it was merged into from an archive, whatever was there", async () => {
+    const from = await shared();
+    const archiveFile = await archiveOf(from.state);
+    for (const writes of [["FocusWrite"], ["FocusWrite", "PlanUpdate"], []]) {
+      const { dir, state } = await harness();
+      const tools = await toolsOf(dir);
+      const own: Readonly<Record<string, object>> = {
+        FocusWrite: { focus: "here" },
+        PlanUpdate: { action: "create", title: "its own", steps: ["one"] },
+      };
+      for (const name of writes) await tools[name]?.(PLAIN, own[name] as object);
+      const before = hashes(state);
+      const merged = await mergeAllFromArchive({ archiveFile, intoDir: dir });
+      const record = "state/helper/writers.jsonl";
+      expect([...merged.copied, ...merged.skipped].filter((rel) => rel === record)).toEqual([]);
+      expect(merged.copied).toContain("state/helper/goals.yaml");
+      for (const rel of merged.skipped)
+        expect([rel, hashes(state)[rel]]).toEqual([rel, before[rel]]);
+      const helper = join(state, "state", "helper");
+      expect(writersOf(helper, "goals")).toEqual([USED, PLAIN]);
+      // The one id both used is now of everyone who wrote a plan by it.
+      expect(writersOf(helper, "plan-0001")).toEqual(
+        writes.includes("PlanUpdate") ? [USED, PLAIN] : [USED],
+      );
+      expect(existsSync(join(helper, ".lock"))).toBe(false);
+      await touch(dir);
+      const { restored } = await backedUp(state);
+      expect(holding(restored, CANARY)).toEqual([]);
+      // The other's plan, and its own state.
+      expect(holding(join(restored, "state"), ORDINARY)).toHaveLength(2);
+      // Again, it brings nothing and says nothing new.
+      const after = hashes(state);
+      expect((await mergeAllFromArchive({ archiveFile, intoDir: dir })).copied).toEqual([]);
+      expect(hashes(state)).toEqual(after);
+    }
+  }, 30_000); // four archives
+
+  test("is not merged without who wrote it", async () => {
+    const from = await shared();
+    const helper = (state: string) => join(state, "state", "helper");
+    // A record that is damaged there names one nobody can name here.
+    appendFileSync(join(helper(from.state), "writers.jsonl"), "{\n");
+    const damaged = await archiveOf(from.state);
+    const into = await harness();
+    await mergeAllFromArchive({ archiveFile: damaged, intoDir: into.dir });
+    expect(writersOf(helper(into.state), "goals")).toContain("sess_unnamed");
+    // So does one that is a link there, wherever it leads.
+    const linkedThere = await shared();
+    const record = join(helper(linkedThere.state), "writers.jsonl");
+    renameSync(record, join(helper(linkedThere.state), "kept"));
+    symlinkSync("kept", record);
+    const archiveFile = join(tempDir(), "by-hand.tar.gz");
+    const tar = Bun.spawn(["tar", "-czf", archiveFile, "-C", linkedThere.state, "."]);
+    expect(await tar.exited).toBe(0);
+    const third = await harness();
+    await mergeAllFromArchive({ archiveFile, intoDir: third.dir });
+    expect(writersOf(helper(third.state), "goals")).toEqual(["sess_unnamed"]);
+    // With none there, a file is nobody's, also where somebody is on record here.
+    rmSync(join(helper(from.state), "writers.jsonl"));
+    const without = await archiveOf(from.state);
+    const other = await harness();
+    const tools = await toolsOf(other.dir);
+    await tools["GoalWrite"]?.(USED, { title: CANARY });
+    await tools["MemoryClear"]?.(USED, { scope: "goals" });
+    await mergeAllFromArchive({ archiveFile: without, intoDir: other.dir });
+    expect(writersOf(helper(other.state), "goals")).toEqual([]);
+    // Where it can't be noted nothing is merged at all.
+    const linked = await harness();
+    const away = join(tempDir(), "away.jsonl");
+    writeFileSync(away, "");
+    mkdirSync(helper(linked.state), { recursive: true });
+    symlinkSync(away, join(helper(linked.state), "writers.jsonl"));
+    const before = hashes(linked.state);
+    const refused = mergeAllFromArchive({ archiveFile: damaged, intoDir: linked.dir });
+    await expect(refused).rejects.toThrow(/nothing was merged: .*state\/helper\/writers\.jsonl/);
+    expect([hashes(linked.state), readFileSync(away, "utf8")]).toEqual([before, ""]);
+    // Nor is a harness that used no profile then one that did.
+    await touch(from.dir);
+    const used = await archiveOf(from.state);
+    await expect(mergeAllFromArchive({ archiveFile: used, intoDir: linked.dir })).rejects.toThrow(
+      /nothing was merged: who wrote/,
+    );
+    expect(hashes(linked.state)).toEqual(before);
+    expect(touchedForCopyOf(linked.dir, {})).toMatchObject({ undetermined: false });
+  }, 30_000); // four archives
+
+  test("is in no copy where the record of who wrote it may be lost, which is named", async () => {
+    const from = await shared();
+    await touch(from.dir);
+    const archiveFile = await archiveOf(from.state, ["run/**", "writers.jsonl"]);
+    const into = tempDir();
+    await restoreStateArchive({ archiveFile, intoDir: into, force: false });
+    const state = join(into, ".crewhaus");
+    expect(holding(join(state, "state", "helper"), CANARY).length).toBeGreaterThan(2);
+    const { result, restored } = await backedUp(state);
+    expect(holding(restored, CANARY)).toEqual([]);
+    expect(result.conversationsLeftOut.unreadPlaces).toEqual(["state/helper"]);
+    // Nor once another conversation wrote there: its row says nothing of the other files.
+    await (await toolsOf(into))["FocusWrite"]?.(PLAIN, { focus: ORDINARY });
+    expect(writersOf(join(state, "state", "helper"), "focus")).toEqual([PLAIN]);
+    const since = await backedUp(state);
+    expect(holding(since.restored, CANARY)).toEqual([]);
+    expect(since.result.conversationsLeftOut.unreadPlaces).toEqual(["state/helper"]);
+    // Merged into a harness with a record of its own, it is on that as nobody knows whose.
+    const other = await harness();
+    const tools = await toolsOf(other.dir);
+    await tools["FocusWrite"]?.(PLAIN, { focus: ORDINARY });
+    await mergeAllFromArchive({ archiveFile, intoDir: other.dir });
+    const helper = join(other.state, "state", "helper");
+    expect(["focus", "goals"].map((file) => writersOf(helper, file))).toEqual([
+      [PLAIN],
+      ["sess_unnamed"],
+    ]);
+    expect(holding((await backedUp(other.state)).restored, CANARY)).toEqual([]);
+  }, 30_000); // four archives
+
+  test("is merged as nobody knows whose where the archive can't say who used a profile", async () => {
+    const helper = (state: string) => join(state, "state", "helper");
+    // By a damaged record there, and by what the archive of one that lacks it says.
+    for (const [globs, isUntold] of [
+      [[], true],
+      [["run/**", "sessions"], false],
+    ] as const) {
+      const from = await shared();
+      await touch(from.dir);
+      rmSync(join(helper(from.state), "writers.jsonl"));
+      const people = join(from.state, "run", "control", "people", "touched.jsonl");
+      if (isUntold) appendFileSync(people, "{\n");
+      const archiveFile = isUntold
+        ? await packedByHand(from.state)
+        : await archiveOf(from.state, globs);
+      const into = await harness();
+      const merged = await mergeAllFromArchive({ archiveFile, intoDir: into.dir });
+      expect(merged.warnings).toEqual([expect.stringContaining("can't say for certain")]);
+      expect(writersOf(helper(into.state), "goals")).toEqual(["sess_unnamed"]);
+    }
+  }, 20_000); // two archives
+
+  test("is merged under the lock of its scope: a held one stops it, and what was made meanwhile stays", async () => {
+    const archiveFile = await archiveOf((await shared()).state);
+    const { dir, state } = await harness();
+    const tools = await toolsOf(dir);
+    // One that the archive has too, and that nothing here has yet.
+    const rated = join(state, "feedback", "web.jsonl");
+    rmSync(rated);
+    const before = hashes(state);
+    const held = withScopeLocks(state, ["state/helper/focus.md"], async () => {
+      const merge = mergeAllFromArchive({ archiveFile, intoDir: dir });
+      await expect(merge).rejects.toThrow(/^nothing was merged: .*lock/);
+    });
+    await held;
+    expect(hashes(state)).toEqual(before);
+    _setMergeSeamsForTest({
+      planned: async () => {
+        await tools["FocusWrite"]?.(PLAIN, { focus: "made meanwhile" });
+      },
+      // The rest is copied once the working state is anybody's to write again.
+      scopesMerged: async () => {
+        expect(existsSync(join(state, "state", "helper", "goals.yaml"))).toBe(true);
+        expect(existsSync(join(state, "state", "helper", ".lock"))).toBe(false);
+        expect(existsSync(join(state, "run", "control", "work", "items"))).toBe(false);
+        expect(existsSync(rated)).toBe(false);
+        writeFileSync(rated, "here first");
+      },
+    });
+    try {
+      const { copied, skipped } = await mergeAllFromArchive({ archiveFile, intoDir: dir });
+      expect([skipped, copied].map((list) => list.includes("state/helper/focus.md"))).toEqual([
+        true,
+        false,
+      ]);
+      const helper = join(state, "state", "helper");
+      expect(readFileSync(join(helper, "focus.md"), "utf8")).toContain("made meanwhile");
+      expect(writersOf(helper, "focus")).toEqual([PLAIN]);
+      expect(copied.some((rel) => rel.startsWith("run/control/work/items/"))).toBe(true);
+      expect(readFileSync(rated, "utf8")).toBe("here first");
+      expect([skipped, copied].map((list) => list.includes("feedback/web.jsonl"))).toEqual([
+        true,
+        false,
+      ]);
+    } finally {
+      _setMergeSeamsForTest(undefined);
+    }
+  }, 20_000); // two archives, and a wait for a lock
+
+  test("is in no copy by the reason it forgot a fact for, and the fact stays forgotten", async () => {
+    const { dir, state } = await harness();
+    await touch(dir);
+    const tools = createMemoryTools({ specName: "helper", rootDir: join(state, "memories") });
+    const as = (sessionId: string) => ({ bridge: { runContext: { sessionId } } }) as never;
+    for (const [session, word] of [
+      [USED, CANARY],
+      [PLAIN, ORDINARY],
+    ] as const) {
+      const said = await tools.remember.execute({ text: `a fact ${session}` }, as(PLAIN));
+      const id = /mem_[0-9a-f]{16}/.exec(String(said))?.[0];
+      await tools.forget.execute({ id, reason: `as ${word}` }, as(session));
+    }
+    const { result, restored } = await backedUp(state);
+    expect(holding(restored, CANARY)).toEqual([]);
+    expect(holding(restored, `as ${ORDINARY}`)).toEqual(["memories/helper.jsonl"]);
+    expect(result.conversationsLeftOut).toMatchObject({ forgetReasons: 1, facts: 1 });
+    const facts = createMemoryStore({ specName: "helper", rootDir: join(restored, "memories") });
+    expect(
+      (await facts.recall("a fact", 9)).filter(({ entry }) => entry.text.includes("a fact")),
+    ).toEqual([]);
+  }, 20_000); // a backup
+
+  test("is in no copy by the name of a branch it was opened on", async () => {
+    const { dir, state, items } = await shared();
+    await touch(dir);
+    const b = await bench(dir);
+    try {
+      const store = openWorkStore(dir);
+      for (const wi of items) {
+        const expect_ = store.fold().items.get(wi)?.rev as number;
+        const opened = await store.transition(wi, "open", { expect: expect_ }, PERSON);
+        if (!opened.ok) throw new Error(opened.message);
+      }
+      const { workspaceOpen } = createWorkspaceTools({
+        harnessDir: dir,
+        engine: { env: b.env, bindings: () => b.bindings },
+      });
+      const ctx = { bridge: { runContext: { sessionId: PLAIN } } };
+      for (const work of items) await workspaceOpen.execute({ work } as never, ctx as never);
+    } finally {
+      await b.stop();
+    }
+    const records = join(state, "run", "control", "work", "workspaces");
+    expect(holding(records, `crewhaus/${items[0]?.slice(3, 13).toLowerCase()}`)).toHaveLength(1);
+    // Also where the copy has no revision that says whose the title is.
+    for (const excludeGlobs of [[], ["run/control/work/items/**"]]) {
+      const { restored } = await backedUp(state, { excludeGlobs });
+      expect(holding(restored, "crewhaus/").length).toBeGreaterThan(0);
+      for (const word of [CANARY, CANARY.toLowerCase()]) {
+        expect([word, holding(restored, word)]).toEqual([word, []]);
+      }
+    }
+  }, 60_000); // two clones and two backups
+
+  test("is in no copy that was made while one of them wrote", async () => {
+    // Its first write, after the files were listed and before any was copied.
+    const first = await harness();
+    await touch(first.dir);
+    const helper = join(first.state, "state", "helper");
+    writeFileSync(join(helper, "focus.md"), "<!-- crewhaus:focus -->\n# Focus\n\nships\n");
+    let asked = 0;
+    const early = await backedUp(first.state, {
+      touched: () => {
+        if (asked++ === 0) {
+          // As a run that writes at that moment leaves it.
+          writeFileSync(
+            join(helper, "focus.md"),
+            `<!-- crewhaus:focus -->\n# Focus\n\n${CANARY}\n`,
+          );
+          const row = { v: 1, file: "focus", session: USED };
+          writeFileSync(join(helper, "writers.jsonl"), line(row));
+        }
+        return touchedForCopyOf(first.dir, {});
+      },
+    });
+    expect(asked).toBe(2);
+    expect(holding(early.restored, CANARY)).toEqual([]);
+    // Another makes the file anew once it is copied.
+    const { dir, state } = await harness();
+    await touch(dir);
+    const tools = await toolsOf(dir);
+    await tools["FocusWrite"]?.(USED, { focus: CANARY });
+    _setBackupSeamsForTest({
+      afterStaging: async () => {
+        await tools["MemoryClear"]?.(PLAIN, { scope: "focus" });
+        await tools["FocusWrite"]?.(PLAIN, { focus: ORDINARY });
+      },
+    });
+    try {
+      const { restored } = await backedUp(state);
+      expect(holding(restored, CANARY)).toEqual([]);
+    } finally {
+      _setBackupSeamsForTest(undefined);
+    }
+    expect(readFileSync(join(state, "state", "helper", "focus.md"), "utf8")).toContain(ORDINARY);
+  }, 20_000); // two backups
+
+  test("whose record is a link drops the store from a backup, which names it, and refuses a retire", async () => {
+    const { dir, state } = await shared();
+    await touch(dir);
+    const record = join(state, "state", "helper", "writers.jsonl");
+    const away = join(tempDir(), "away.jsonl");
+    renameSync(record, away);
+    symlinkSync(away, record);
+    const { result, restored } = await backedUp(state);
+    expect(result.conversationsLeftOut.unreadPlaces).toEqual(["state/helper"]);
+    expect(holding(restored, CANARY)).toEqual([]);
+    const { result: refused } = await retired(dir, { dryRun: true });
+    expect([refused.exitCode, refused.lines.join("\n")]).toEqual([
+      1,
+      expect.stringContaining("state/helper"),
+    ]);
+  }, 20_000); // a backup and a dry run
+
+  test("is all in a copy with --include-people, and in one of a harness that never used a profile", async () => {
+    const { dir, state } = await shared();
+    expect(holding(state, USED)).toContain("state/helper/writers.jsonl");
+    const before = await backedUp(state);
+    expect(hashes(before.restored)).toEqual(hashes(state));
+    expect(conversationsLeftOutLines(before.result.conversationsLeftOut)).toEqual([]);
+    await touch(dir);
+    const all = await backedUp(state, { includePeople: { record: async () => true } });
+    expect(hashes(all.restored)).toEqual(hashes(state));
+  }, 20_000); // two backups
+});
+
+describe("a call of such a conversation that was allowed for good", () => {
+  const RULES = "run/control/standing-rules.jsonl";
+  const call = (word: string): string => `Bash(echo ${word})`;
+  const ruleOf = (n: number, run: string, word: string) => ({
+    id: `rule_${n}`,
+    kind: "allow",
+    tool: "Bash",
+    pattern: call(word),
+    derivedFrom: `appr_${run}`,
+    state: "active",
+  });
+  /** Allow a call of each: the claim, the record, then the settings, as Home writes them. */
+  function allow(state: string): void {
+    const put = (rel: string, text: string): void => {
+      mkdirSync(dirname(join(state, rel)), { recursive: true });
+      writeFileSync(join(state, rel), text);
+    };
+    const rules = [ruleOf(1, USED_RUN, CANARY), ruleOf(2, PLAIN_RUN, ORDINARY)];
+    for (const record of rules) {
+      put(`run/control/claims/gen/${record.id}/1.json`, line({ v: 1, record }));
+    }
+    put(RULES, rules.map(line).join(""));
+    const allowed = [CANARY, ORDINARY, "by hand"].map(call);
+    const entries = allowed.map((pattern) => ({ type: "alwaysAllow", pattern }));
+    put("settings.json", JSON.stringify({ permissions: { rules: entries } }));
+  }
+  const allowedIn = (state: string): string[] =>
+    JSON.parse(readFileSync(join(state, "settings.json"), "utf8")).permissions.rules.map(
+      (each: { pattern: string }) => each.pattern,
+    );
+  const KEPT = [ORDINARY, "by hand"].map(call);
+
+  for (const globs of [
+    ["run/**"],
+    ["run"],
+    ["run/control/**"],
+    ["*.jsonl"],
+    ["standing-rules.jsonl"],
+    ["standing-rules.jsonl", "claims", "decisions"],
+    ["sessions"],
+  ]) {
+    test(`is in no copy that leaves ${globs.join(", ")} out, and another's stays allowed`, async () => {
+      const { dir, state } = await harness();
+      allow(state);
+      await touch(dir);
+      const { result, restored } = await backedUp(state, { excludeGlobs: globs });
+      expect([holding(restored, CANARY), allowedIn(restored)]).toEqual([[], KEPT]);
+      expect([result.conversationsLeftOut.rules, result.conversationsLeftOut.unread]).toEqual([
+        1, 0,
+      ]);
+    }, 20_000); // a backup
+  }
+
+  test("is in no copy that was made while it was allowed", async () => {
+    const { dir, state } = await harness();
+    writeFileSync(join(state, "settings.json"), "{}");
+    await touch(dir);
+    let asked = 0;
+    const { result, restored } = await backedUp(state, {
+      // After the files are listed: the settings are copied with the entry, and no record is.
+      touched: () => {
+        if (asked++ === 0) allow(state);
+        return touchedForCopyOf(dir, {});
+      },
+    });
+    expect(existsSync(join(restored, RULES))).toBe(false);
+    expect([holding(restored, CANARY), allowedIn(restored)]).toEqual([[], KEPT]);
+    expect(result.conversationsLeftOut.rules).toBe(1);
+  }, 20_000); // a backup
+
+  test("is in no copy of a harness that lost its records, and the settings are named", async () => {
+    const { dir, state } = await harness();
+    allow(state);
+    await touch(dir);
+    const archiveFile = join(tempDir(), "all.tar.gz");
+    const made = { stateDir: state, outFile: archiveFile, crewhausVersion: "t" };
+    const includePeople = { record: async () => true };
+    await createStateBackup({ ...made, includePeople, excludeGlobs: ["run/**"] });
+    const into = tempDir();
+    await restoreStateArchive({ archiveFile, intoDir: into, force: false });
+    // The record of who used a profile is there, and those of the rule are not.
+    const apart = tempDir();
+    const ruleless = { ...made, outFile: join(apart, "apart.tar.gz"), includePeople };
+    const excludeGlobs = ["standing-rules.jsonl", "claims", "sessions"];
+    await createStateBackup({ ...ruleless, excludeGlobs });
+    await restoreStateArchive({ archiveFile: ruleless.outFile, intoDir: apart, force: false });
+    // The same by hand, and one that made another rule since.
+    rmSync(join(state, "run"), { recursive: true });
+    const later = await harness();
+    allow(later.state);
+    writeFileSync(join(later.state, "sessions", PEOPLE_MARKER), "");
+    writeFileSync(join(later.state, RULES), line(ruleOf(2, PLAIN_RUN, ORDINARY)));
+    rmSync(join(later.state, "run", "control", "claims"), { recursive: true });
+    for (const lost of [join(into, ".crewhaus"), join(apart, ".crewhaus"), state, later.state]) {
+      expect(allowedIn(lost)).toContain(call(CANARY));
+      const { result, restored } = await backedUp(lost);
+      expect([holding(restored, CANARY), allowedIn(restored)]).toEqual([[], []]);
+      expect(result.conversationsLeftOut.unreadPlaces).toContain("settings.json");
+    }
+  }, 50_000); // six backups
+
+  test("comes into another harness with its rule or not at all, and is in no copy of it", async () => {
+    const from = await harness();
+    allow(from.state);
+    await touch(from.dir);
+    const archiveOf = async (excludeGlobs: readonly string[] = []): Promise<string> => {
+      const archiveFile = join(tempDir(), "all.tar.gz");
+      const includePeople = { record: async () => true };
+      const made = { stateDir: from.state, outFile: archiveFile, crewhausVersion: "t" };
+      await createStateBackup({ ...made, includePeople, excludeGlobs });
+      return archiveFile;
+    };
+    const whole = await archiveOf();
+    const cases: readonly (readonly [string, string, (state: string) => void, string[]])[] = [
+      ["neither here", whole, () => {}, []],
+      [
+        "a record here",
+        whole,
+        (state) => {
+          mkdirSync(dirname(join(state, RULES)), { recursive: true });
+          writeFileSync(join(state, RULES), "");
+        },
+        ["settings.json"],
+      ],
+      [
+        "settings here",
+        whole,
+        (state) => writeFileSync(join(state, "settings.json"), "{}"),
+        [RULES],
+      ],
+      ["no record there", await archiveOf(["run/**"]), () => {}, ["settings.json"]],
+      ["no settings there", await archiveOf(["settings.json"]), () => {}, [RULES]],
+    ];
+    for (const [name, archiveFile, prepare, heldBack] of cases) {
+      const { dir, state } = await harness();
+      rmSync(join(state, "sessions"), { recursive: true });
+      prepare(state);
+      const merged = await mergeAllFromArchive({ archiveFile, intoDir: dir });
+      expect([name, merged.heldBack]).toEqual([name, heldBack]);
+      const came = ["settings.json", RULES].filter((rel) => merged.copied.includes(rel));
+      expect([name, came.length]).toEqual([name, heldBack.length === 0 ? 2 : 0]);
+      const { restored } = await backedUp(state);
+      expect([name, holding(restored, CANARY)]).toEqual([name, []]);
+    }
+  }, 60_000); // eight archives
+});
+
+test("settings that allow a call for good are merged only with the record of its rules", async () => {
+  const allows = JSON.stringify({
+    permissions: { rules: [{ type: "alwaysAllow", pattern: "Bash(ls)" }] },
+  });
+  const plain = JSON.stringify({ hooks: {} });
+  const [RULES, BAK] = ["run/control/standing-rules.jsonl", "settings.json.bak"];
+  // One that ends, at the time its record says.
+  const rule = line({ id: "rule_1", pattern: "Bash(ls)", state: "active", expiresAt: AT });
+  /** What an archive nobody used a profile in holds, and what of it stays out. */
+  const cases: readonly (readonly [string, Record<string, string>, string[]])[] = [
+    ["with the record", { "settings.json": allows, [BAK]: allows, [RULES]: rule }, []],
+    ["without it", { "settings.json": allows, [BAK]: plain }, ["settings.json"]],
+    ["only the older one allows", { "settings.json": plain, [BAK]: allows }, [BAK]],
+    ["the record alone", { [RULES]: rule }, [RULES]],
+    ["the record and the older one", { [RULES]: rule, [BAK]: allows }, [RULES, BAK]],
+    ...[RULES, "run/control", "run"].map(
+      (at) =>
+        [
+          `a link at ${at}`,
+          { "settings.json": allows, [`kept/${RULES}`]: rule },
+          ["settings.json"],
+        ] as const,
+    ),
+    ["one that can't be read", { "settings.json": "{", [BAK]: plain }, ["settings.json"]],
+    ["nothing is allowed", { "settings.json": plain, [BAK]: plain }, []],
+  ];
+  for (const [name, put, heldBack] of cases) {
+    const root = tempDir();
+    const from = join(root, "from");
+    for (const [rel, text] of Object.entries(put)) {
+      mkdirSync(dirname(join(from, rel)), { recursive: true });
+      writeFileSync(join(from, rel), text);
+    }
+    const linked = name.split("a link at ")[1];
+    if (linked !== undefined) {
+      const folder = dirname(join(from, linked));
+      mkdirSync(folder, { recursive: true });
+      symlinkSync(relative(folder, join(from, "kept", linked)), join(from, linked));
+      expect(readFileSync(join(from, RULES), "utf8")).toBe(rule);
+    }
+    const archiveFile = join(root, "by hand.tar.gz");
+    const tar = Bun.spawn(["tar", "-czf", archiveFile, "-C", from, "."]);
+    expect(await tar.exited).toBe(0);
+    const merged = await mergeAllFromArchive({ archiveFile, intoDir: join(root, "into") });
+    expect([name, merged.heldBack, merged.skipped]).toEqual([name, heldBack, []]);
+    for (const rel of ["settings.json", BAK, RULES].filter((each) => put[each] !== undefined)) {
+      const isHere = existsSync(join(root, "into", ".crewhaus", rel));
+      expect([name, rel, isHere]).toEqual([name, rel, !heldBack.includes(rel)]);
+    }
+    for (const [n, said] of heldBackLines(merged.heldBack, archiveFile).entries()) {
+      expect(said).toStartWith(`left out ${heldBack[n]}: `);
+      if (heldBack[n] === RULES) continue;
+      expect(said).toContain(`\`tar -xzOf '${archiveFile}' ./${heldBack[n]}\``);
+      expect(said).toContain("into .crewhaus/settings.json.");
+    }
+  }
+  expect(heldBackLines([RULES], "a.tar.gz")).toEqual([expect.stringContaining("allow that call")]);
+}, 20_000); // ten archives
+
+describe("who used a profile, by an archive that is merged in", () => {
+  const UNTOLD = expect.stringContaining("can't say for certain which conversations used");
+  /** Each way an archive comes in. */
+  const bring = {
+    all: mergeAllFromArchive,
+    feedback: mergeFeedbackFromArchive,
+    whole: (given: { archiveFile: string; intoDir: string }) =>
+      restoreStateArchive({ ...given, force: false }),
+  };
+  async function archived(
+    touchIt = true,
+    excludeGlobs: readonly string[] = [],
+    prepare: (state: string) => unknown = () => {},
+  ) {
+    const from = await harness();
+    await prepare(from.state);
+    const rated = { schemaVersion: 1, id: "fb_1", sessionId: USED, turnNumber: 1, ts: AT };
+    const rating = { modality: "comment", rating: { kind: "comment", comment: CANARY } };
+    appendFileSync(
+      join(from.state, "feedback", "web.jsonl"),
+      line({ ...rated, ...rating, comment: CANARY, source: "web" }),
+    );
+    if (touchIt) await touch(from.dir);
+    const outFile = join(tempDir(), "all.tar.gz");
+    const includePeople = { record: async () => true };
+    const made = { stateDir: from.state, outFile, crewhausVersion: "t", includePeople };
+    await createStateBackup({ ...made, excludeGlobs });
+    return outFile;
+  }
+  /** A harness of its own, where another conversation used one. */
+  async function another(): Promise<{ dir: string; state: string }> {
+    const dir = join(tempDir(), "other");
+    mkdirSync(join(dir, ".crewhaus", "sessions"), { recursive: true });
+    await touch(dir, "sessions", CHILD, CHILD_RUN);
+    return { dir, state: join(dir, ".crewhaus") };
+  }
+  const RECORD = "run/control/people/touched.jsonl";
+
+  test("is on record here before a file is, and no copy made here holds what they left", async () => {
+    const archiveFile = await archived();
+    const { dir, state } = await another();
+    let known: readonly string[] = [];
+    _setMergeSeamsForTest({
+      scopesMerged: () => {
+        known = readTouchedSessions(dir).sessions;
+        expect(existsSync(join(state, "memories"))).toBe(false);
+      },
+    });
+    try {
+      const merged = await mergeAllFromArchive({ archiveFile, intoDir: dir });
+      expect(known).toEqual([USED, CHILD].sort());
+      expect([...merged.copied, ...merged.skipped]).not.toContain(RECORD);
+    } finally {
+      _setMergeSeamsForTest(undefined);
+    }
+    expect(holding(state, CANARY).length).toBeGreaterThan(5);
+    const { result, restored } = await backedUp(state);
+    expect(holding(restored, CANARY)).toEqual([]);
+    expect(holding(restored, ORDINARY).length).toBeGreaterThan(5);
+    expect(result.warnings.join("\n")).not.toContain("could not be read whole");
+    const after = hashes(state);
+    await mergeAllFromArchive({ archiveFile, intoDir: dir });
+    expect(hashes(state)).toEqual(after);
+  }, 20_000); // two archives
+
+  test("is untold here where it is there, and nothing changes where no profile was used", async () => {
+    const { dir, state } = await another();
+    await mergeAllFromArchive({ archiveFile: await archived(true, ["run/**"]), intoDir: dir });
+    expect(touchedForCopyOf(dir, {}).undetermined).toBe(true);
+    expect(holding((await backedUp(state)).restored, CANARY)).toEqual([]);
+    const plain = join(tempDir(), "plain");
+    const nobody = { archiveFile: await archived(false, ["sessions-index"]), intoDir: plain };
+    expect((await mergeFeedbackFromArchive(nobody)).warnings).toEqual([]);
+    expect((await mergeAllFromArchive(nobody)).warnings).toEqual([]);
+    // Each way in says it of an archive whose own record is damaged, with a manifest or without.
+    let from = "";
+    const damaged = await archived(true, [], (given) => {
+      from = given;
+      mkdirSync(dirname(join(from, RECORD)), { recursive: true });
+      writeFileSync(join(from, RECORD), "{\n");
+    });
+    for (const archiveFile of [damaged, await packedByHand(from)]) {
+      for (const how of ["all", "feedback", "whole"] as const) {
+        const into = join(tempDir(), "into");
+        const result = await bring[how]({ archiveFile, intoDir: into });
+        expect([how, result.warnings[result.warnings.length - 1]]).toEqual([how, UNTOLD]);
+        expect([how, touchedForCopyOf(into, {}).undetermined]).toEqual([how, true]);
+        if (how !== "whole" || archiveFile !== damaged) continue;
+        const { manifest } = result as Awaited<ReturnType<typeof bring.whole>>;
+        expect(manifest?.lacksRecords).toBe(true);
+      }
+    }
+    expect(existsSync(join(plain, ".crewhaus", "run", "control", "people"))).toBe(false);
+  }, 30_000); // five archives
+
+  test("is untold where an archive kept what they left and no record of it, however it comes in", async () => {
+    const archiveFile = await archived(true, ["run/**", "sessions"]);
+    for (const how of ["all", "feedback", "whole"] as const) {
+      const dir = join(tempDir(), "into");
+      const given = { archiveFile, intoDir: dir };
+      const result = await bring[how](given);
+      expect([how, result.warnings]).toEqual([how, [UNTOLD]]);
+      const state = join(dir, ".crewhaus");
+      if (how === "whole") {
+        expect(readdirSync(dir)).toEqual([".crewhaus"]);
+        // The record of it and its mark are new here, and not among the files it says it restored.
+        const { manifest, filesRestored } = result as Awaited<ReturnType<typeof bring.whole>>;
+        expect(filesRestored).toBe(manifest?.totals.files as number);
+        expect(files(state)).toHaveLength(filesRestored + 2);
+      }
+      expect([how, holding(state, CANARY).length > 0]).toEqual([how, true]);
+      expect([how, touchedForCopyOf(dir, {}).undetermined]).toEqual([how, true]);
+      expect([how, holding((await backedUp(state)).restored, CANARY)]).toEqual([how, []]);
+    }
+    // One that says itself who did, or that nobody did, is restored as it was. One with the mark of
+    // the record and not the record gets that alone.
+    for (const [used, globs, said, more] of [
+      [true, [], [], 0],
+      [true, ["run/**"], [UNTOLD], 1],
+      [false, ["run/**", "sessions"], [], 0],
+    ] as const) {
+      const into = tempDir();
+      const whole = await archived(used, globs);
+      const { manifest, warnings } = await restoreStateArchive({
+        archiveFile: whole,
+        intoDir: into,
+        force: false,
+      });
+      expect([manifest?.keepsPeople, warnings]).toEqual([used ? true : undefined, [...said]]);
+      const { files: packed } = manifest?.totals ?? {};
+      expect(files(join(into, ".crewhaus"))).toHaveLength((packed as number) + more);
+    }
+  }, 40_000); // seven archives
+
+  /** A conversation whose log names a start that is no run's id: whoever it was may have used one. */
+  const cantBePlaced = (state: string): void => {
+    const start = { run: CHILD_RUN, parent: "?" };
+    appendFileSync(
+      join(state, "sessions", `${CHILD}.jsonl`),
+      line({ kind: "run_stamp", ts: AT, payload: start }),
+    );
+  };
+
+  test("stays untold where an archive lacks a record, once the log that can't be placed is gone", async () => {
+    const archiveFile = await archived(true, ["writers.jsonl"], async (state) => {
+      const spec = { specName: "helper", rootDir: join(state, "state") };
+      await writingAs(USED, () => createContinuityStore(spec).writeGoal({ title: CANARY }));
+      cantBePlaced(state);
+    });
+    for (const how of ["all", "feedback", "whole"] as const) {
+      const dir = join(tempDir(), "into");
+      const result = await bring[how]({ archiveFile, intoDir: dir });
+      expect([how, result.warnings]).toEqual([how, [UNTOLD]]);
+      expect([how, touchedInHarness(dir, []).undetermined]).toEqual([how, true]);
+      const state = join(dir, ".crewhaus");
+      const goals = join(state, "state", "helper", "goals.yaml");
+      expect([how, existsSync(goals)]).toEqual([how, how !== "feedback"]);
+      rmSync(join(state, "sessions", `${CHILD}.jsonl`), { force: true });
+      expect([how, touchedInHarness(dir, []).undetermined]).toEqual([how, true]);
+      expect([how, holding((await backedUp(state)).restored, CANARY)]).toEqual([how, []]);
+    }
+  }, 30_000); // four archives
+
+  test("is said to be untold only by a way in that leaves it so here", async () => {
+    // Packed by hand, and nothing is missing but who started one conversation.
+    let from = "";
+    await archived(true, [], (state) => {
+      from = state;
+      cantBePlaced(state);
+    });
+    const archiveFile = await packedByHand(from);
+    for (const how of ["all", "feedback", "whole"] as const) {
+      const dir = join(tempDir(), "into");
+      const { warnings } = await bring[how]({ archiveFile, intoDir: dir });
+      const isUntold = how !== "feedback";
+      const said = warnings.filter((text) => !text.includes("archive carries no"));
+      expect([how, said]).toEqual([how, isUntold ? [UNTOLD] : []]);
+      const told = touchedForCopyOf(dir, {});
+      expect([how, told.undetermined]).toEqual([how, isUntold]);
+      expect([how, [...told.sessions].sort()]).toEqual([how, [USED, CHILD].sort()]);
+      const { result } = await backedUp(join(dir, ".crewhaus"));
+      const isSaid = result.warnings.join("\n").includes("could not be read whole");
+      expect([how, isSaid]).toEqual([how, isUntold]);
+    }
+    // With its logs behind a link that leads nowhere, the ratings alone leave it untold too.
+    renameSync(join(from, "sessions"), join(tempDir(), "logs"));
+    symlinkSync("gone", join(from, "sessions"));
+    const dir = join(tempDir(), "into");
+    const linked = await packedByHand(from);
+    const { warnings } = await bring.feedback({ archiveFile: linked, intoDir: dir });
+    expect([warnings, touchedForCopyOf(dir, {}).undetermined]).toEqual([[UNTOLD], true]);
+  }, 30_000); // five archives
+
+  test("is untold where an archive was made without another record a copy goes by, and it says so", async () => {
+    // A sub-agent of it that the run ledger alone knows.
+    const knownByLedger = (state: string): void => {
+      const at = join(state, "run", "control", "runs", "000001.jsonl");
+      mkdirSync(dirname(at), { recursive: true });
+      const row = { id: CHILD_RUN, state: "running", session: CHILD, parent: USED_RUN };
+      writeFileSync(at, line(row));
+      mkdirSync(join(state, "tool-results", CHILD_RUN), { recursive: true });
+      writeFileSync(join(state, "tool-results", CHILD_RUN, "toolu_2.txt"), CANARY);
+    };
+    const archiveFile = await archived(true, ["run/control/runs/**"], knownByLedger);
+    for (const how of ["all", "feedback", "whole"] as const) {
+      const dir = join(tempDir(), "into");
+      const result = await bring[how]({ archiveFile, intoDir: dir });
+      expect([how, result.warnings]).toEqual([how, [UNTOLD]]);
+      const state = join(dir, ".crewhaus");
+      const { restored } = await backedUp(state);
+      expect([how, holding(restored, CANARY)]).toEqual([how, []]);
+      if (how !== "whole") continue;
+      const { manifest } = result as Awaited<ReturnType<typeof bring.whole>>;
+      expect(manifest).toMatchObject({ keepsPeople: true, lacksRecords: true });
+    }
+    // With that record in it, the same archive says who did.
+    const whole = await archived(true, ["wiki", "*.lock"], knownByLedger);
+    const told = await bring.whole({ archiveFile: whole, intoDir: tempDir() });
+    expect([told.warnings, told.manifest?.lacksRecords]).toEqual([[], undefined]);
+    // What a copy is filtered by, and what it is only filtered out of.
+    for (const [rel, isOne] of [
+      ["run/control/standing-rules.jsonl", true],
+      ["run/control/decisions/000001.jsonl", true],
+      ["run/control/claims/gen/rule_1/1.json", true],
+      ["sessions/approvals.jsonl", true],
+      ["tenants/acme/sessions/approvals.jsonl", true],
+      ["state/helper/writers.jsonl", true],
+      [`trash/2026-11-20T00-00-00/state/helper/sessions/${USED}/writers.jsonl`, true],
+      // Who used a profile is asked of the files themselves.
+      [`sessions/${USED}.jsonl`, false],
+      ["run/control/runs/000001.jsonl", false],
+      ["run/control/claims/gen/.lock", false],
+      ["run/runs.jsonl", false],
+      ["state/helper/focus.md", false],
+      ["wiki/helper/index.json", false],
+    ] as const) {
+      expect([rel, isFilterRecord(rel)]).toEqual([rel, isOne]);
+    }
+  }, 40_000); // five archives
+
+  test("is untold where an archive lacks a record of the harness for any other reason", async () => {
+    const away = (state: string, rel: string): void => {
+      const kept = join(tempDir(), "kept");
+      mkdirSync(join(state, rel), { recursive: true });
+      renameSync(join(state, rel), kept);
+      symlinkSync(kept, join(state, rel));
+    };
+    const pipe = async (state: string): Promise<void> => {
+      const at = join(state, "run", "control", "decisions", "000001.jsonl");
+      mkdirSync(dirname(at), { recursive: true });
+      expect(await Bun.spawn(["mkfifo", at]).exited).toBe(0);
+    };
+    /** Its logs are in `folder` by a setting, and they alone name a sub-agent of it. */
+    const logsIn = async (state: string, folder: string): Promise<void> => {
+      renameSync(join(state, "sessions"), join(dirname(state), "logs"));
+      writeFileSync(join(dirname(state), ".env"), `CREWHAUS_SESSION_DIR=${folder}\n`);
+      await startsChild(dirname(state), "logs");
+      mkdirSync(join(state, "tool-results"), { recursive: true });
+      const spilled = ["tool-results", CHILD_RUN] as const;
+      renameSync(join(dirname(state), ...spilled), join(state, ...spilled));
+    };
+    const cases: readonly (readonly [string, (state: string) => unknown, boolean])[] = [
+      ["the logs are a link", (state) => away(state, "sessions"), true],
+      ["a scope is a link", (state) => away(state, "state/helper"), true],
+      ["the decisions are a link", (state) => away(state, "run/control/decisions"), true],
+      ["the ledger is a link", (state) => away(state, "run/control/runs"), true],
+      ["the decisions are a pipe", pipe, true],
+      [
+        "logs a setting names, linked into the state",
+        async (state) => {
+          await logsIn(state, ".crewhaus/chats");
+          symlinkSync(join(dirname(state), "logs"), join(state, "chats"));
+        },
+        true,
+      ],
+      ["logs a setting names, outside the state", (state) => logsIn(state, "logs"), true],
+      ["an unrelated link", (state) => away(state, "notes"), false],
+    ];
+    for (const [name, prepare, lacks] of cases) {
+      const { dir, state } = await harness();
+      await touch(dir);
+      await prepare(state);
+      const outFile = join(tempDir(), "all.tar.gz");
+      const includePeople = { record: async () => true };
+      const touched = () => touchedForCopyOf(dir, {});
+      const made = { stateDir: state, outFile, crewhausVersion: "t", includePeople, touched };
+      const { manifest } = await createStateBackup(made);
+      expect([name, manifest.lacksRecords]).toEqual([name, lacks ? true : undefined]);
+      for (const how of ["all", "whole"] as const) {
+        const into = join(tempDir(), "into");
+        const { warnings } = await bring[how]({ archiveFile: outFile, intoDir: into });
+        expect([name, how, warnings]).toEqual([name, how, lacks ? [UNTOLD] : []]);
+        expect([name, touchedForCopyOf(into, {}).undetermined]).toEqual([name, lacks]);
+        const { restored } = await backedUp(join(into, ".crewhaus"));
+        expect([name, how, holding(restored, CANARY)]).toEqual([name, how, []]);
+      }
+    }
+    for (const [rel, isOne] of [
+      ...["run", "run/control", "run/control/claims", "run/control/claims/gen", "sessions"],
+      ...["tenants", "tenants/acme", "tenants/acme/sessions", "state", "state/helper/sessions"],
+      ...["trash", "trash/2026-11-20T00-00-00/state/helper", "sessions/approvals.jsonl"],
+    ]
+      .map((each) => [each, true] as const)
+      .concat(
+        ["wiki", "run/logs", "tenants/acme/wiki", "state/helper/plans", "chats"].map(
+          (each) => [each, false] as const,
+        ),
+      )) {
+      expect([rel, mayHoldRecords(rel)]).toEqual([rel, isOne]);
+    }
+  }, 60_000); // eight archives, each brought in twice and copied again
+
+  test("is untold by an archive that misses one conversation, run or start the harness knows", async () => {
+    const { dir, state } = await harness();
+    await touch(dir);
+    const own = touchedForCopyOf(dir, {});
+    for (const [name, more, lacks] of [
+      ["nothing", {}, undefined],
+      ["a conversation", { sessions: new Set([...own.sessions, CHILD]) }, true],
+      ["a run", { runs: [...own.runs, CHILD_RUN] }, true],
+      ["a start", { startedBy: [...own.startedBy, CHILD_RUN] }, true],
+    ] as const) {
+      const outFile = join(tempDir(), "all.tar.gz");
+      const includePeople = { record: async () => true };
+      const touched = () => ({ ...own, ...more });
+      const made = { stateDir: state, outFile, crewhausVersion: "t", includePeople, touched };
+      const { manifest } = await createStateBackup(made);
+      expect([name, manifest.lacksRecords]).toEqual([name, lacks]);
+    }
+  }, 20_000); // four archives
+
+  const isRoot = process.getuid?.() === 0;
+  test.skipIf(process.platform === "win32" || isRoot)(
+    "is in no archive that could not read a record: there is none",
+    async () => {
+      const { dir, state } = await harness();
+      await touch(dir);
+      const record = join(state, "sessions", `${PLAIN}.jsonl`);
+      chmodSync(record, 0);
+      const outFile = join(tempDir(), "all.tar.gz");
+      const includePeople = { record: async () => true };
+      const made = { stateDir: state, outFile, crewhausVersion: "t", includePeople };
+      await expect(createStateBackup(made)).rejects.toThrow(/EACCES|permission denied/);
+      chmodSync(record, 0o600);
+      expect(existsSync(outFile)).toBe(false);
+    },
+  );
+
+  test("is told of one that first used a profile while the archive was made", async () => {
+    for (const isFirst of [true, false]) {
+      const { dir, state } = await harness();
+      if (!isFirst) await touch(dir, "sessions", CHILD, CHILD_RUN);
+      const outFile = join(tempDir(), "all.tar.gz");
+      const includePeople = { record: async () => true };
+      _setBackupSeamsForTest({ afterStaging: () => touch(dir) });
+      try {
+        await createStateBackup({ stateDir: state, outFile, crewhausVersion: "t", includePeople });
+      } finally {
+        _setBackupSeamsForTest(undefined);
+      }
+      const into = tempDir();
+      const { manifest, warnings } = await bring.whole({ archiveFile: outFile, intoDir: into });
+      // No record was there to copy, or it is as new as what was copied beside it.
+      expect([manifest?.keepsPeople, warnings]).toEqual([true, isFirst ? [UNTOLD] : []]);
+      const restored = join(into, ".crewhaus");
+      expect(holding(restored, CANARY).length).toBeGreaterThan(5);
+      expect(holding((await backedUp(restored)).restored, CANARY)).toEqual([]);
+    }
+  }, 20_000); // four archives
+
+  test("is on record before the ratings alone come in, and stops both where it can't be", async () => {
+    const archiveFile = await archived();
+    const { dir, state } = await another();
+    await mergeFeedbackFromArchive({ archiveFile, intoDir: dir });
+    expect(holding(state, CANARY).length).toBeGreaterThan(0);
+    expect(holding((await backedUp(state)).restored, CANARY)).toEqual([]);
+    const other = await another();
+    const away = join(tempDir(), "away.jsonl");
+    renameSync(join(other.state, RECORD), away);
+    symlinkSync(away, join(other.state, RECORD));
+    const before = hashes(other.state);
+    for (const merge of [mergeAllFromArchive, mergeFeedbackFromArchive]) {
+      await expect(merge({ archiveFile, intoDir: other.dir })).rejects.toThrow(
+        /^nothing was merged: which conversations .*touched\.jsonl/,
+      );
+      expect(hashes(other.state)).toEqual(before);
+    }
+  }, 20_000); // two archives
 });
 
 describe("a place that a copy keeps whole", () => {

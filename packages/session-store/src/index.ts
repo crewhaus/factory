@@ -51,13 +51,14 @@ import {
   type SummaryRun,
   type TouchedAnswer,
   isOwnRunId,
+  ownFilesLeaveOut,
+  peopleHeldInHarness,
   readTouchedSessions,
   summaryRunsOf,
   touchedAnswerOf,
   touchedInHarness,
 } from "@crewhaus/control-records";
 import { RuntimeError } from "@crewhaus/errors";
-import { saysPeopleUse } from "@crewhaus/event-log";
 import {
   type ContainedRead,
   type SafeFsFailure,
@@ -981,8 +982,11 @@ export function summarizeSessionIntoIndex(
   // several may be older than they are.
   // Neither is one the state directory's people records name (a sub-agent a touched
   // conversation started among them), nor any when they could not be read whole.
-  if (saysPeopleUse(text) || saysPeopleUse(traceBeside(logPath))) return undefined;
-  const touched = options.touched ?? touchedForSummaries(indexDir, dirname(resolve(logPath)));
+  const folder = dirname(resolve(logPath));
+  const held = () => peopleHeldInHarness(dirname(resolve(indexDir)), [folder], "state");
+  const own = basename(logPath).replace(/\.jsonl$/, "");
+  if (ownFilesLeaveOut(folder, own, held) !== undefined) return undefined;
+  const touched = options.touched ?? touchedForSummaries(indexDir, folder);
   if (touched.undetermined || touched.sessions.has(sessionId)) return undefined;
   const dir = resolve(indexDir);
   const root = dirname(dir);
@@ -1002,15 +1006,6 @@ export function summarizeSessionIntoIndex(
   );
   if (!written.ok) throw refusal("write", "the session summary", target, written);
   return summary;
-}
-
-/** The text of the trace beside a session log; empty when there is none, or it can't be read. */
-function traceBeside(logPath: string): string {
-  try {
-    return readSessionLog(logPath.replace(/\.jsonl$/, ".events.jsonl")) ?? "";
-  } catch {
-    return "";
-  }
 }
 
 /**

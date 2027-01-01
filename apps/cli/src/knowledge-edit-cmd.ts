@@ -28,6 +28,7 @@ import { join } from "node:path";
 import {
   type ClearScope,
   ContinuityClearConflictError,
+  ContinuityLockError,
   type ContinuityScope,
   TRASH_PURGE_AFTER_MS,
   TrashError,
@@ -566,7 +567,9 @@ export async function runStateRestoreTrash(
     for (const f of restored.restored) io.stdout(`  ${f}`);
     return 0;
   } catch (err) {
-    if (err instanceof TrashError) throw new KnowledgeEditError(`state restore: ${err.message}`);
+    if (err instanceof TrashError || err instanceof ContinuityLockError) {
+      throw new KnowledgeEditError(`state restore: ${err.message}`);
+    }
     throw err;
   }
 }

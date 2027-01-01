@@ -42,11 +42,14 @@
  *
  * PEOPLE: a backup leaves out the harness's people records, the files of a
  * conversation that used a person's profile (`peopleArtifactsIn`), and what
- * such a conversation saved: facts, wiki versions, working state, trash and
- * quotes (`leaveOutConversations`), approval requests, ratings and review
- * entries (`leaveOutConversationLines`). Where there is such a conversation, a
- * place that no filter goes through and that is not known to hold no word of
- * one is left out whole and named. All of it is taken out of the staged
+ * such a conversation saved: facts and its reasons for forgetting one, wiki
+ * versions, working state, trash, and the words of work items that it wrote or
+ * that they quote from it (`leaveOutConversations`), approval requests,
+ * ratings, review entries, the standing rules made from its calls, the
+ * questions its runs were started with and the spec drafts runs left
+ * (`leaveOutConversationLines`). Where there is such a conversation, a
+ * place that no filter goes through and that is none a copy keeps whole
+ * (harness-lifecycle's `copy-places`) is left out whole and named. All of it is taken out of the staged
  * copies, never of a live file. `--include-people` keeps it; `--include` never brings
  * any of it back. A backup made with them is recorded in the people vault
  * before the tarball exists, so erasing that person names it.
@@ -58,6 +61,7 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  constants,
   chmodSync,
   closeSync,
   copyFileSync,
@@ -76,7 +80,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  ContinuityLockError,
+  WRITERS_FILE,
+  isWritersRecord,
+  noteBroughtIn,
+  stateScopeOf,
+  withScopeLocks,
+  writersForCopy,
+  writersTextIn,
+} from "@crewhaus/continuity-store";
+import {
+  PEOPLE_MARKER,
+  appendTouchedFrom,
+  isLeftBehind,
+  mayHaveLostRecords,
+  touchedInHarness,
+} from "@crewhaus/control-records";
 import {
   type CopyAnswer,
   type LeftOutLines,
@@ -92,6 +113,7 @@ import {
 } from "@crewhaus/harness-lifecycle";
 import { leaveOutConversations, unreadForConversations } from "@crewhaus/knowledge-index/erasure";
 import { type FeedbackRecord, extractFeedbackRecords, mergeFeedback } from "./feedback";
+import { shellQuote } from "./schedule-generate";
 
 export {
   COPY_FILTERED_PLACES,
@@ -204,6 +226,18 @@ export type BackupManifest = {
      *  snapshotted (the snapshot folds WAL content in). */
     foldedSidecars: string[];
   };
+  /**
+   * The archive was made to keep what conversations that used a person's profile saved, and there
+   * were some, or it could not be told. Absent otherwise. A restore goes by it where the archive
+   * has no record of which ones did.
+   */
+  keepsPeople?: true;
+  /**
+   * Beside `keepsPeople`: the harness has something at the place of a record a copy is filtered
+   * by that is not in the archive, whatever the reason, or could not say itself which
+   * conversations used a profile. A restore and a merge then note that it can't be told.
+   */
+  lacksRecords?: true;
 };
 
 /** One file as it lands in the archive (post-snapshot sizes). */
@@ -218,6 +252,8 @@ export function buildManifest(
     crewhausVersion: string;
     sqliteConsistent: boolean;
     sqlite: BackupManifest["sqlite"];
+    keepsPeople?: boolean;
+    lacksRecords?: boolean;
   },
 ): BackupManifest {
   const subdirs: Record<string, SubdirStat> = {};
@@ -242,6 +278,8 @@ export function buildManifest(
     subdirs,
     sqliteConsistent: meta.sqliteConsistent,
     sqlite: meta.sqlite,
+    ...(meta.keepsPeople === true ? { keepsPeople: true } : {}),
+    ...(meta.keepsPeople === true && meta.lacksRecords === true ? { lacksRecords: true } : {}),
   };
 }
 
@@ -419,12 +457,15 @@ type WalkResult = {
   dirs: string[];
   /** Symlinks encountered (skipped by backup — see createStateBackup). */
   symlinks: string[];
+  /** What is none of these, such as a pipe. */
+  others: string[];
 };
 
 function walkFiles(root: string): WalkResult {
   const files: string[] = [];
   const dirs: string[] = [];
   const symlinks: string[] = [];
+  const others: string[] = [];
   const visit = (rel: string): void => {
     const abs = rel === "" ? root : join(root, rel);
     for (const entry of readdirSync(abs, { withFileTypes: true })) {
@@ -436,6 +477,8 @@ function walkFiles(root: string): WalkResult {
         visit(childRel);
       } else if (entry.isFile()) {
         files.push(childRel);
+      } else {
+        others.push(childRel);
       }
     }
   };
@@ -443,7 +486,7 @@ function walkFiles(root: string): WalkResult {
   files.sort();
   dirs.sort();
   symlinks.sort();
-  return { files, dirs, symlinks };
+  return { files, dirs, symlinks, others };
 }
 
 /** Run the system `tar` binary (argv array — no shell). Throws
@@ -537,7 +580,7 @@ export type BackupResult = {
   conversationsLeftOut: ConversationsLeftOut;
   /**
    * Places left out whole because such a conversation may have left something there: no filter
-   * goes through them, and they are not known to hold no word of one. Sorted.
+   * goes through them, and they are none that a copy keeps whole. Sorted.
    */
   placesLeftOut: string[];
   /** Non-fatal warnings (skipped symlinks, raw-copied sqlite files). */
@@ -578,10 +621,11 @@ export async function leaveOutOfArchive(
 
 /** The parts of a {@link ConversationsLeftOut}, as a person reads them. */
 const LEFT_OUT_WORDS: readonly (readonly [
-  Exclude<keyof ConversationsLeftOut, "unread" | "unreadPlaces">,
+  Exclude<keyof ConversationsLeftOut, "workItems" | "unread" | "unreadPlaces">,
   string,
 ])[] = [
   ["facts", "fact(s)"],
+  ["forgetReasons", "reason(s) for forgetting a fact"],
   ["wikiVersions", "wiki version(s)"],
   ["workingMemory", "working-memory item(s)"],
   ["trash", "trash snapshot(s)"],
@@ -589,6 +633,9 @@ const LEFT_OUT_WORDS: readonly (readonly [
   ["approvals", "approval request(s)"],
   ["ratings", "rating line(s)"],
   ["reviews", "review entr(ies)"],
+  ["rules", "standing rule(s)"],
+  ["questions", "question(s) a run was started with"],
+  ["drafts", "draft(s) of the spec that a run left"],
 ];
 
 /** The most names one line lists, and the most of one name it shows. */
@@ -627,6 +674,11 @@ export function conversationsLeftOutLines(left: ConversationsLeftOut): string[] 
           `left out what conversations that used a profile saved: ${parts.join(", ")} (--include-people keeps them)`,
         ]
       : []),
+    ...(left.workItems.length > 0
+      ? [
+          `left out words that conversations that used a profile wrote in ${left.workItems.length} work item(s): ${namesShown(left.workItems)} (--include-people keeps them)`,
+        ]
+      : []),
     ...(left.unread > 0
       ? [
           `warning: left out what could not be read in ${left.unread} place(s), so they may hold more of it: ${namesShown(left.unreadPlaces)} (--include-people keeps them)`,
@@ -637,15 +689,20 @@ export function conversationsLeftOutLines(left: ConversationsLeftOut): string[] 
 
 const NONE_LEFT_OUT: ConversationsLeftOut = {
   facts: 0,
+  forgetReasons: 0,
   wikiVersions: 0,
   workingMemory: 0,
   trash: 0,
   evidenceQuotes: 0,
+  workItems: [],
   unread: 0,
   unreadPlaces: [],
   approvals: 0,
   ratings: 0,
   reviews: 0,
+  rules: 0,
+  questions: 0,
+  drafts: 0,
 };
 
 type BackupSeams = {
@@ -657,6 +714,55 @@ let backupSeams: BackupSeams = {};
 /** Test seam: run code once a backup's files are staged. Pass `undefined` to restore. */
 export function _setBackupSeamsForTest(next: BackupSeams | undefined): void {
   backupSeams = next ?? {};
+}
+
+type MergeSeams = {
+  /** After it is worked out which files a merge brings in, before a lock is taken. */
+  readonly planned?: () => void | Promise<void>;
+  /** After the working-state files are in, before the rest. */
+  readonly scopesMerged?: () => void | Promise<void>;
+};
+let mergeSeams: MergeSeams = {};
+
+/** Test seam: run code while a merge is made. Pass `undefined` to restore. */
+export function _setMergeSeamsForTest(next: MergeSeams | undefined): void {
+  mergeSeams = next ?? {};
+}
+
+/** The files of a scope of working state that somebody wrote, and the record of who did. */
+const SCOPE_FILE = /^(?:focus\.md|goals\.yaml|handoff\.md|writers\.jsonl|plans\/[^/]+)$/;
+
+/** The scopes of working state that `files` are in, live ones and those of a trash snapshot. */
+const stateScopesOf = (files: readonly string[]): string[] => [
+  ...new Set(
+    files.flatMap((rel) => {
+      const at = stateScopeOf(rel);
+      return at !== undefined && SCOPE_FILE.test(at.within) ? [at.scope] : [];
+    }),
+  ),
+];
+
+/**
+ * Give each staged scope of working state, in a trash snapshot too, the record of who wrote it
+ * that fits its files, for the filter to go by and take out again: also where the copy was
+ * asked to leave that record out. The files were copied one by one, and a conversation may
+ * have written one, or made it anew, meanwhile. `before` is what each record said before the
+ * first file was staged. One that can't be read, a link among them, is staged as none anybody
+ * can go by.
+ */
+function stageWriters(
+  stateDir: string,
+  staging: string,
+  before: ReadonlyMap<string, string | undefined>,
+): void {
+  for (const scope of stateScopesOf(walkFiles(staging).files)) {
+    const then = before.has(scope) ? before.get(scope) : "";
+    const now = then === undefined ? undefined : writersTextIn(join(stateDir, scope));
+    const text = writersForCopy(then ?? "", now);
+    const file = join(staging, scope, WRITERS_FILE);
+    if (text !== "") writeFileSync(file, text, { mode: 0o600 });
+    else rmSync(file, { force: true });
+  }
 }
 
 /** Remove a staged file, and each folder that holds nothing without it. */
@@ -691,13 +797,16 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
   const live = walkFiles(stateDir);
   // What a rehearsal works in is no part of the state, so nothing asks to keep it.
   const isWorkedIn = (rel: string): boolean => `${rel}/`.startsWith(`${REHEARSAL_COPIES_DIR}/`);
-  const [files, dirs, symlinks] = [live.files, live.dirs, live.symlinks].map((names) =>
-    names.filter((rel) => !isWorkedIn(rel)),
-  ) as [string[], string[], string[]];
+  const [files, dirs, symlinks, others] = [live.files, live.dirs, live.symlinks, live.others].map(
+    (names) => names.filter((rel) => !isWorkedIn(rel)),
+  ) as [string[], string[], string[], string[]];
   for (const s of symlinks) {
     warnings.push(`skipped symlink ${s} (backups archive regular files only)`);
   }
 
+  const writersBefore = new Map(
+    stateScopesOf(files).map((scope) => [scope, writersTextIn(join(stateDir, scope))]),
+  );
   const includeGlobs = opts.includeGlobs ?? [];
   const excluded: string[] = [];
   const rehearsalFiles = live.files.filter(isWorkedIn);
@@ -835,6 +944,12 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
       }
     }
     await backupSeams.afterStaging?.();
+    // Last, where there was one as the backup began, so that it has each conversation that first
+    // used a profile while the rest was copied. One made since is not in the archive, which says
+    // then that it lacks a record (`lacksRecords`).
+    if (opts.includePeople !== undefined && keptSet.has(TOUCHED_FILE)) {
+      copyFileSync(join(stateDir, TOUCHED_FILE), join(staging, TOUCHED_FILE));
+    }
     let conversationsLeftOut: ConversationsLeftOut = NONE_LEFT_OUT;
     if (opts.includePeople === undefined) {
       // What either answer names goes, by what was staged: a file may have left the harness since.
@@ -877,9 +992,12 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
         );
       }
       try {
+        if (staged.undetermined || staged.sessions.size > 0) {
+          stageWriters(stateDir, staging, writersBefore);
+        }
         conversationsLeftOut = leftOutOf(
           await leaveOutConversations(staging, staged),
-          leaveOutConversationLines(staging, staged),
+          leaveOutConversationLines(staging, staged, { live: stateDir }),
           [...found.unread, ...staged.unread],
         );
       } catch (err) {
@@ -894,6 +1012,9 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
     peopleLeftOut.sort();
     defaultExcluded.sort();
 
+    // Asked again: one may have used its first note since.
+    const answers = opts.includePeople === undefined ? [] : [found, asked()];
+    const packed = new Set(archived.map(({ relPath }) => relPath));
     const manifest = buildManifest(archived, {
       createdAt: (opts.now?.() ?? new Date()).toISOString(),
       sourceDir,
@@ -904,6 +1025,12 @@ export async function createStateBackup(opts: BackupOptions): Promise<BackupResu
         copiedRaw,
         foldedSidecars: [...foldedSidecars].sort(),
       },
+      keepsPeople: answers.some((each) => each.undetermined || each.sessions.size > 0),
+      lacksRecords:
+        answers.length > 0 &&
+        (knowsLess(touchedForCopy(staging), answers) ||
+          files.some((rel) => !packed.has(rel) && isFilterRecord(rel)) ||
+          [...symlinks, ...others].some(mayHoldRecords)),
     });
     writeFileSync(join(staging, MANIFEST_FILENAME), `${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -975,19 +1102,22 @@ function assertArchiveExists(archiveFile: string): void {
   }
 }
 
-/** Extract `archiveFile` into a fresh temp dir under `parentDir` and return
- *  the temp path (caller cleans up). */
+/** Extract `archiveFile` into the `.crewhaus` of a fresh temp dir under `parentDir` and return
+ *  that `.crewhaus` (caller cleans up with {@link removeTemp}). */
 async function extractToTemp(archiveFile: string, parentDir: string): Promise<string> {
   mkdirSync(parentDir, { recursive: true });
-  const temp = mkdtempSync(join(parentDir, ".crewhaus.extract-"));
+  const temp = join(mkdtempSync(join(parentDir, ".crewhaus.extract-")), ".crewhaus");
   try {
+    mkdirSync(temp, { mode: 0o700 });
     await runTar(["-xzf", archiveFile, "-C", temp]);
   } catch (err) {
-    rmSync(temp, { recursive: true, force: true });
+    removeTemp(temp);
     throw err;
   }
   return temp;
 }
+
+const removeTemp = (temp: string): void => rmSync(dirname(temp), { recursive: true, force: true });
 
 function readExtractedManifest(
   extractedDir: string,
@@ -1047,7 +1177,11 @@ export type RestoreResult = {
  * not set. Extraction happens in a sibling temp dir which is renamed into
  * place, so a half-extracted archive can never corrupt existing state, and
  * restored file bytes are exactly the archived bytes (tar preserves them;
- * nothing is rewritten).
+ * nothing is rewritten). Where the archive keeps what conversations that used
+ * a person's profile saved, and not every record a copy is filtered by, two
+ * things are added: the line in `touched.jsonl` that it can't be told which
+ * ones did, where the archive's own file doesn't say so already, and the mark
+ * in the session folder, where it isn't there. `filesRestored` counts neither.
  */
 export async function restoreStateArchive(opts: RestoreOptions): Promise<RestoreResult> {
   const archiveFile = resolve(opts.archiveFile);
@@ -1068,6 +1202,12 @@ export async function restoreStateArchive(opts: RestoreOptions): Promise<Restore
     // copy so the restored `.crewhaus` contains exactly the archived state
     // (provenance stays inside the tarball).
     rmSync(join(temp, MANIFEST_FILENAME), { force: true });
+    const archived = walkFiles(temp).files;
+    const isMissing = lacksTouched(manifest, archived);
+    const isUntold = mayHaveLostRecords(touchedForCopy(temp));
+    // Also where the files themselves leave it untold today: they may not for as long.
+    if (isMissing) await noteTouched(dirname(temp), temp, { isMissing, undone: "restored" });
+    if (isMissing || isUntold) warnings.push(UNTOLD_WARNING);
 
     let movedAsideTo: string | undefined;
     if (inspection.state === "empty") {
@@ -1082,12 +1222,12 @@ export async function restoreStateArchive(opts: RestoreOptions): Promise<Restore
       stateDir,
       ...(movedAsideTo !== undefined ? { movedAsideTo } : {}),
       ...(manifest !== undefined ? { manifest } : {}),
-      filesRestored: walkFiles(stateDir).files.length,
+      filesRestored: archived.length,
       warnings,
     };
   } finally {
-    // No-op after the successful rename; cleans up on any earlier failure.
-    rmSync(temp, { recursive: true, force: true });
+    // An empty folder after the successful rename; all of it on any earlier failure.
+    removeTemp(temp);
   }
 }
 
@@ -1144,6 +1284,8 @@ export type MergeFeedbackResult = FeedbackMergePlan & {
   /** The `feedback/*.jsonl` file the imports were appended to (unset when
    *  the archive contributed nothing new). */
   wroteFile?: string;
+  /** What to tell beside it: that it can't be told from now on who used a profile. */
+  warnings: string[];
 };
 
 /**
@@ -1151,7 +1293,8 @@ export type MergeFeedbackResult = FeedbackMergePlan & {
  * local store. Imported folds land as bare records in a new
  * `feedback/restored-<ts>.jsonl` — the exact sink `crewhaus distill`
  * already reads — so local session transcripts are never rewritten and the
- * next distill sees local + imported records merged by `mergeFeedback`.
+ * next distill sees local + imported records merged by `mergeFeedback`. Which conversations of
+ * the archive used a person's profile is noted here first.
  */
 export async function mergeFeedbackFromArchive(
   opts: MergeFeedbackOptions,
@@ -1172,7 +1315,13 @@ export async function mergeFeedbackFromArchive(
     const plan = planFeedbackMerge(collectFeedbackRecords(stateDir), archived);
 
     let wroteFile: string | undefined;
+    const warnings: string[] = [];
     if (plan.toImport.length > 0) {
+      const isMissing = lacksTouched(readExtractedManifest(temp, []), walkFiles(temp).files);
+      await noteTouched(resolve(opts.intoDir), temp, { isMissing });
+      // One conversation that can't be placed is noted by its id, and the others can still be told.
+      const isUntold = touchedInHarness(temp, [join(temp, "sessions")], "state").undetermined;
+      if (isMissing || isUntold) warnings.push(UNTOLD_WARNING);
       const feedbackDir = join(stateDir, "feedback");
       mkdirSync(feedbackDir, { recursive: true });
       const stamp = (opts.now?.() ?? new Date()).toISOString().replace(/[:.]/g, "-");
@@ -1189,10 +1338,11 @@ export async function mergeFeedbackFromArchive(
     return {
       ...plan,
       archivedRecords: archived.length,
+      warnings,
       ...(wroteFile !== undefined ? { wroteFile } : {}),
     };
   } finally {
-    rmSync(temp, { recursive: true, force: true });
+    removeTemp(temp);
   }
 }
 
@@ -1204,30 +1354,215 @@ export type MergeAllResult = {
   copied: string[];
   /** Archive files skipped (already exist locally — local always wins). */
   skipped: string[];
+  /**
+   * Of the standing rules and the settings that carry them out, those that stayed out although
+   * nothing is at their place: neither comes in without the other, but for settings that allow
+   * nothing for good.
+   */
+  heldBack: string[];
+  /** What to tell beside it: that it can't be told from now on who used a profile. */
+  warnings: string[];
 };
+
+/** Who used a person's profile: what an archive says of that is added to what is here. */
+const TOUCHED_FILE = `${PEOPLE_ARTIFACT_DIRS[0]}/touched.jsonl`;
+const RULES_FILE = "run/control/standing-rules.jsonl";
+const SETTINGS_FILE = "settings.json";
+/** What only makes sense together, the record first: an entry in the settings names no rule. */
+const RULES_TOGETHER: readonly string[] = [RULES_FILE, SETTINGS_FILE, `${SETTINGS_FILE}.bak`];
+
+/**
+ * Whether the files of a copy, asked by themselves as a restore will ask them, say less of who
+ * used a profile than the harness did: a conversation or a run of one is missing, or either
+ * can't tell.
+ */
+function knowsLess(copy: CopyAnswer, harness: readonly CopyAnswer[]): boolean {
+  const runs = new Set(copy.runs);
+  const starters = new Set([...copy.runs, ...copy.startedBy]);
+  return (
+    [copy, ...harness].some(mayHaveLostRecords) ||
+    harness.some(
+      (each) =>
+        [...each.sessions].some((id) => !copy.sessions.has(id)) ||
+        each.runs.some((run) => !runs.has(run)) ||
+        each.startedBy.some((run) => !starters.has(run)),
+    )
+  );
+}
+
+/**
+ * Whether `rel` is a record that a copy is filtered by beside who used a profile
+ * ({@link knowsLess}): the standing rules, the decisions, the claims, the approval requests, or
+ * who wrote a scope's working state.
+ */
+export function isFilterRecord(rel: string): boolean {
+  const name = basename(rel);
+  if (isLeftBehind(name)) return false;
+  return (
+    /^run\/control\/(?:standing-rules\.jsonl$|(?:decisions|claims)\/)/.test(rel) ||
+    isWritersRecord(rel) ||
+    name === "approvals.jsonl"
+  );
+}
+
+/** The folders that hold such records, and each folder above one, in the state or a customer's. */
+const RECORD_FOLDER =
+  /^(?:run(?:\/control(?:\/(?:decisions|claims)(?:\/.+)?)?)?|sessions|trash(?:\/[^/]+)?|(?:trash\/[^/]+\/)?state(?:\/[^/]+(?:\/sessions(?:\/[^/]+)?)?)?)$/;
+
+/**
+ * Whether `rel`, which is neither a regular file nor a folder of the state directory's own, is at
+ * the place of such a record, or of a folder that holds some. By its path alone: where a link
+ * leads is not looked at.
+ */
+export function mayHoldRecords(rel: string): boolean {
+  if (rel === "tenants" || isFilterRecord(rel)) return true;
+  const own = rel.replace(/^tenants\/[^/]+\/?/, "");
+  return own === "" || RECORD_FOLDER.test(own);
+}
+
+/**
+ * Whether an archive of `files` was made with what conversations that used a person's profile
+ * saved, and without the record of which ones did or another one a copy is filtered by.
+ */
+const lacksTouched = (manifest: BackupManifest | undefined, files: readonly string[]): boolean =>
+  manifest?.keepsPeople === true &&
+  (manifest.lacksRecords === true || !files.includes(TOUCHED_FILE));
+
+/** Said of an archive after which it can't be told here who used a profile, however it came in. */
+const UNTOLD_WARNING =
+  "this archive can't say for certain which conversations used a person's profile: from now on a default backup here leaves out what names any conversation, and `crewhaus retire` refuses (--include-people keeps it)";
+
+/**
+ * Note here which conversations of an archive used a person's profile, before anything of it is
+ * brought in, or that it can't be told where the archive lacks a record of it (`isMissing`).
+ * Throws when that can't be written.
+ */
+async function noteTouched(
+  intoDir: string,
+  extracted: string,
+  { isMissing, undone = "merged" }: { readonly isMissing: boolean; readonly undone?: string },
+): Promise<void> {
+  mkdirSync(intoDir, { recursive: true });
+  if (await appendTouchedFrom(intoDir, extracted, { isMissing })) return;
+  throw new StateBackupError(
+    `nothing was ${undone}: which conversations of the archive used a person's profile could not be noted in .crewhaus/${TOUCHED_FILE}`,
+  );
+}
+
+/** Copy a file of the archive in; `false` when something is at its place, which stays. */
+function bringIn(extracted: string, stateDir: string, rel: string): boolean {
+  const dst = join(stateDir, rel);
+  mkdirSync(dirname(dst), { recursive: true });
+  try {
+    copyFileSync(join(extracted, rel), dst, constants.COPYFILE_EXCL);
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+/**
+ * Whether `rel`, a settings file of an archive, allows calls for good, or can't be read. The
+ * record of the standing rules says which of them are rules, and when one ends.
+ */
+function allowsForGood(extracted: string, rel: string): boolean {
+  try {
+    const { permissions } = JSON.parse(readFileSync(join(extracted, rel), "utf8")) as {
+      permissions?: { rules?: readonly ({ type?: unknown } | null)[] };
+    };
+    return permissions?.rules?.some((rule) => rule?.type === "alwaysAllow") === true;
+  } catch {
+    return true;
+  }
+}
+
+/** The lines that say what a merge held back (`heldBack`), and what to do about each. */
+export function heldBackLines(heldBack: readonly string[], archiveFile: string): string[] {
+  return heldBack.map((rel) =>
+    rel === RULES_FILE
+      ? `left out ${rel}: it comes in only together with the archive's ${SETTINGS_FILE}, where neither is here yet. To have one of its rules here, allow that call again.`
+      : `left out ${rel}: what it allows for good comes in only together with the record of the standing rules, where neither is here yet. To take entries over by hand, print it with \`tar -xzOf ${shellQuote(archiveFile)} ./${rel}\` and copy them into .crewhaus/${SETTINGS_FILE}.`,
+  );
+}
 
 /**
  * `--merge all`: per-subdir additive copy. Only archive files that do NOT
  * exist locally are written; an existing local file is never overwritten
  * (the skips are reported). The archive manifest is metadata, not state,
- * and is never copied.
+ * and is never copied. Before the first file, who wrote the working-state files that are
+ * copied in is added to their scope's record, and then which conversations of the archive used
+ * a person's profile to what is known here: neither record is in a list, and when one can't be
+ * written nothing is merged. (That order, since a row of a writer whose file never came does no
+ * harm, and a harness that used no profile should not read as one that did.) Those files are
+ * copied under their scope's lock, and the rest after it. The standing rules come in only with
+ * the `settings.json` that carries them out, and settings that allow calls for good only with
+ * the record of the rules: what has to stay out is in `heldBack`.
  */
 export async function mergeAllFromArchive(opts: MergeAllOptions): Promise<MergeAllResult> {
   const archiveFile = resolve(opts.archiveFile);
   assertArchiveExists(archiveFile);
-  const stateDir = join(resolve(opts.intoDir), ".crewhaus");
+  const intoDir = resolve(opts.intoDir);
+  const stateDir = join(intoDir, ".crewhaus");
 
   const temp = await extractToTemp(archiveFile, tmpdir());
   try {
-    const archiveFiles = walkFiles(temp).files.filter((f) => f !== MANIFEST_FILENAME);
-    const plan = planAdditiveMerge(archiveFiles, (rel) => existsSync(join(stateDir, rel)));
-    for (const rel of plan.copy) {
-      const dst = join(stateDir, rel);
-      mkdirSync(dirname(dst), { recursive: true });
-      copyFileSync(join(temp, rel), dst);
+    const isRecord = (rel: string): boolean =>
+      rel === MANIFEST_FILENAME || rel === TOUCHED_FILE || isWritersRecord(rel);
+    const isHere = (rel: string): boolean => existsSync(join(stateDir, rel));
+    const archived = walkFiles(temp).files;
+    const isMissing = lacksTouched(readExtractedManifest(temp, []), archived);
+    const isLost = isMissing || mayHaveLostRecords(touchedForCopy(temp));
+    const first = planAdditiveMerge(
+      archived.filter((rel) => !isRecord(rel)),
+      isHere,
+    );
+    await mergeSeams.planned?.();
+    const inScope = (rel: string): boolean => stateScopeOf(rel)?.isTrash === false;
+    const inScopes = await withScopeLocks(stateDir, first.copy, async () => {
+      // Again, now that no other writer makes one of them.
+      const { copy } = planAdditiveMerge(first.copy, isHere);
+      const refused = noteBroughtIn(stateDir, temp, copy, { isLost });
+      if (refused !== undefined) {
+        throw new StateBackupError(
+          `nothing was merged: who wrote the files could not be noted in ${refused.record} (${refused.reason})`,
+        );
+      }
+      await noteTouched(intoDir, temp, { isMissing });
+      return copy.filter(inScope).filter((rel) => bringIn(temp, stateDir, rel));
+    });
+    await mergeSeams.scopesMerged?.();
+    const rest = first.copy.filter((rel) => !inScope(rel));
+    const together = RULES_TOGETHER.filter((rel) => rest.includes(rel));
+    const others = rest.filter((rel) => !together.includes(rel));
+    const copied = [...inScopes, ...others.filter((rel) => bringIn(temp, stateDir, rel))];
+    let isApart = isHere(RULES_FILE) || isHere(SETTINGS_FILE);
+    // By the one list of what comes in: a record behind a link is none, and one without the
+    // settings that carry it out would name rules that allow nothing.
+    const hasRules = together.includes(RULES_FILE) && together.includes(SETTINGS_FILE);
+    for (const rel of together) {
+      if (!hasRules && (rel === RULES_FILE || allowsForGood(temp, rel))) continue;
+      if (!isApart && bringIn(temp, stateDir, rel)) copied.push(rel);
+      else isApart = true;
     }
-    return { stateDir, copied: plan.copy, skipped: plan.skip };
+    const done = new Set(copied);
+    const left = first.copy.filter((rel) => !done.has(rel));
+    const heldBack = left.filter((rel) => together.includes(rel) && !isHere(rel));
+    // The mark that there are people records was made here with the record itself.
+    const late = left.filter((rel) => !heldBack.includes(rel) && basename(rel) !== PEOPLE_MARKER);
+    return {
+      stateDir,
+      copied: copied.sort(),
+      skipped: [...first.skip, ...late].sort(),
+      heldBack,
+      warnings: isLost ? [UNTOLD_WARNING] : [],
+    };
+  } catch (err) {
+    if (err instanceof ContinuityLockError) {
+      throw new StateBackupError(`nothing was merged: ${err.message}`);
+    }
+    throw err;
   } finally {
-    rmSync(temp, { recursive: true, force: true });
+    removeTemp(temp);
   }
 }

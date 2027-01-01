@@ -13,6 +13,8 @@
  *   goals.yaml                — {id, title, status, target?, current?, unit?}
  *   handoff.md                — deterministic teardown render (NO model call
  *                               anywhere in this package)
+ *   writers.jsonl             — which conversation wrote each of these, ids only
+ *                               (see writers.ts)
  *   .lock                     — advisory single-writer lock (see lock.ts)
  *
  * Why files + markers: matches project-memory's LESSONS.md precedent — a
@@ -71,6 +73,7 @@ import {
   type MoveToTrashResult,
   type RestoreResult,
   type TrashSnapshot,
+  isThere,
   listTrash as listTrashDir,
   moveToTrash,
   restoreFromTrash,
@@ -86,6 +89,16 @@ import type {
   RequirementStatus,
   UnverifiedRef,
 } from "./types";
+import {
+  UNNAMED_SESSION,
+  WRITERS_FILE,
+  currentWriter,
+  isWriterId,
+  noteWriter,
+  rowsForSnapshot,
+  writerLines,
+  writtenFileOf,
+} from "./writers";
 
 export {
   type AcquireLockOptions,
@@ -113,6 +126,7 @@ export {
   restoreBlockedBy,
   restoreFromTrash,
   restoredBy,
+  withScopeLocks,
 } from "./trash";
 export {
   type EvidenceRef,
@@ -156,6 +170,18 @@ export type {
   RequirementStatus,
   UnverifiedRef,
 } from "./types";
+export {
+  UNNAMED_SESSION,
+  WRITERS_FILE,
+  isWriterId,
+  isWritersRecord,
+  noteBroughtIn,
+  stateScopeOf,
+  writersForCopy,
+  writersOf,
+  writersTextIn,
+  writingAs,
+} from "./writers";
 
 export const DEFAULT_ROOT_DIR = ".crewhaus/state";
 export const DEFAULT_FOCUS_MAX_CHARS = 4096;
@@ -341,8 +367,14 @@ export interface ContinuityStoreOptions {
    *  Default: the `sessions` sibling of the state root
    *  (`.crewhaus/sessions`). */
   readonly sessionRootDir?: string;
-  /** Default session for evidence refs that omit `sessionId`. */
+  /** Default session for evidence refs that omit `sessionId`, and the conversation this
+   *  store's writes are noted as when {@link writingAs} names none. */
   readonly sessionId?: string;
+  /**
+   * This store writes for a run, not for a person: a write that no conversation is named for
+   * is noted as {@link UNNAMED_SESSION}. Absent, such a write names nobody.
+   */
+  readonly forRun?: boolean;
   /** Hard cap on the focus body (design §2.1 `focusMaxChars`). Default 4096. */
   readonly focusMaxChars?: number;
   readonly now?: () => Date;
@@ -491,7 +523,7 @@ export interface ContinuityStore {
   /**
    * The absolute paths the store owns for its SPEC scope, whatever this
    * instance's scope: `focus.md`, `goals.yaml`, `plans`, `handoff.md`,
-   * `sessions`, `thredz-goals.json` and `.lock` under `<root>/<spec>/`. The
+   * `sessions`, `thredz-goals.json`, `writers.jsonl` and `.lock` under `<root>/<spec>/`. The
    * runtime keeps tools from writing them; the store's own tools still can.
    */
   storeFiles(): readonly string[];
@@ -977,6 +1009,27 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
     return withLock(fence(lockPath), fn, opts.lock ?? {});
   }
 
+  /** The conversation that is writing; `undefined` for a person's write, which names nobody. */
+  function writer(): string | undefined {
+    const session = currentWriter() ?? opts.sessionId;
+    if (session === undefined) return opts.forRun === true ? UNNAMED_SESSION : undefined;
+    return isWriterId(session) ? session : UNNAMED_SESSION;
+  }
+
+  /** Note who writes the store file at `path`, before it is written; refused, nothing is. */
+  async function noteWrite(path: string, session: string | undefined): Promise<void> {
+    fence(path);
+    const rel = storeRel(path);
+    const file = writtenFileOf(rel);
+    if (file === undefined) return;
+    const refused = noteWriter(storeDir, { file, session, made: !(await isThere(path)) });
+    if (refused !== undefined) {
+      throw new ContinuityStoreError(
+        `continuity-store: refusing to write ${rel}: who writes it could not be noted in ${WRITERS_FILE}: ${refused}`,
+      );
+    }
+  }
+
   // ---- focus internals ----
 
   const emptyFocus: FocusState = {
@@ -1019,7 +1072,11 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
     return { requirements: kept, truncated };
   }
 
-  async function writeFocusState(state: FocusState): Promise<void> {
+  async function writeFocusState(
+    state: FocusState,
+    session: string | null | undefined = writer(),
+  ): Promise<void> {
+    await noteWrite(focusPath, session ?? undefined);
     await writeAtomic(focusPath, renderFocusFile(state));
   }
 
@@ -1087,6 +1144,7 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
 
   async function writePlan(plan: PlanRecord): Promise<void> {
     const path = (await planPathFor(plan.id)) ?? join(plansDir, `${plan.id}-${plan.slug}.md`);
+    await noteWrite(path, writer());
     await writeAtomic(path, renderPlanFile(plan));
   }
 
@@ -1117,6 +1175,7 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
   }
 
   async function writeGoals(goals: readonly Goal[]): Promise<void> {
+    await noteWrite(goalsPath, writer());
     await writeAtomic(goalsPath, YAML.stringify({ version: 1, goals }));
   }
 
@@ -1429,11 +1488,15 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
           requirements.push(entry);
         }
         const capped = capLedger(requirements);
-        await writeFocusState({
-          ...state,
-          requirements: capped.requirements,
-          ledgerTruncated: state.ledgerTruncated || capped.truncated,
-        });
+        // Each requirement's own line names its conversation, so the file isn't noted as its.
+        await writeFocusState(
+          {
+            ...state,
+            requirements: capped.requirements,
+            ledgerTruncated: state.ledgerTruncated || capped.truncated,
+          },
+          null,
+        );
         return entry;
       });
     },
@@ -1729,18 +1792,26 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
 
     async clear(clearScope: ClearScope, clearOpts: ClearOptions = {}): Promise<MoveToTrashResult> {
       return locked(async () => {
-        if (clearOpts.expectFingerprint !== undefined) {
-          const current = (await planEntries(clearScope)).fingerprint;
-          if (current !== clearOpts.expectFingerprint) {
-            throw new ContinuityClearConflictError(clearOpts.expectFingerprint, current);
-          }
+        const { entries, fingerprint } = await planEntries(clearScope);
+        const expected = clearOpts.expectFingerprint;
+        if (expected !== undefined && fingerprint !== expected) {
+          throw new ContinuityClearConflictError(expected, fingerprint);
         }
-        return moveToTrash(clearTargets[clearScope], fence(crewhausDir), { now });
+        // Who wrote what goes is kept with it.
+        const files = entries.flatMap(
+          ({ path }) => writtenFileOf(storeRel(join(crewhausDir, path))) ?? [],
+        );
+        const path = join(storeDir, WRITERS_FILE);
+        const text = writerLines(rowsForSnapshot(storeDir, files));
+        return moveToTrash(clearTargets[clearScope], fence(crewhausDir), {
+          now,
+          ...(text !== "" ? { beside: { path, text } } : {}),
+        });
       });
     },
 
     async restore(ts: string): Promise<RestoreResult> {
-      return locked(async () => restoreFromTrash(ts, fence(crewhausDir)));
+      return restoreFromTrash(ts, fence(crewhausDir), { lock: opts.lock ?? {} });
     },
 
     async listTrash(): Promise<readonly TrashSnapshot[]> {
@@ -1769,6 +1840,7 @@ export function createContinuityStore(opts: ContinuityStoreOptions): ContinuityS
         "handoff.md",
         "sessions",
         THREDZ_GOAL_MAP_FILE,
+        WRITERS_FILE,
         ".lock",
       ].map((name) => join(specDir, name));
     },

@@ -53,9 +53,12 @@ function harness(): { crewhaus: string; sessions: string } {
   const sessions = join(crewhaus, "sessions");
   mkdirSync(sessions, { recursive: true });
   for (const id of [TOUCHED, OTHER]) {
-    for (const ext of [".json", ".jsonl", ".events.jsonl"]) {
-      writeFileSync(join(sessions, `${id}${ext}`), `${MARKER} ${id}\n`);
-    }
+    // Whole events, as the runtime writes them: a line whose kind can't be read is a case of its own.
+    const event = (kind: string) =>
+      `${JSON.stringify({ ts: 1, version: 1, kind, payload: { content: `${MARKER} ${id}` } })}\n`;
+    writeFileSync(join(sessions, `${id}.json`), `${JSON.stringify({ id, note: MARKER })}\n`);
+    writeFileSync(join(sessions, `${id}.jsonl`), event("user_message"));
+    writeFileSync(join(sessions, `${id}.events.jsonl`), event("model_request"));
     mkdirSync(join(crewhaus, "proofs", "demo", id), { recursive: true });
     writeFileSync(join(crewhaus, "proofs", "demo", id, "turn-1.json"), `${MARKER}\n`);
   }
@@ -146,7 +149,7 @@ describe("summaries of several conversations", () => {
     return logs.filter((name) => name.startsWith("sess_")).sort();
   };
 
-  test("ask which used a profile once, and open each log once for that", () => {
+  test("ask which used a profile once, and open each log once for that and once for its own words", () => {
     const { crewhaus, sessions } = harness();
     const index = join(crewhaus, "sessions-index");
     const ids = Array.from({ length: 50 }, (_, n) => `sess_${n.toString(16).padStart(16, "0")}`);
@@ -161,11 +164,14 @@ describe("summaries of several conversations", () => {
         expect(summarizeSessionIntoIndex(id, log, index, now, { touched })).toBeDefined();
       }
     };
-    expect(opened(summarize)).toEqual(ids.map((id) => `${id}.jsonl`));
-    // Each by itself opens none again.
-    expect(opened(summarize)).toEqual([]);
+    const own = (id: string) => [`${id}.events.jsonl`, `${id}.jsonl`];
+    expect(opened(summarize)).toEqual(ids.flatMap((id) => [...own(id), `${id}.jsonl`]));
+    // Each by itself opens no other's.
+    expect(opened(summarize)).toEqual(ids.flatMap(own));
     const log = join(sessions, `${ids[0]}.jsonl`);
-    expect(opened(() => summarizeSessionIntoIndex(ids[0] as string, log, index))).toEqual([]);
+    expect(opened(() => summarizeSessionIntoIndex(ids[0] as string, log, index))).toEqual(
+      own(ids[0] as string),
+    );
   });
 
   test("are not written while which ones used a profile can't be told", () => {
@@ -190,6 +196,42 @@ describe("summaries of several conversations", () => {
     rmSync(people(crewhaus), { recursive: true });
     expect(summary(OTHER)).toBeDefined();
   });
+
+  test.each<[string, (trace: string, crewhaus: string) => void]>([
+    [
+      "a link",
+      (trace, crewhaus) => {
+        const away = join(crewhaus, "away.jsonl");
+        writeFileSync(away, text(plain));
+        rmSync(trace);
+        symlinkSync(away, trace);
+      },
+    ],
+    [
+      "one with a line whose kind can't be read",
+      (trace) => writeFileSync(trace, `${text(plain)}${MARKER}\n${text(plain)}`),
+    ],
+  ])(
+    "are not written beside a trace that is %s, where the harness holds people records",
+    (_, make) => {
+      const { crewhaus, sessions } = harness();
+      const index = join(crewhaus, "sessions-index");
+      const log = join(sessions, `${OTHER}.jsonl`);
+      writeFileSync(log, text(plain));
+      const trace = join(sessions, `${OTHER}.events.jsonl`);
+      const whole = readFileSync(trace, "utf8");
+      const summary = () => summarizeSessionIntoIndex(OTHER, log, index);
+      make(trace, crewhaus);
+      expect(summary()).toBeDefined();
+      mkdirSync(people(crewhaus), { recursive: true });
+      writeFileSync(join(people(crewhaus), "touched.jsonl"), row);
+      expect(summary()).toBeUndefined();
+      // The trace alone kept it out: with one that is read whole, it is summarized again.
+      rmSync(trace);
+      writeFileSync(trace, whole);
+      expect(summary()).toBeDefined();
+    },
+  );
 
   test("go by the logs in every folder of the state, and by the trace beside a log", () => {
     const { crewhaus, sessions } = harness();

@@ -2599,8 +2599,9 @@ export type RunChatLoopOptions = {
      * survives the run: the strong model plans once, the store re-renders it
      * as `<current_plan>` on every later call and on resume. Best-effort — a
      * store failure leaves the volatile `<guide>` block in place and warns.
+     * `from` is this conversation, which the store notes as the plan's writer.
      */
-    readonly savePlan?: (planText: string) => Promise<void>;
+    readonly savePlan?: (planText: string, from: { readonly sessionId: string }) => Promise<void>;
     /**
      * The continuity store's own files (`ContinuityStore.storeFiles()`): the
      * floor refuses any tool but the store's own a write to one, or beneath a
@@ -9417,7 +9418,7 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // seam is wired, and the `<current_plan>` tail re-renders from it.
     if (guide.every === "first_turn" && opts.continuity?.savePlan !== undefined) {
       try {
-        await opts.continuity.savePlan(text);
+        await opts.continuity.savePlan(text, { sessionId: runContext.sessionId });
         runState.set({ [PLAN_DIRTY_STATE_KEY]: true });
       } catch (err) {
         runContext.logger.warn("guide plan write to the continuity store failed", {

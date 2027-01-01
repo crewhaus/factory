@@ -738,6 +738,18 @@ describe("PermissionsSuggest", () => {
       }
     });
 
+    test("nor does one whose log or trace can't be read whole, where a profile was used", async () => {
+      conversations(tmp);
+      asked(tmp, PLAIN, "docs");
+      writeFileSync(path.join(tmp, SESSIONS, `${PLAIN}.events.jsonl`), '{"ts":');
+      const { ids, conversationsLeftOut } = await mined();
+      expect([ids, conversationsLeftOut]).toEqual([[], 3]);
+      for (const id of [USED, CHILD]) rmSync(path.join(tmp, SESSIONS, `${id}.jsonl`));
+      rmSync(path.join(tmp, PEOPLE), { recursive: true });
+      rmSync(path.join(tmp, SESSIONS, ".people"));
+      expect((await mined()).ids).toEqual([PLAIN]);
+    });
+
     test("nor does any other, when which ones they are can't be told", async () => {
       conversations(tmp);
       asked(tmp, PLAIN, "docs");

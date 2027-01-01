@@ -221,6 +221,9 @@ describe("an archived state directory holds no people record", () => {
       approvals: 4,
       ratings: 0,
       reviews: 0,
+      rules: 0,
+      questions: 0,
+      drafts: 0,
       damaged: ["older/talks/approvals.jsonl", "sessions/approvals.jsonl"],
     });
     for (const at of kept) expect(readFileSync(at, "utf8")).toBe(`${lines[1]}\n`);
@@ -708,6 +711,9 @@ describe("an archived state directory holds no people record", () => {
       "state/bot/goals.yaml",
       "state/bot/handoff.md",
       "state/bot/thredz-goals.json",
+      "state/bot/writers.jsonl",
+      `${session}/writers.jsonl`,
+      `${stamp}/state/bot/writers.jsonl`,
       "state/bot/plans/plan-0001-a.md",
       "trash/restored.jsonl",
       "memories/bot.jsonl",
@@ -983,6 +989,9 @@ describe("the lines about a conversation", () => {
       approvals: 1,
       ratings: 2,
       reviews: 1,
+      rules: 0,
+      questions: 0,
+      drafts: 0,
       damaged: [],
     });
     expect(readFileSync(join(stateDir, "feedback/web.jsonl")).equals(odd)).toBe(true);

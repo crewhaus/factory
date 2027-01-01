@@ -485,7 +485,9 @@ test("a conversation that used a person's profile is not read, and is counted", 
   };
   writeFileSync(trace, `${JSON.stringify(carried)}\n`);
   expect(load(`${JSON.stringify(row)}\n`)).toEqual([[], 3]);
-  rmSync(trace);
+  // One that can't be read whole may too.
+  writeFileSync(trace, '{"ts":');
+  expect(load(`${JSON.stringify(row)}\n`)).toEqual([[], 3]);
   expect(load("not a row\n")).toEqual([[], 3]);
   rmSync(people, { recursive: true });
   const log = join(root, SESSIONS_DIR, `${child}.jsonl`);

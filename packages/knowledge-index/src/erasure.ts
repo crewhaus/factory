@@ -43,10 +43,12 @@ import {
   rmdirSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { UNNAMED_SESSION, WRITERS_FILE } from "@crewhaus/continuity-store";
 import {
   type ContinuityErasure,
   purgeSessions,
   purgeTrashSnapshot,
+  purgeWrittenState,
   stateConversations,
   stateFromSessions,
   stateUnread,
@@ -66,6 +68,7 @@ import {
   ensureDigestKey,
   harnessLedger,
   isLeftBehind,
+  mayHaveLostRecords,
   storedLocalActor,
   writeNudgeMarker,
 } from "@crewhaus/control-records";
@@ -88,7 +91,12 @@ import {
 import { purge, purgeWhere } from "@crewhaus/memory-store/erasure";
 import { purgeSummaries, summariesHeld } from "@crewhaus/session-store/erasure";
 import { lstatEntry, openForReadSync, writeFileSafe } from "@crewhaus/tool-safety/fs";
-import { withoutEvidenceQuotes } from "@crewhaus/tool-work/work-items";
+import {
+  withoutEvidenceQuotes,
+  withoutReasonCode,
+  withoutTitleWords,
+  withoutWordsOf,
+} from "@crewhaus/tool-work/work-items";
 import {
   eraseVersions,
   renewIndex,
@@ -1341,16 +1349,26 @@ export async function factItemId(
 
 export type { TouchedAnswer };
 
+/** Which conversations leave a copy, and, where that is known, the runs that were theirs. */
+export type TouchedInCopy = TouchedAnswer & { readonly runs?: readonly string[] };
+
 /** What {@link leaveOutConversations} took out of a copy. */
 export type LeftOutCounts = {
   /** Facts, each with the whole of its correction chain. */
   readonly facts: number;
+  /** The reasons they gave for forgetting a fact; the fact stays forgotten. */
+  readonly forgetReasons: number;
   readonly wikiVersions: number;
-  /** Conversations' own working state, the requirements they asked for, and frozen proofs. */
+  /**
+   * Conversations' own working state, the files of a shared one that they wrote, the
+   * requirements they asked for, and frozen proofs.
+   */
   readonly workingMemory: number;
   /** Trash snapshots. */
   readonly trash: number;
   readonly evidenceQuotes: number;
+  /** The work items that lost words such a conversation wrote, by id, sorted. */
+  readonly workItems: readonly string[];
   /** Stores, and parts of one, that could not be read: each is left out whole. */
   readonly unread: number;
   /** Where those were, relative to the copy, sorted. */
@@ -1409,7 +1427,15 @@ type UnreadPart = "leave-out" | "refuse" | "look";
 
 /** One copy as it is filtered. */
 class StateCopy {
-  readonly counts = { facts: 0, wikiVersions: 0, workingMemory: 0, trash: 0, evidenceQuotes: 0 };
+  readonly counts = {
+    facts: 0,
+    forgetReasons: 0,
+    wikiVersions: 0,
+    workingMemory: 0,
+    trash: 0,
+    evidenceQuotes: 0,
+  };
+  readonly workItems = new Set<string>();
   readonly unread = new Set<string>();
   readonly read: HarnessRead;
   /** The conversations that go, when they could be told. */
@@ -1417,7 +1443,7 @@ class StateCopy {
 
   constructor(
     private readonly dir: string,
-    private readonly touched: TouchedAnswer,
+    private readonly touched: TouchedInCopy,
     private readonly unreadPart: UnreadPart,
   ) {
     // The copy is the whole of what is read: nothing in the folder around it is looked at.
@@ -1525,7 +1551,7 @@ class StateCopy {
       await this.state(root.base);
       await this.trash(root.base);
     }
-    this.quotes();
+    await this.work();
   }
 
   private async facts(root: SpecStore["root"]): Promise<void> {
@@ -1542,7 +1568,7 @@ class StateCopy {
       const file = relOf(rel, name);
       if (name === LEGACY_SHARED_FILE) {
         await this.store([file], async () => {
-          this.dropOtherLines(file, isFactLine);
+          this.factLines(file);
           return true;
         });
       }
@@ -1558,8 +1584,13 @@ class StateCopy {
         const store = createMemoryStore({ specName: spec, rootDir, now: () => new Date(0) });
         const facts = await loadSpecFacts({ root, rel, spec, store });
         const ids = new Set<string>();
-        for (const entry of [...facts.live.map((item) => item.entry), ...facts.archived]) {
-          if (!this.goes(entry.provenance?.sessionId)) continue;
+        const entries = [...facts.live.map((item) => item.entry), ...facts.archived];
+        const there = new Set(entries.map(({ id }) => id));
+        for (const entry of entries) {
+          const { sessionId, correctionOf } = entry.provenance ?? {};
+          // What a correction whose first wording is not here was made of can't be told.
+          const isLoose = correctionOf !== undefined && !there.has(correctionOf);
+          if (!isLoose && !this.goes(sessionId)) continue;
           for (const id of facts.chainOf.get(entry.id) ?? [entry.id]) ids.add(id);
         }
         if (this.writes && ids.size > 0) {
@@ -1572,33 +1603,70 @@ class StateCopy {
           relOf(rel, `${spec}.jsonl`),
           ...this.read.names(segments, "files").map((name) => relOf(segments, name)),
         ]) {
-          if (file.endsWith(".jsonl")) this.dropOtherLines(file, isFactLine);
+          if (file.endsWith(".jsonl")) this.factLines(file);
         }
         return true;
       });
     }
   }
 
+  /** Take the lines that are none out of a file of facts, and the reasons that go. */
+  private factLines(rel: string): void {
+    this.editLines(rel, isFactLine, (line) => this.withoutReason(line as object));
+  }
+
+  /**
+   * A line of a fact file without the reason a fact was forgotten for, when a conversation
+   * that goes gave it, or nobody is named for it: no conversation, person or command. That a
+   * conversation which goes forgot it is not said either.
+   */
+  private withoutReason(line: object): object {
+    const { line: archived } = line as { readonly line?: object };
+    if (archived !== undefined) {
+      const left = this.withoutReason(archived);
+      return left === archived ? line : { ...line, line: left };
+    }
+    if (!isMemoryTombstone(line)) return line;
+    const { reason, session, by, cmd } = line;
+    if (reason === undefined && session === undefined) return line;
+    const goes =
+      session !== undefined
+        ? session === UNNAMED_SESSION || this.goes(session)
+        : by === undefined && cmd === undefined;
+    if (!goes) return line;
+    if (reason !== undefined) this.counts.forgetReasons += 1;
+    const { reason: _reason, session: _session, ...rest } = line;
+    return rest;
+  }
+
   /**
    * Take the lines out of a record file that are not `own`, the kinds its writer has: a torn
-   * one, or another writer's, says no conversation.
+   * one, or another writer's, says no conversation. `edit` is asked of each that stays.
    */
-  private dropOtherLines(rel: string, own: (line: unknown) => boolean): void {
+  private editLines(
+    rel: string,
+    own: (line: unknown) => boolean,
+    edit: (line: unknown) => unknown = (line) => line,
+  ): void {
     if (this.read.sourceMark(rel) === "-") return;
     const text = this.read.text(rel, "facts");
     if (text === undefined) throw new Error(`${rel} could not be read`);
     const lines = text.split("\n");
-    const kept = lines.filter((line) => {
-      if (line.trim() === "") return true;
+    const kept = lines.flatMap((line) => {
+      if (line.trim() === "") return [line];
+      let value: unknown;
       try {
-        return own(JSON.parse(line));
+        value = JSON.parse(line);
       } catch {
-        return false;
+        return [];
       }
+      if (!own(value)) return [];
+      const left = edit(value);
+      return [left === value ? line : JSON.stringify(left)];
     });
-    if (kept.length === lines.length) return;
-    this.notRead(rel);
-    if (this.writes) this.write(rel, kept.join("\n"));
+    if (kept.length < lines.length) this.notRead(rel);
+    const next = kept.join("\n");
+    if (this.writes && next !== text) this.write(rel, next);
   }
 
   private write(rel: string, text: string): void {
@@ -1658,18 +1726,34 @@ class StateCopy {
     for (const { rel, rootDir, name } of this.places(base, "state")) {
       await this.store([rel], async () => {
         const at = { rootDir, specName: name };
-        const { sessions, unread } = stateConversations(at);
+        const { sessions, unread, isUnrecorded } = stateConversations(at);
+        if (isUnrecorded && mayHaveLostRecords(this.touched)) return false;
         const from = this.touched.undetermined ? sessions : this.named;
         if (unread > 0 || passedOver(this.read, rel) > 0 || stateUnread(at, from) > 0) return false;
-        const own = relOf(rel, "sessions");
-        for (const scope of [rel, ...this.read.names(own, "dirs").map((id) => relOf(own, id))]) {
-          this.unlock(join(this.dir, scope));
-        }
+        for (const each of this.scopesOf(rel)) this.unlock(join(this.dir, each));
         const scope = { store: "continuity" as const, root: rootDir, spec: name, targets: from };
         if (!this.writes) return true;
-        this.counts.workingMemory += sumOf(await purgeSessions(at, from, this.grantFor(scope)));
+        const grant = this.grantFor(scope);
+        // A file whose writer nobody can name goes with theirs.
+        const written = await purgeWrittenState(at, from, grant, { unnamed: true });
+        this.counts.workingMemory += written + sumOf(await purgeSessions(at, from, grant));
+        this.forgetWriters(rel);
         return true;
       });
+    }
+  }
+
+  /** The scopes of the spec whose working state is at `rel`: its own, and each conversation's. */
+  private scopesOf(rel: string): readonly string[] {
+    const own = relOf(rel, "sessions");
+    return [rel, ...this.read.names(own, "dirs").map((id) => relOf(own, id))];
+  }
+
+  /** Take out who wrote what is left of it: that goes like the people records of a copy. */
+  private forgetWriters(rel: string): void {
+    for (const scope of this.scopesOf(rel)) {
+      const record = relOf(scope, WRITERS_FILE);
+      if (this.at(record) !== undefined) rmSync(join(this.dir, record));
     }
   }
 
@@ -1684,54 +1768,116 @@ class StateCopy {
     }
     await this.store([rel], async () => {
       this.unlock(join(this.dir, rel));
-      const { stamps, unread } = trashHolding(root, this.named, isLeftBehind);
+      const { stamps, unread } = trashHolding(root, [...this.named, UNNAMED_SESSION], isLeftBehind);
       if (unread > 0) return false;
-      this.dropOtherLines(relOf(rel, "restored.jsonl"), isRestoredLine);
+      this.editLines(relOf(rel, "restored.jsonl"), isRestoredLine);
       if (!this.writes) return true;
       const scope = { store: "trash" as const, root, targets: stamps };
       for (const stamp of stamps) await purgeTrashSnapshot(root, stamp, this.grantFor(scope));
       this.counts.trash += stamps.length;
+      for (const stamp of this.read.names(rel, "dirs")) {
+        const specs = relOf(rel, stamp, "state");
+        for (const spec of this.read.names(specs, "dirs")) this.forgetWriters(relOf(specs, spec));
+      }
       return true;
     });
   }
 
-  /** The words a work item's evidence quotes from these conversations. */
-  private quotes(): void {
-    const items = relOf("run", "control", "work", "items");
-    for (const folder of [relOf("run"), relOf("run", "control"), dirname(items), items]) {
+  /** The words of work items that these conversations wrote, or that are quoted from them. */
+  private async work(): Promise<void> {
+    const work = relOf("run", "control", "work");
+    for (const folder of [relOf("run"), relOf("run", "control"), work]) {
       // Through a link nothing is a file of this copy.
       if (this.at(folder)?.isDirectory() !== true) return;
     }
-    if (!this.isOpen(items)) return;
+    const titles = this.items(relOf(work, "items"));
+    // A branch may have words of its item's title, and how a run closed an item is its own word.
+    for (const records of ["workspaces", "publish"].map((name) => relOf(work, name))) {
+      if (this.isOpen(records)) {
+        await this.ledger(records, (line) => withoutTitleWords(line, (wi) => titles.has(wi)));
+      }
+    }
+    await this.ledger(work, (line) => {
+      const left = withoutReasonCode(line, (run) => this.runGoes(run));
+      const { id } = line as { readonly id?: unknown };
+      if (left !== line && typeof id === "string") this.workItems.add(id);
+      return left;
+    });
+  }
+
+  /**
+   * Whether what `run` said goes: it is one of a conversation that goes, the line names no run,
+   * or which runs are theirs was not said. A run that is named and that no record places with
+   * them counts as another conversation's, and what it said stays.
+   */
+  private runGoes(run: string | undefined): boolean {
+    const { undetermined, runs } = this.touched;
+    return undetermined || run === undefined || runs === undefined || runs.includes(run);
+  }
+
+  /** Every line of the record segments right in `folder`, through `edit`. */
+  private async ledger(folder: string, edit: (line: object) => object): Promise<void> {
+    for (const name of this.read.names(folder, "files")) {
+      if (!/^\d{6}\.jsonl$/.test(name)) continue;
+      const rel = relOf(folder, name);
+      const isRecord = (line: unknown) =>
+        typeof line === "object" && line !== null && !Array.isArray(line);
+      await this.store([rel], async () => {
+        this.editLines(rel, isRecord, (line) => edit(line as object));
+        return true;
+      });
+    }
+  }
+
+  /** Each revision of each item; answers the items whose title stays in all of them. */
+  private items(items: string): ReadonlySet<string> {
+    const titles = new Set<string>();
+    if (!this.isOpen(items)) return titles;
     for (const wi of this.read.names(items, "dirs")) {
       const item = relOf(items, wi);
       if (!this.isOpen(item)) continue;
       this.unlock(join(this.dir, item));
-      for (const name of this.read.names(item, "files").filter((each) => !isLeftBehind(each))) {
+      const names = this.read.names(item, "files").filter((each) => !isLeftBehind(each));
+      // With no revision here, as where a copy was asked to leave them out, it can't be told.
+      let keepsTitle = names.length > 0;
+      for (const name of names) {
         const rel = relOf(item, name);
         // Each revision has its number for a name; another file is none.
         const revision = /^\d+\.json$/.test(name) ? this.read.json(rel) : undefined;
         if (revision === undefined) {
+          keepsTitle = false;
           this.drop(rel);
           continue;
         }
-        const left = withoutEvidenceQuotes(revision, (session) => this.goes(session));
-        if (left.removed === 0) continue;
+        const own = withoutWordsOf(
+          revision,
+          (session) => session === UNNAMED_SESSION || this.goes(session),
+        );
+        keepsTitle &&= own.revision["title"] === revision["title"];
+        const left = withoutEvidenceQuotes(own.revision, (session) => this.goes(session));
+        if (!own.removed && left.removed === 0) continue;
         if (this.writes) this.write(rel, `${JSON.stringify(left.revision)}\n`);
+        if (own.removed) this.workItems.add(wi);
         this.counts.evidenceQuotes += left.removed;
       }
+      if (keepsTitle) titles.add(wi);
     }
+    return titles;
   }
 }
 
 /**
  * Take what conversations that used a person's profile saved out of a state directory that is
  * a copy: the facts captured in them, each with its whole correction chain, live and archived;
- * the wiki versions they wrote, an article rolling back to its newest version left; their
- * working state; the trash snapshots that hold any of it; and the words a work item's evidence
- * quotes from them. In the harness's own stores and in each customer's. When which ones used a
- * profile can't be told (`undetermined`), everything in those stores that names a conversation
- * goes, and the whole trash. A store that can't be read whole goes whole, counted in `unread`
+ * the reasons they gave for forgetting one; the wiki versions they wrote, an article rolling
+ * back to its newest version left; their working state, and each file of a shared one that
+ * they wrote; the trash snapshots that hold any of it; and the words of a work item that they
+ * wrote or that its evidence quotes from them, with what a branch's name has of its title.
+ * What a run wrote without saying which conversation it was goes too, and so does the record
+ * of who wrote the working state. In the harness's own stores and in each customer's. When
+ * which ones used a profile can't be told (`undetermined`), everything in those stores that names a conversation
+ * goes, the whole trash, and a spec's working state with a shared focus, plan or goals that
+ * nobody is on record for, which counts as one that can't be read. A store that can't be read whole goes whole, counted in `unread`
  * and named in `unreadPlaces`. With `unreadPart: "refuse"`, for a copy that is the only one
  * left, it throws instead, before it takes anything. What such conversations left
  * in files of their own is `@crewhaus/harness-lifecycle`'s `peopleArtifactsIn` to name.
@@ -1747,7 +1893,7 @@ class StateCopy {
  */
 export async function leaveOutConversations(
   stateCopy: string,
-  touched: TouchedAnswer,
+  touched: TouchedInCopy,
   options: { readonly unreadPart?: "leave-out" | "refuse" } = {},
 ): Promise<LeftOutCounts> {
   if (options.unreadPart === "refuse") {
@@ -1767,14 +1913,14 @@ export async function leaveOutConversations(
  */
 export async function unreadForConversations(
   stateDir: string,
-  touched: TouchedAnswer,
+  touched: TouchedInCopy,
 ): Promise<readonly string[]> {
   return (await filterCopy(stateDir, touched, "look")).unreadPlaces;
 }
 
 async function filterCopy(
   stateDir: string,
-  touched: TouchedAnswer,
+  touched: TouchedInCopy,
   unreadPart: UnreadPart,
 ): Promise<LeftOutCounts> {
   const dir = resolve(stateDir);
@@ -1784,5 +1930,6 @@ async function filterCopy(
   const copy = new StateCopy(dir, touched, unreadPart);
   if (touched.undetermined || touched.sessions.size > 0) await copy.filter();
   const unreadPlaces = [...copy.unread].sort();
-  return { ...copy.counts, unread: unreadPlaces.length, unreadPlaces };
+  const workItems = [...copy.workItems].sort();
+  return { ...copy.counts, workItems, unread: unreadPlaces.length, unreadPlaces };
 }

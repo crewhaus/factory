@@ -32,7 +32,7 @@ import { DEFAULT_SKILLS, renderSkill } from "@crewhaus/default-skills";
 import type { DreamModelPhase } from "@crewhaus/dream-engine";
 import type { LoadedSkill } from "@crewhaus/skills-registry";
 import { buildTool } from "@crewhaus/tool-builder";
-import type { RegisteredTool } from "@crewhaus/tool-catalog";
+import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import type { KnowledgeGap } from "@crewhaus/tool-wiki";
 import { z } from "zod";
 import { uncheckedRungText } from "./line-parts";
@@ -340,8 +340,8 @@ export type CreateExamToolOptions = {
   /** The gap sink exam failures auto-log through (the same routing
    *  `log_knowledge_gap` uses: plan-store `[gap]` goals locally, Thredz
    *  tasks on the hosted backend). Absent → the report tells the model to
-   *  log the gaps itself with `log_knowledge_gap`. */
-  readonly logGap?: (gap: KnowledgeGap) => string | Promise<string>;
+   *  log the gaps itself with `log_knowledge_gap`. `ctx` is the call's. */
+  readonly logGap?: (gap: KnowledgeGap, ctx?: ToolExecuteContext) => string | Promise<string>;
 };
 
 /**
@@ -367,7 +367,7 @@ export function createExamTool(opts: CreateExamToolOptions): RegisteredTool {
     concurrencySafe: false,
     readOnly: false,
     destructive: true,
-    execute: async () => {
+    execute: async (_input, ctx) => {
       const datasetPath = isAbsolute(exam.dataset) ? exam.dataset : join(opts.cwd, exam.dataset);
       const gradersPath = isAbsolute(exam.graders) ? exam.graders : join(opts.cwd, exam.graders);
       let report: ExamReport;
@@ -385,12 +385,15 @@ export function createExamTool(opts: CreateExamToolOptions): RegisteredTool {
       if (opts.logGap !== undefined) {
         for (const failure of failures) {
           try {
-            await opts.logGap({
-              topic: `exam failure ${failure.sampleId}: ${truncate(failure.input, 160)}`,
-              detail: failure.rationale ?? failure.error ?? "failed the competency exam",
-              tags: ["exam"],
-              priority: "high",
-            });
+            await opts.logGap(
+              {
+                topic: `exam failure ${failure.sampleId}: ${truncate(failure.input, 160)}`,
+                detail: failure.rationale ?? failure.error ?? "failed the competency exam",
+                tags: ["exam"],
+                priority: "high",
+              },
+              ctx,
+            );
             gapsLogged += 1;
           } catch (err) {
             // The sink's message is server-shaped and unbounded (a Thredz

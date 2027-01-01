@@ -14,7 +14,6 @@
   "dependencies": {
     "@crewhaus/control-records": "workspace:*",
     "@crewhaus/errors": "workspace:*",
-    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",
     "@crewhaus/tool-catalog": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",

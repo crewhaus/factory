@@ -27,8 +27,7 @@
  */
 import { closeSync, existsSync, readSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { touchedInHarness } from "@crewhaus/control-records";
-import { saysPeopleUse } from "@crewhaus/event-log";
+import { ownFilesLeaveOut, peopleHeldInHarness, touchedInHarness } from "@crewhaus/control-records";
 import { openForReadFd, resolveContained } from "@crewhaus/tool-safety/fs";
 import { LOG_MAX_BYTES } from "@crewhaus/tool-safety/regular-file";
 import {
@@ -191,20 +190,23 @@ export type OwnConversation =
 
 /**
  * What the files of conversation `id` say of it: its log, which a reader that learns goes by,
- * and the trace beside it. When either says that a person's profile was used, nothing is
- * learned from both. A trace that is not there, or can't be read, says nothing.
+ * and the trace beside it. When either may say that a person's profile was used, nothing is
+ * learned from both. One that can't be read whole may where the harness holds people records,
+ * as `held` answers.
  *
  * First consumers: {@link collectFeedbackFromDisk} and the learning verbs.
  */
 export function readOwnConversation(
   own: ReturnType<typeof sessionFolderOf>,
   id: string,
+  held: () => boolean,
 ): OwnConversation {
-  const file = (ending: string) => readOwnFile(own.folder, join(own.within, `${id}${ending}`));
-  const log = file(".jsonl");
+  // Read before it is asked about: what is learned is then no newer than the answer.
+  const log = readOwnFile(own.folder, join(own.within, `${id}.jsonl`));
   if (!log.ok && !log.absent) return { says: "unread" };
-  const trace = file(".events.jsonl");
-  if ([log, trace].some((read) => read.ok && saysPeopleUse(read.text))) return { says: "used" };
+  if (ownFilesLeaveOut(own.folder, join(own.within, id), held) !== undefined) {
+    return { says: "used" };
+  }
   return log.ok ? { says: "plain", log: log.text } : { says: "absent" };
 }
 
@@ -269,6 +271,7 @@ export function collectFeedbackFromDisk(
   // The conversations that used a person's profile, by the harness's people records and by
   // the logs of every folder that is read here, or that its state holds.
   const people = touchedInHarness(rootDir, sessionsDirs);
+  const held = () => peopleHeldInHarness(rootDir, sessionsDirs);
   /** Conversations nothing is learned from: those, and each whose log could not be read. */
   const leftOut = new Set(people.sessions);
   for (const sessionsDir of sessionsDirs) {
@@ -283,7 +286,7 @@ export function collectFeedbackFromDisk(
       // One session id can only have one transcript; a duplicate across roots
       // would double every turn (and therefore every distilled sample).
       if (!SESSION_ID_REGEX.test(id) || seenSessions.has(id)) continue;
-      const read = readOwnConversation(own, id);
+      const read = readOwnConversation(own, id, held);
       // One evicted between listing and read is not there — skip, never abort.
       if (read.says === "absent") continue;
       if (read.says === "unread") {

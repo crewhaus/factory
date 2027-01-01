@@ -697,6 +697,28 @@ describe("crewhaus state restore --merge feedback", () => {
 // ---------------------------------------------------------------------------
 
 describe("crewhaus state restore --merge all", () => {
+  test("says, as --merge feedback does, when it can't be told any more who used a profile", async () => {
+    const harness = join(tmp, "src");
+    seedHarness(harness);
+    const state = join(harness, ".crewhaus");
+    // The mark of a harness that used profiles, without the record of who did.
+    writeFileSync(join(state, "sessions", ".people"), "");
+    mkdirSync(join(state, "feedback"));
+    writeFileSync(join(state, "feedback", "web.jsonl"), `${JSON.stringify(record())}\n`);
+    const out = join(tmp, "b.tar.gz");
+    const includePeople = { record: async () => true };
+    await createStateBackup({ stateDir: state, outFile: out, crewhausVersion: "t", includePeople });
+    for (const merge of ["feedback", "all"]) {
+      const dest = join(tmp, merge);
+      mkdirSync(dest);
+      const result = await runCli(["state", "restore", out, "--merge", merge], dest);
+      expect([merge, result.exitCode]).toEqual([merge, 0]);
+      expect(result.stderr).toContain(
+        "[state] warning: this archive can't say for certain which conversations used",
+      );
+    }
+  }, 90_000);
+
   test("copies only files absent locally and reports skips", async () => {
     const harness = join(tmp, "src");
     seedHarness(harness);

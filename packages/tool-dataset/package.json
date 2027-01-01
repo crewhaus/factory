@@ -17,7 +17,6 @@
     "@crewhaus/dataset-registry": "workspace:*",
     "@crewhaus/errors": "workspace:*",
     "@crewhaus/eval-dataset": "workspace:*",
-    "@crewhaus/event-log": "workspace:*",
     "@crewhaus/tool-builder": "workspace:*",
     "@crewhaus/tool-catalog": "workspace:*",
     "@crewhaus/tool-safety": "workspace:*",

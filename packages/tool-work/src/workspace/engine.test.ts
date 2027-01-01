@@ -111,6 +111,30 @@ describe("opening a workspace", () => {
   );
 
   test(
+    "a title a run wrote any of gives its branch no word",
+    async () => {
+      const b = await fresh();
+      const store = openWorkStore(b.dir);
+      const proposed = await store.propose(
+        { title: "Help Morgan", kind: "fix", basis: "speculative" },
+        { ...HARNESS, session: "sess_00000000000000a1" },
+      );
+      if (!proposed.ok) throw new Error(proposed.message);
+      const { id: wi } = proposed.item;
+      // A person's edit leaves the run among those who wrote it.
+      await store.update(wi, { expect: 1, title: "Help Morgan today" }, PERSON);
+      await store.transition(wi, "open", {}, PERSON);
+      const engine = b.engine();
+      const answer = await engine.open(wi, { actor: HARNESS });
+      const short = wi.slice(3, 13).toLowerCase();
+      expect(answer).toMatchObject({ ok: true, branch: `crewhaus/${short}` });
+      expect(readWorkspaces(b.dir).get(wi)?.branch).toBe(`crewhaus/${short}`);
+      expect(await engine.open(wi, { actor: HARNESS })).toMatchObject({ ok: true, reused: true });
+    },
+    SLOW,
+  );
+
+  test(
     "an item nobody accepted, and a closed one, are refused and nothing is fetched",
     async () => {
       const b = await fresh();

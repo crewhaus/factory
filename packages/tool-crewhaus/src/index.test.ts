@@ -1545,6 +1545,16 @@ describe("session tools", () => {
     }
     // A cost is a number: all three are in the total.
     expect(await callJson(costSummarize, {})).toMatchObject({ totals: { costUsdMicros: 15 } });
+    // One that can't be read whole, and one whose name is no conversation's, say so.
+    write(`.crewhaus/sessions/${plain}.events.jsonl`, '{"ts":');
+    write(".crewhaus/sessions/older.jsonl", said("about the shop"));
+    for (const tool of [sessionSummarize, traceQuery]) {
+      expect(await callJson(tool, {})).toMatchObject({ conversationsLeftOut: 4 });
+      expect(await call(tool, { sessionId: plain })).toContain("can't be read whole");
+      expect(await call(tool, { sessionId: "older" })).toContain("whose log this is can't be told");
+    }
+    rmSync(path.join(tmp, ".crewhaus", "sessions", "older.jsonl"));
+    rmSync(path.join(tmp, ".crewhaus", "sessions", `${plain}.events.jsonl`));
     rmSync(path.join(tmp, records));
     for (const tool of [sessionSummarize, traceQuery]) {
       expect(await callJson(tool, {})).toMatchObject({ conversationsLeftOut: 3 });
@@ -1555,8 +1565,9 @@ describe("session tools", () => {
     rmSync(path.join(tmp, ".crewhaus", "run"), { recursive: true });
     rmSync(path.join(tmp, ".crewhaus", "sessions", ".people"));
     write(`.crewhaus/sessions/${child}.events.jsonl`, '{"kind":"people_context","items":1}\n');
-    expect(await callJson(sessionSummarize, {})).toMatchObject({
-      files: 2,
+    write(`.crewhaus/sessions/${plain}.events.jsonl`, '{"ts":');
+    expect(await callJson(sessionSummarize, { maxEvents: 5000 })).toMatchObject({
+      files: 3,
       conversationsLeftOut: 1,
     });
   });

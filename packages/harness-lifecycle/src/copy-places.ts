@@ -1,8 +1,8 @@
 /**
  * What a copy of a state directory may keep once a conversation in it used a person's profile,
- * or that can't be told: a place whose files go through a filter, and a place known to hold no
- * word of a conversation. In a filtered place that holds file by file, at any depth. Any other
- * place, one nobody thought of among them, is on neither list and is left out whole and named.
+ * or that can't be told: a place whose files go through a filter, and a place that is kept
+ * whole: places a person, a verb or Home writes. In a filtered place that is decided file by
+ * file, at any depth. Any other place, one nobody thought of among them, is on neither list and is left out whole and named.
  * A lock and what a system leaves beside a store's files or the session logs are left out too,
  * and not named: a copy needs none. A place that is kept whole keeps its own. The copies that
  * rehearsals run in are on neither list either: no copy keeps any of them, so nothing there is
@@ -50,7 +50,8 @@ const FILTERED: Readonly<Record<Level, readonly string[]>> = {
   // What was printed while conversations ran, and what rehearsals showed: whole.
   run: ["logs", "rehearsals"],
   control: ["inputs", "people"],
-  work: ["items"],
+  // An item's words, and its branch's name, which may have some of its title.
+  work: ["items", "workspaces", "publish"],
 };
 
 const PLACE_OF: Readonly<Record<Level, string>> = {
@@ -73,21 +74,28 @@ export const COPY_FILTERED_PLACES: readonly string[] = [
   "tenants",
 ];
 
-/** The places that hold no word of a conversation, by the folder they are in, each with why. */
+/**
+ * The places that are kept whole, but for what a filter takes out by the line, by the folder
+ * they are in: a person, a verb, Home or the harness itself writes there. Each with what is in
+ * it.
+ */
 const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
   state: {
-    "settings.json": "settings",
-    "settings.local.json": "settings",
+    // A rule made from a conversation's call names that call: `./copy-calls` takes those out.
+    "settings.json": "settings, and calls a person allowed",
+    "settings.local.json": "settings a person writes",
     "hooks.json": "settings",
     "retention.json": "settings",
     "knowledge.json": "settings",
     "pii-policy.json": "settings",
     "environments.json": "settings",
     "deployments.json": "settings",
-    approvals: "who released which version",
+    approvals: "who released which version, and what they said of it",
     "identity.json": "the harness's own id",
     "harness.json": "the harness's own id",
     "meta.json": "version numbers",
+    // A tool of such a conversation pins no spec (`callerLeftOut`), nor does it write below
+    // `routing` and `experiments`.
     specs: "specs a person or a verb registered",
     prompts: "prompts a person or a verb wrote",
     graders: "graders",
@@ -104,10 +112,10 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     "scope-audit": "tool scopes",
     "security-corpus": "work of a learning verb",
     metrics: "numbers of each session",
-    routing: "numbers of each model",
+    routing: "numbers of each model, and why a person froze the choice",
     experiments: "which arm a session had, and numbers",
     "prompt-cache": "times",
-    dream: "times and counts",
+    dream: "times, counts and ids of tool calls",
     "imessage-cursor.json": "a position",
     "dedup.sqlite": "ids of deliveries",
     "dedup.sqlite-wal": "ids of deliveries",
@@ -116,7 +124,7 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     // destroys (`@crewhaus/audit-log`).
     audit: "decisions, with such a conversation's reasons sealed",
     compliance: "evidence taken from the audit log",
-    advisor: "what a person decided about advice, and counts",
+    advisor: "what a person decided about advice, in their own words",
     // Work of the learning verbs, which leave these conversations out.
     advice: "work of a learning verb",
     datasets: "samples a person gave, or of verbs and tools that leave these conversations out",
@@ -143,7 +151,8 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     "daemon.json": "the daemon's process",
     "supervision.json": "restarts",
     "hooks.json": "settings",
-    "runs.jsonl": "what was started, and when",
+    // A question one was started with is a conversation's: `./copy-calls` takes it out.
+    "runs.jsonl": "what was started, how and when",
     "pruned.jsonl": "ids and times",
     "dedup.sqlite": "ids of deliveries",
     "dedup.sqlite-wal": "ids of deliveries",
@@ -151,14 +160,17 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     artifacts: "builds, each as a compile made it",
     stage: "a build that a compile is making",
     knowledge: "ids, digests and counts",
-    spec: "which surfaces a spec opens",
+    // A draft that a run left goes (`./copy-calls`): it doesn't say which conversation it was.
+    spec: "a spec's revisions, which surfaces it opens, and a person's drafts of it",
   },
   control: {
     runs: "the run ledger: ids, states and times",
-    commands: "receipts: ids and codes",
-    decisions: "ids and codes",
-    attention: "ids and codes",
-    claims: "ids",
+    commands: "receipts: ids, digests and states, never an argument",
+    // A request for a standing rule names the call it was made from, and so do the rule and the
+    // claims that repeat either: `./copy-calls` takes out those of such a conversation.
+    decisions: "ids and codes, and calls a person was asked to allow",
+    attention: "ids, closed codes and times",
+    claims: "ids, codes and the rows they decided",
     keys: "keys",
     leases: "a process and a time",
     budget: "numbers",
@@ -170,22 +182,21 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     "rehearsals.jsonl": "ids, digests, codes and numbers",
     "harness.json": "the harness's own id",
     "id-map.jsonl": "ids",
-    "standing-rules.jsonl": "rules a person allowed",
-    "delegations.jsonl": "rules a person allowed",
-    "delegation-log": "ids and codes",
+    "standing-rules.jsonl": "calls a person allowed",
+    "delegations.jsonl": "terms an owner agreed to: names, counts and flags",
+    "delegation-log": "ids, codes and what a gate answered",
     "agreement-revisions.jsonl": "ids and versions",
     "connections.json": "names of connections",
     "link-requests.jsonl": "ids",
     "changes.jsonl": "ids and states of proposed changes",
     "review.jsonl": "ids",
-    quality: "criteria a person set",
+    quality: "ids, digests and times of criteria",
   },
   work: {
     "bindings.json": "repositories",
     "outcomes-cache.json": "ids and codes",
     outcomes: "ids and codes",
-    publish: "ids and codes",
-    workspaces: "ids and codes",
+    "watermark.json": "a number",
   },
 };
 
@@ -202,7 +213,7 @@ const SPEC = /^(?!\.+$)[a-zA-Z0-9_\-.]+$/;
 const SLUG = "[a-z0-9][a-z0-9-]{0,127}";
 
 /** One scope of working state: a spec's own files, or one conversation's. */
-const SCOPE_FILES = /^(?:focus\.md|goals\.yaml|handoff\.md|thredz-goals\.json)$/;
+const SCOPE_FILES = /^(?:focus\.md|goals\.yaml|handoff\.md|thredz-goals\.json|writers\.jsonl)$/;
 const PLANS = [/^plans$/, { files: /^plan-\d{4}-.*\.md$/ }] as const;
 const WORKING_STATE: Reach = {
   folders: [
@@ -263,12 +274,17 @@ const REACHED: Readonly<Record<string, Reach>> = {
   review: { files: /\.jsonl$/ },
   // Each revision of an item, by its number.
   items: { folders: [[/./, { files: /^\d+\.json$/ }]] },
+  workspaces: { files: /^(?:\d{6}\.jsonl|watermark\.json)$/ },
+  publish: { files: /^(?:\d{6}\.jsonl|watermark\.json)$/ },
 };
 
-/** One segment of a ledger, which holds ids and codes where it is a file of a level. */
+/**
+ * One segment of a ledger. Where it is a file of a level it is the work log's: ids and codes,
+ * and the one code a run words itself goes through the filter.
+ */
 const SEGMENT = /^\d{6}\.jsonl$/;
 
-/** Whether `name` in a folder of this level is known to hold no word of a conversation. */
+/** Whether `name` in a folder of this level is a place that is kept whole. */
 function isWordless(level: Level, name: string): boolean {
   const known = WORDLESS[level];
   return (
@@ -341,7 +357,7 @@ export type OutOfPlace = {
 
 /**
  * The places of a state directory that are on neither list: nothing here filters
- * them, and nothing says that they hold no word of a conversation. In a filtered place each
+ * them, and they are none that is kept whole. In a filtered place each
  * file the filter does not read is one, and a folder with nothing it reads is one whole.
  *
  * A link counts as what it leads to. In the place of something that is filtered it has to lead
@@ -353,7 +369,7 @@ export function outOfPlaceIn(stateDir: string, folders: readonly string[]): OutO
   const out = new Set<string>();
   const leftBehind: string[] = [];
   const own = new Set(folders);
-  /** Decide a link that is not in the place of something known to hold no word. */
+  /** Decide a link that is not in the place of something that is kept whole. */
   const judgeLink = (rel: string): void => {
     const target = targetOf(stateDir, rel);
     const here = listedAs(rel, own);

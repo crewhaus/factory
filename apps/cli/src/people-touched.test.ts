@@ -201,7 +201,7 @@ describe("withoutTouched", () => {
     expect(cli).not.toContain("readFeedbackDir(");
     const watchme = readFileSync(join(import.meta.dir, "watchme-report.ts"), "utf8");
     expect(watchme.split("deps.touched()").length - 1).toBe(1);
-    expect(watchme).toContain("if (saysPeopleUse(read.text) || (sibling.ok &&");
+    expect(watchme).toContain("if (ownFilesLeaveOut(opts.crewhausDir, own, held) !== undefined");
   });
 
   test("a function that knows where the logs are and opens files itself is one of these", () => {

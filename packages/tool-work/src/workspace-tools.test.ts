@@ -179,6 +179,9 @@ describe("a delivery through the tools", () => {
         verdict: { checks: "skipped", acceptance: "pass" },
       });
       expect(judge.asked[0]?.input).toContain(MARKER);
+      // The delivery is noted as this conversation's.
+      const item = openWorkStore(b.dir).get(wi);
+      expect(item).toMatchObject({ revision: { delivered: [{ writtenIn: [rc.sessionId] }] } });
       for (const tool of [tools.workspaceOpen, tools.workspaceCheck, tools.workspacePublish]) {
         said.push(tool.description, JSON.stringify(tool.inputSchema));
       }

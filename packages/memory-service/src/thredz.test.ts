@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSy
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { writersOf } from "@crewhaus/continuity-store";
 import { McpHost } from "@crewhaus/mcp-host";
 import { ToolCatalog } from "@crewhaus/tool-catalog";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
@@ -316,6 +317,27 @@ describe("offline / boot-failure degrade (§4.4)", () => {
 // ---------------------------------------------------------------------------
 
 describe("goal mirror — spec scope only, local write authoritative", () => {
+  test("the store under the mirror notes the conversation of the call", async () => {
+    const { client } = fakeClient({
+      goal_write: () => ({ content: '{"_id":"tz-goal-1"}', isError: false }),
+      goal_update: () => ({ content: '{"_id":"tz-goal-1"}', isError: false }),
+    });
+    const { deps: d } = deps({ thredz: { client } });
+    const wired = wireContinuity(
+      { specName: "mirror-writers", continuity: {}, thredz: { goals: true } },
+      d,
+    );
+    const dir = wired?.store.dir() ?? "";
+    const call = (name: string, input: object, session: string) =>
+      wired?.tools
+        .find((tool) => tool.name === name)
+        ?.execute(input, { bridge: { runContext: { sessionId: session } } } as never);
+    await call("GoalWrite", { title: "ship" }, "sess_00000000000000a1");
+    expect(writersOf(dir, "goals")).toEqual(["sess_00000000000000a1"]);
+    await call("GoalUpdate", { goalId: "goal-0001", title: "ship it" }, "sess_00000000000000b2");
+    expect(writersOf(dir, "goals")).toEqual(["sess_00000000000000a1", "sess_00000000000000b2"]);
+  });
+
   test("happy path: writeGoal mirrors goal_write (idempotency key, redacted title), updateGoal mirrors goal_update via the id map", async () => {
     const { client, calls } = fakeClient({
       goal_write: () => ({ content: '{"_id":"tz-goal-1","title":"ship"}', isError: false }),
@@ -892,6 +914,7 @@ describe("goal mirror × require rechecks frozen proofs", () => {
         "handoff.md",
         "sessions",
         "thredz-goals.json",
+        "writers.jsonl",
         ".lock",
       ].map((n) => join(spec, n)),
     );

@@ -174,8 +174,9 @@ export type CreateWikiToolsOptions = {
    */
   readonly requireSources?: boolean;
   /** Gap sink — the composition root wires this to the plan store. Absent →
-   *  the standalone wiki fallback under the `gaps/` tag. */
-  readonly logGap?: (gap: KnowledgeGap) => string | Promise<string>;
+   *  the standalone wiki fallback under the `gaps/` tag. `ctx` is the call's,
+   *  so the sink can note which conversation logged the gap. */
+  readonly logGap?: (gap: KnowledgeGap, ctx?: ToolExecuteContext) => string | Promise<string>;
   /** Event-log append seam — see `AppendWikiEvent`. */
   readonly appendEvent?: AppendWikiEvent;
   readonly now?: () => Date;
@@ -1094,7 +1095,7 @@ export function createWikiTools(opts: CreateWikiToolsOptions): WikiToolBundle {
         priority: input.priority ?? "medium",
       };
       if (opts.logGap !== undefined) {
-        return await opts.logGap(gap);
+        return await opts.logGap(gap, ctx);
       }
       // Standalone fallback: the gap lives in the wiki itself under the
       // reserved `gaps/` tag so wiki_list can drive the next STUDY pass.

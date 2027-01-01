@@ -25,6 +25,7 @@ import {
   type WorkEvidence,
   type WorkKind,
 } from "@crewhaus/control-contract";
+import { WORK_TEXT_FIELDS, type WorkTextField, isWrittenIn } from "./records";
 
 export type AssessmentRefusal = {
   readonly ok: false;
@@ -335,4 +336,79 @@ export function withoutEvidenceQuotes<T extends { readonly assessment?: WorkAsse
   }
   if (removed === 0) return { revision, removed };
   return { revision: { ...revision, assessment: { ...assessment, ...lists } }, removed };
+}
+
+/** The title of an item whose own is left out: an item has to have one. */
+const TITLE_LEFT_OUT = "Left out of this copy";
+
+const ITEM_FIELDS: ReadonlySet<string> = new Set(WORK_TEXT_FIELDS);
+
+/** Whether words noted with `writtenIn` go: one of them does, or it is no note the store writes. */
+function wordsGo(writtenIn: unknown, goes: (session: string) => boolean): boolean {
+  if (writtenIn === undefined) return false;
+  return !isWrittenIn(writtenIn) || writtenIn.some(goes);
+}
+
+/** A list of notes or deliveries without those that go; the same list when none does. */
+function withoutEntriesOf(list: unknown, goes: (session: string) => boolean): unknown {
+  if (!Array.isArray(list)) return list;
+  const kept = list.filter((entry) => !(isRecord(entry) && wordsGo(entry["writtenIn"], goes)));
+  return kept.length === list.length ? list : kept;
+}
+
+/**
+ * A content revision, as its file holds it, without the words written in the conversations
+ * `goes` picks: each text field, note and delivery whose `writtenIn` names one, or is none the
+ * store writes. A source keeps its kind, and a title that goes says so. Ids, states, kinds and
+ * codes stay, and so does what no run wrote. The same object when nothing goes. Changes
+ * nothing it is given.
+ *
+ * First consumer: the knowledge index's filter for a copy of a state directory.
+ */
+export function withoutWordsOf<T extends object>(
+  revision: T,
+  goes: (session: string) => boolean,
+): { readonly revision: T; readonly removed: boolean } {
+  const given = revision as Readonly<Record<string, unknown>>;
+  const written = given["writtenIn"];
+  const next: Record<string, unknown> = { ...given };
+  let removed = false;
+  if (written !== undefined) {
+    const notes = isRecord(written) ? written : {};
+    // One with a name no field has is not read any further: every field goes.
+    const isWhole = isRecord(written) && Object.keys(notes).every((key) => ITEM_FIELDS.has(key));
+    const going = WORK_TEXT_FIELDS.filter((field) => !isWhole || wordsGo(notes[field], goes));
+    for (const field of going) leaveOutField(next, field);
+    if (going.length > 0) {
+      removed = true;
+      for (const map of ["fieldOrigins", "writtenIn"]) {
+        const entries = Object.entries(isRecord(given[map]) ? given[map] : {});
+        const kept = entries.filter(([key]) => !(going as readonly string[]).includes(key));
+        next[map] = Object.fromEntries(kept);
+      }
+      if (!isWhole || Object.keys(next["writtenIn"] as object).length === 0) {
+        Reflect.deleteProperty(next, "writtenIn");
+      }
+    }
+  }
+  for (const list of ["notes", "delivered"]) {
+    const left = withoutEntriesOf(given[list], goes);
+    if (left === given[list]) continue;
+    removed = true;
+    next[list] = left;
+  }
+  return removed ? { revision: next as T, removed } : { revision, removed };
+}
+
+/** Take one text field out of a revision that is being made. */
+function leaveOutField(revision: Record<string, unknown>, field: WorkTextField): void {
+  if (field === "title") {
+    revision["title"] = TITLE_LEFT_OUT;
+    return;
+  }
+  if (field === "source" && isRecord(revision["source"])) {
+    revision["source"] = { kind: revision["source"]["kind"] };
+    return;
+  }
+  Reflect.deleteProperty(revision, field === "excerpt" ? "sourceExcerpt" : field);
 }

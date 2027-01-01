@@ -14,6 +14,7 @@
  * The runtime area's contract module, its control-service runtime and this entry each
  * compose a work half from its own file, so a later half lands beside it as one line.
  */
+import { UNNAMED_SESSION } from "@crewhaus/continuity-store";
 import {
   type CursorPosition,
   ERROR_CODES,
@@ -420,6 +421,8 @@ function thredzTaskSource(
       ...(task.description !== undefined ? { goal: task.description } : {}),
       kind: "request",
       origin: "mcp",
+      // A run may have written it there, a knowledge gap for one, and the task doesn't say.
+      sessions: [UNNAMED_SESSION],
     };
   };
 }

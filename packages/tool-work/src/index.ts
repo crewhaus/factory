@@ -71,6 +71,7 @@ import {
   itemViews,
   openWorkStore,
   parseWorkConfig,
+  sessionOfCall,
   viewContext,
 } from "./work-items/index";
 import { createWorkspaceTools } from "./workspace-tools";
@@ -128,7 +129,7 @@ function runContextOf(ctx: ToolExecuteContext | undefined): RunContext | undefin
   return (ctx?.bridge as { runContext?: RunContext } | undefined)?.runContext;
 }
 
-/** Who a tool call writes as: the harness, in the run it is part of. */
+/** Who a tool call writes as: the harness, in the run and the conversation it is part of. */
 function actorOf(rc: RunContext | undefined): WorkActor {
   const run = rc?.runId;
   return {
@@ -136,6 +137,7 @@ function actorOf(rc: RunContext | undefined): WorkActor {
     via: "tool",
     role: "harness",
     ...(run !== undefined && CANONICAL_RUN_ID_RE.test(run) ? { run } : {}),
+    session: sessionOfCall(rc?.sessionId),
   };
 }
 

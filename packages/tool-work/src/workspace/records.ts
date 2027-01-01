@@ -44,6 +44,7 @@ import {
   type OutcomeLine,
   type PublishLine,
   type WorkspaceLine,
+  branchWithoutWords,
   outcomesLedger,
   publishLedger,
   readAttempts,
@@ -156,9 +157,8 @@ export function workspaceNameTaken(
 
 /** The worktree's directory name: the branch's last part up to its first dash. */
 export function worktreeNameOf(branch: string): string {
-  const last = branch.split("/").at(-1) ?? branch;
-  const dash = last.indexOf("-");
-  return dash === -1 ? last : last.slice(0, dash);
+  const bare = branchWithoutWords(branch);
+  return bare.slice(bare.lastIndexOf("/") + 1);
 }
 
 // ---------------------------------------------------------------------------

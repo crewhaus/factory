@@ -215,6 +215,12 @@ export type ForgetOptions = {
   readonly by?: string;
   /** The command that forgot it, recorded on the tombstone. */
   readonly cmd?: string;
+  /**
+   * The conversation a run forgot it in, recorded on the tombstone: `sess_…`, or
+   * `sess_unnamed` when the run can't say. A copy that leaves the conversation out takes the
+   * reason with it, and keeps the fact forgotten.
+   */
+  readonly session?: string;
 };
 
 export type SupersedeOptions = {
@@ -419,6 +425,8 @@ export type MemoryTombstone = {
   readonly reason?: string;
   readonly by?: string;
   readonly cmd?: string;
+  /** The conversation that forgot it ({@link ForgetOptions.session}). */
+  readonly session?: string;
 };
 
 /**
@@ -704,7 +712,10 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
     return `${ID_PREFIX}${hex}`;
   }
 
-  type TombstoneFields = Pick<MemoryTombstone, "reason" | "supersededBy" | "by" | "cmd">;
+  type TombstoneFields = Pick<
+    MemoryTombstone,
+    "reason" | "supersededBy" | "by" | "cmd" | "session"
+  >;
 
   function tombstoneLine(
     target: string,
@@ -721,6 +732,7 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
       ...(fields.reason !== undefined ? { reason: fields.reason } : {}),
       ...(fields.by !== undefined ? { by: fields.by } : {}),
       ...(fields.cmd !== undefined ? { cmd: fields.cmd } : {}),
+      ...(fields.session !== undefined ? { session: fields.session } : {}),
     };
     return JSON.stringify(t);
   }
@@ -1018,6 +1030,7 @@ export function createMemoryStore(opts: MemoryStoreOptions): MemoryStore {
         ...(forgetOpts.supersededBy !== undefined ? { supersededBy: forgetOpts.supersededBy } : {}),
         ...(forgetOpts.by !== undefined ? { by: forgetOpts.by } : {}),
         ...(forgetOpts.cmd !== undefined ? { cmd: forgetOpts.cmd } : {}),
+        ...(forgetOpts.session !== undefined ? { session: forgetOpts.session } : {}),
       };
       return withStoreLock(async () => {
         const live = await loadLive();

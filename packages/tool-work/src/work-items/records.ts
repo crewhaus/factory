@@ -16,6 +16,7 @@
  * in the harness directory.
  */
 import { join } from "node:path";
+import { UNNAMED_SESSION, isWriterId } from "@crewhaus/continuity-store";
 import {
   WORK_LOG_KEYS,
   type WorkAssessment,
@@ -68,6 +69,11 @@ export type WorkActor = {
   readonly role: WorkActorRole;
   /** The run a tool call ran in. */
   readonly run?: string;
+  /**
+   * The conversation a tool call was made in, or `sess_unnamed` when it can't be told: the
+   * words it writes are noted as that conversation's ({@link WorkRevision.writtenIn}).
+   */
+  readonly session?: string;
   /** The receipt the write runs under. */
   readonly cmd?: string;
 };
@@ -94,6 +100,37 @@ export function clampOrigin(value: unknown): WorkOrigin {
 /** The origin a role's text arrives through, when a tool reads it back. */
 export function originOfRole(role: WorkActorRole): WorkOrigin {
   return role === "person" || role === "service" ? "api" : "memory";
+}
+
+/** The most conversations one text is noted as written in; more are nobody's to name. */
+export const WRITTEN_IN_MAX = 32;
+
+/** Whether a recorded `writtenIn` is a list of conversations, as the store writes it. */
+export function isWrittenIn(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.length <= WRITTEN_IN_MAX &&
+    value.every(isWriterId)
+  );
+}
+
+/** Conversations as a record names them: none, those given, or nobody that can be named. */
+export function writtenInOf(sessions: readonly string[]): readonly string[] | undefined {
+  if (sessions.length === 0) return undefined;
+  const named = [...new Set(sessions)].sort();
+  return isWrittenIn(named) ? named : [UNNAMED_SESSION];
+}
+
+/** The conversation `actor` writes in; none for a person, a service or the system. */
+export function writtenBy(actor: WorkActor): readonly string[] | undefined {
+  if (actor.session !== undefined) return [actor.session];
+  return actor.role === "harness" ? [UNNAMED_SESSION] : undefined;
+}
+
+/** The conversation of a tool call, as {@link WorkActor.session} names it. */
+export function sessionOfCall(session: string | undefined): string {
+  return isWriterId(session) ? session : UNNAMED_SESSION;
 }
 
 /** One work log line. Keys are `WORK_LOG_KEYS`; every value is an id, a code or a number. */
@@ -140,6 +177,8 @@ export type WorkNote = {
   readonly at: string;
   readonly text: string;
   readonly origin: WorkOrigin;
+  /** The conversation it was written in, when a run wrote it. */
+  readonly writtenIn?: readonly string[];
 };
 
 /** What a run delivered, with the origin its reference came through. */
@@ -148,6 +187,8 @@ export type WorkDelivery = {
   readonly ref: string;
   readonly at: string;
   readonly origin: WorkOrigin;
+  /** The conversation it was recorded in, when a run recorded it. */
+  readonly writtenIn?: readonly string[];
 };
 
 /** Where an item came from. `ref` and `url` are text, kept here and never in the log. */
@@ -188,6 +229,13 @@ export type WorkRevision = {
   readonly delivered?: readonly WorkDelivery[];
   /** The origin each text field was written through, clamped on read ({@link clampOrigin}). */
   readonly fieldOrigins: Readonly<Partial<Record<WorkTextField, WorkOrigin>>>;
+  /**
+   * The conversations each text field was written in, ids only; `sess_unnamed` for one nobody
+   * can name. A field names every conversation that wrote it while it holds text: an edit adds
+   * its own and takes none away, and an emptied field starts anew. A field no run wrote has
+   * none.
+   */
+  readonly writtenIn?: Readonly<Partial<Record<WorkTextField, readonly string[]>>>;
   /** At most 4 KiB of the source's own words, when it was adopted. */
   readonly sourceExcerpt?: string;
 };

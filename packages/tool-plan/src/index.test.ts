@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { UNNAMED_SESSION, writersOf } from "@crewhaus/continuity-store";
 import { openEventLog } from "@crewhaus/event-log";
 import type { ContinuityEvent } from "./index";
 import { PLAN_DIRTY_STATE_KEY, createPlanTools } from "./index";
@@ -487,5 +488,79 @@ describe("agentIdentity attribution (v0.3.0 §7.1)", () => {
     const create = events.find((e) => e.kind === "plan_update" && e.payload.action === "create");
     expect(create).toBeDefined();
     expect("agentIdentity" in (create?.payload ?? {})).toBe(false);
+  });
+});
+
+describe("who the store notes as the writer", () => {
+  const [A, B] = ["sess_00000000000000a1", "sess_00000000000000b2"] as const;
+  type Bundle = ReturnType<typeof makeTools>;
+  /** Each tool that writes, and the file it writes, on a store with one plan and one goal. */
+  const WRITES: readonly (readonly [
+    string,
+    string,
+    (b: Bundle, ctx: never) => Promise<unknown>,
+  ])[] = [
+    ["FocusWrite", "focus", (b, ctx) => b.focusWrite.execute({ focus: "ship" }, ctx)],
+    [
+      "PlanUpdate create",
+      "plan-0002",
+      (b, ctx) => b.planUpdate.execute({ action: "create", title: "Next" }, ctx),
+    ],
+    [
+      "PlanUpdate add_step",
+      "plan-0001",
+      (b, ctx) => b.planUpdate.execute({ action: "add_step", text: "more" }, ctx),
+    ],
+    [
+      "PlanUpdate set_step_status",
+      "plan-0001",
+      (b, ctx) =>
+        b.planUpdate.execute({ action: "set_step_status", step: 1, status: "claimed" }, ctx),
+    ],
+    [
+      "PlanUpdate set_active",
+      "focus",
+      (b, ctx) => b.planUpdate.execute({ action: "set_active", planId: "plan-0001" }, ctx),
+    ],
+    [
+      "PlanComplete",
+      "plan-0001",
+      (b, ctx) => b.planComplete.execute({ step: 1, evidence: [{ toolUseId: "tu_1" }] }, ctx),
+    ],
+    ["GoalWrite", "goals", (b, ctx) => b.goalWrite.execute({ title: "g" }, ctx)],
+    [
+      "GoalUpdate",
+      "goals",
+      (b, ctx) => b.goalUpdate.execute({ goalId: "goal-0001", title: "h" }, ctx),
+    ],
+  ];
+
+  for (const [name, file, write] of WRITES) {
+    test(`${name}: the conversation of the call, by its run context or the bridge's alone`, async () => {
+      for (const [n, by] of [
+        [0, (sessionId: string) => ({ runContext: { sessionId } })],
+        [1, (sessionId: string) => ({ bridge: { runContext: { sessionId } } })],
+      ] as const) {
+        const tools = makeTools({ specName: `bot-${n}`, proofMode: "off" });
+        const first = by(A) as never;
+        await tools.planUpdate.execute({ action: "create", title: "P", steps: ["one"] }, first);
+        await tools.goalWrite.execute({ title: "g" }, first);
+        const before = writersOf(tools.store.dir(), file);
+        expect(before).not.toContain(B);
+        await write(tools, by(B) as never);
+        expect([n, writersOf(tools.store.dir(), file)]).toEqual([n, [...before, B]]);
+      }
+    });
+  }
+
+  test("a call that names no conversation, or one of another shape, is a run nobody can name", async () => {
+    const tools = makeTools();
+    await tools.focusWrite.execute({ focus: "ship" });
+    await tools.goalWrite.execute({ title: "g" }, { runContext: { sessionId: "../x" } } as never);
+    const wrote = (file: string) => writersOf(tools.store.dir(), file);
+    expect([wrote("focus"), wrote("goals")]).toEqual([[UNNAMED_SESSION], [UNNAMED_SESSION]]);
+    const own = makeTools({ specName: "own", sessionId: SESS });
+    await own.focusWrite.execute({ focus: "ship" });
+    expect(writersOf(own.store.dir(), "focus")).toEqual([SESS]);
   });
 });
