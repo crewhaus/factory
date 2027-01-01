@@ -10619,6 +10619,144 @@ describe("the release notes say a question in the terminal shows the whole call"
       expect(bullet).toContain(named);
     }
   });
+
+  /** The later bullet that says `headline`, on one line. */
+  const laterBullet = (headline: string): string =>
+    (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(headline)) ?? "").replace(
+      /\s+/g,
+      " ",
+    );
+
+  test("a stop and a time limit end everything a shell command has started", async () => {
+    // One turn, stopped by its own time limit while `Bash` works on the middle of a line. POSIX
+    // only: it starts a real shell and asks about the pid of what that started.
+    if (process.platform !== "win32") {
+      const { runChatLoop } = await import("../packages/runtime-core/src/index");
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "default-on-stop-")));
+      const pidFile = join(dir, "pid");
+      // Not the last command of the line: some shells become that one.
+      const command = `cd "${dir}" && sh -c 'echo $$ > pid; exec sleep 60' && touch made`;
+      // The longest limit of its own, so that only the turn's can end it here.
+      const input = { command, timeout: 600_000 };
+      const alive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      // The bounds on these polls only end a hang.
+      const until = async (holds: () => boolean): Promise<boolean> => {
+        const end = performance.now() + 15_000;
+        while (!holds() && performance.now() < end) await Bun.sleep(20);
+        return holds();
+      };
+      // The turn's limit is held, and fires once the command is at work.
+      const LIMIT_MS = 123_456;
+      const held: Array<() => void> = [];
+      const realSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ) => {
+        if (ms !== LIMIT_MS) return realSetTimeout(fn, ms, ...args);
+        held.push(() => fn(...args));
+        return realSetTimeout(() => {}, ms);
+      }) as unknown as typeof setTimeout);
+      let pid = 0;
+      try {
+        let asked = 0;
+        const turn = runChatLoop({
+          model: "test-model",
+          instructions: "x",
+          singleTurn: true,
+          seedMessages: [{ role: "user", content: "hi" }],
+          permissionMode: "bypass",
+          installSigintHandler: false,
+          spinner: false,
+          stdout: () => {},
+          settingsDir: null,
+          sessionRootDir: join(dir, "sessions"),
+          runLedgerDir: dir,
+          turnTimeoutMs: LIMIT_MS,
+          tools: [bash],
+          _adapter: {
+            providerId: "anthropic",
+            features: {
+              caching: "explicit",
+              tool_use: true,
+              vision: true,
+              thinking: true,
+              web_search: false,
+            },
+            estimateTokens: () => 1,
+            async *stream() {
+              const calls = asked++ === 0;
+              yield { kind: "message_start", usage: { input: 1, output: 0 } };
+              if (calls) {
+                yield {
+                  kind: "content_block_start",
+                  index: 0,
+                  block: { type: "tool_use", id: "tu_1", name: "Bash", input: {} },
+                };
+                yield {
+                  kind: "content_block_delta",
+                  index: 0,
+                  delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
+                };
+                yield { kind: "content_block_stop", index: 0 };
+              }
+              yield {
+                kind: "message_delta",
+                stopReason: calls ? "tool_use" : "end_turn",
+                usage: { input: 0, output: 1 },
+              };
+              yield { kind: "message_stop" };
+            },
+          },
+        }).then(
+          () => "ended",
+          (err: unknown) => String(err),
+        );
+        const wrote = (): boolean =>
+          existsSync(pidFile) && /^\d+\n/.test(readFileSync(pidFile, "utf8"));
+        expect(await until(wrote)).toBe(true);
+        pid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(held).toHaveLength(1);
+        held[0]?.();
+        expect(await turn).toContain("limits.turn_timeout_ms");
+        expect(await until(() => !alive(pid))).toBe(true);
+      } finally {
+        timers.mockRestore();
+        if (pid > 0 && alive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // It ended in between.
+          }
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    const bullet = laterBullet(
+      "A stop and a time limit end everything a shell command has started",
+    );
+    expect(bullet).not.toBe("");
+    for (const named of [
+      "a `Bash` call reaches its `timeout`",
+      "the command's shell and every program started from it get the signal to end",
+      "two seconds later whatever is left is killed",
+      "what stands after `cd x &&`, each part of a pipe, a subshell",
+      "`[exit] 143`, `137` for a command that had to be killed",
+      "A program whose parent has ended, so that nothing of the command is above it (`(cmd &)`, a daemon), or that runs as another user isn't reached",
+      "Compile a harness again",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  }, 40_000);
 });
 
 describe("the names CrewHaus reserves for itself are never written by the .env tools", () => {

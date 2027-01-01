@@ -1615,6 +1615,16 @@ these on: they reach every harness that uses what each one names.
   counts as answered no, and a second Ctrl-C ends the run. Compile a harness
   again to pick this up.
 
+- **A stop and a time limit end everything a shell command has started.** When a
+  turn is stopped, or a `Bash` call reaches its `timeout`, the command's shell
+  and every program started from it get the signal to end, and two seconds later
+  whatever is left is killed: what stands after `cd x &&`, each part of a pipe,
+  a subshell. The result holds what was printed until then, and `[exit] 143`,
+  `137` for a command that had to be killed, or the code of one that catches the
+  signal and ends by itself. A program whose parent has ended, so that nothing
+  of the command is above it (`(cmd &)`, a daemon), or that runs as another user
+  isn't reached. Compile a harness again to pick this up.
+
 - **`EnvFileUpsert` and `SecretRotate` refuse the names CrewHaus reserves for
   itself, in any letter case.** These are the names it sets for the commands it
   starts, such as `CREWHAUS_HOME_JOB` and `CREWHAUS_SERVER`. An `EnvFileUpsert`

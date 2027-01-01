@@ -2,6 +2,7 @@ import { onAbort } from "../signal";
 import { type CollectResult, collectBounded } from "./collect";
 import { readIgnoredSignals } from "./ignored-signals";
 import { byteBudget, deadlineMs, graceMs, optionalByteBudget } from "./limits";
+import { type ChildTree, endTree, signalTrees } from "./process-tree";
 
 /**
  * Running a child process with every resource it can consume bounded.
@@ -34,12 +35,21 @@ import { byteBudget, deadlineMs, graceMs, optionalByteBudget } from "./limits";
  * to a container) registers {@link addHostExitHook} for the work itself.
  * {@link setHostExitCleanup} turns all of this off.
  *
- * POSIX only for the group kill. On Windows the tree is stopped with
+ * With `ends: "tree"` the child stays in the host's own group, so whatever is
+ * sent to that group reaches it too. Where the group is signalled above, the
+ * child and every program that descends from it are, whatever group they are
+ * in (see ./process-tree). A child that has ended by itself is
+ * over at that moment: its time limit and its stop end with it.
+ *
+ * POSIX only for both. On Windows the tree is stopped with
  * `taskkill /T /F`, best effort, and there is no host-exit cleanup.
  *
  * A child that exits normally but leaves a background process holding its
  * pipes is NOT killed — it may be a daemon the command meant to start. The
- * drain is abandoned after `drainGraceMs` and reported incomplete.
+ * drain is abandoned after `drainGraceMs` and reported incomplete. By default
+ * the pipes are closed then, and what that process writes afterwards fails;
+ * with `onLeftOpen: "discard"` they are read on, keeping nothing, until they
+ * end.
  */
 
 export type SpawnBoundedOptions = {
@@ -62,7 +72,16 @@ export type SpawnBoundedOptions = {
    */
   readonly maxStdoutBytes: number;
   readonly maxStderrBytes: number;
-  /** Aborting kills the process group, as a timeout does. */
+  /**
+   * What a timeout, an abort, an overflow and the host's exit end: the
+   * process group the child is given (`"group"`, the default), or the child
+   * and every program that descends from it (`"tree"`), with the child left in
+   * the host's own group. `"tree"` goes by the parents: a program whose
+   * parent has ended, so that nothing the child started is above it, is out
+   * of its reach. Windows ends the tree either way.
+   */
+  readonly ends?: "group" | "tree";
+  /** Aborting kills the process group (or the tree, see `ends`), as a timeout does. */
   readonly signal?: AbortSignal;
   /** Of each cap, bytes kept from the END of the stream when it overflows. Default 0. */
   readonly tailBytes?: number;
@@ -76,11 +95,21 @@ export type SpawnBoundedOptions = {
   readonly killGraceMs?: number;
   /** After the child exits, how long its pipes may stay open before reading stops. Default 500. */
   readonly drainGraceMs?: number;
+  /**
+   * What to do with a pipe that is still open after `drainGraceMs`, because
+   * a program the command left running holds it: close it (`"cancel"`, the
+   * default), so that program's later writes fail, or read it on and keep
+   * nothing (`"discard"`), so they go through until it ends. The result is
+   * the same either way, and returned at the same moment. `"discard"` keeps
+   * the host's event loop alive as long as a pipe is open. Once a timeout, an
+   * abort or an overflow has started the kill, the pipes are always closed.
+   */
+  readonly onLeftOpen?: "cancel" | "discard";
   /** After SIGKILL, how long to wait for the child to be reaped before giving up on it. Default 1000. */
   readonly reapGraceMs?: number;
   /**
    * Called once when a timeout, an abort or an overflow starts the kill,
-   * just before the group is signalled. For a child that is only a client
+   * just before the command is signalled. For a child that is only a client
    * of the process doing the work, this is where that work is stopped: a
    * `docker` CLI attached to a container can be killed while the container
    * runs on, so the sandbox runs `docker kill <name>` from here. Not awaited; a caller that
@@ -97,7 +126,10 @@ export type SpawnBoundedOptions = {
 };
 
 export type SpawnBoundedResult = {
-  /** The child's pid (and process-group id on POSIX); absent when it never started. */
+  /**
+   * The child's pid; absent when it never started. On POSIX also the id of
+   * its process group, except with `ends: "tree"`.
+   */
   readonly pid?: number;
   /** Null when the child died of a signal, was never reaped, or never started. */
   readonly exitCode: number | null;
@@ -179,8 +211,9 @@ function killTree(pid: number, sig: "SIGTERM" | "SIGKILL", fallback: (s: string)
 
 // ─── Host-exit cleanup ──────────────────────────────────────────────────────
 
-/** Process groups of commands still running, or still being killed. */
-const liveGroups = new Set<number>();
+/** A command still running, or still being killed: its process group, or its tree. */
+type Live = number | ChildTree;
+const live = new Set<Live>();
 /** Synchronous cleanups to run if the host goes away (see {@link addHostExitHook}). */
 const exitHooks = new Set<() => void>();
 let cleanupEnabled = true;
@@ -196,18 +229,24 @@ const HOST_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 let ignoredAtStart: ReadonlySet<NodeJS.Signals> | undefined;
 
 /**
- * The host is going away: SIGKILL every live group first, so nothing they
- * run can start more work, then run the registered hooks, each on its own.
+ * The host is going away: SIGKILL every live group and tree first, so nothing
+ * they run can start more work, then run the registered hooks, each on its own.
  */
 function cleanUpForHostExit(): void {
-  for (const pid of liveGroups) {
+  const trees: ChildTree[] = [];
+  for (const command of live) {
+    if (typeof command !== "number") {
+      trees.push(command);
+      continue;
+    }
     try {
-      process.kill(-pid, "SIGKILL");
+      process.kill(-command, "SIGKILL");
     } catch {
       // already gone
     }
   }
-  liveGroups.clear();
+  signalTrees(trees, "SIGKILL");
+  live.clear();
   const hooks = [...exitHooks];
   exitHooks.clear();
   uninstallHooks();
@@ -220,16 +259,16 @@ function cleanUpForHostExit(): void {
   }
 }
 
-/** Track a group; the host hooks exist only while some group or hook is registered. */
-function track(group: number): void {
+/** Track a command; the host hooks exist only while some command or hook is registered. */
+function track(command: Live): void {
   if (isWindows) return;
-  liveGroups.add(group);
+  live.add(command);
   installHooks();
 }
 
-function untrack(group: number): void {
-  liveGroups.delete(group);
-  if (liveGroups.size === 0 && exitHooks.size === 0) uninstallHooks();
+function untrack(command: Live): void {
+  live.delete(command);
+  if (live.size === 0 && exitHooks.size === 0) uninstallHooks();
 }
 
 const onHostExit = (): void => cleanUpForHostExit();
@@ -267,7 +306,7 @@ function uninstallHooks(): void {
  * Registers synchronous work to do if the host goes away while something is
  * in flight: on `process.exit` (or the end of the event loop), and on
  * SIGINT, SIGTERM or SIGHUP when the host does not handle that signal
- * itself (nor ignores it) — the same moments a live group is killed, and
+ * itself (nor ignores it) — the same moments a live command is killed, and
  * after it is. For work a killed child cannot stop on its own: the sandbox
  * stops the containers its `docker` clients were attached to. The hook must be synchronous
  * and bounded (`Bun.spawnSync` with a `timeout`); a throw is ignored. It
@@ -281,12 +320,12 @@ export function addHostExitHook(hook: () => void): () => void {
   installHooks();
   return () => {
     exitHooks.delete(hook);
-    if (liveGroups.size === 0 && exitHooks.size === 0) uninstallHooks();
+    if (live.size === 0 && exitHooks.size === 0) uninstallHooks();
   };
 }
 
 /**
- * Whether the process groups of commands still running are killed, and the
+ * Whether the commands still running are killed, and the
  * {@link addHostExitHook} hooks run, when the host exits (default true; see
  * the module comment). The listeners exist only while a command runs or a
  * hook is registered. Turning this off removes them; turning it on again
@@ -294,7 +333,7 @@ export function addHostExitHook(hook: () => void): () => void {
  */
 export function setHostExitCleanup(enabled: boolean): void {
   cleanupEnabled = enabled;
-  if (enabled && (liveGroups.size > 0 || exitHooks.size > 0)) installHooks();
+  if (enabled && (live.size > 0 || exitHooks.size > 0)) installHooks();
   if (!enabled) uninstallHooks();
 }
 
@@ -305,6 +344,59 @@ const sleep = (ms: number): { promise: Promise<void>; cancel: () => void } => {
   });
   return { promise, cancel: () => clearTimeout(timer) };
 };
+
+type Read = { done: true; value: undefined } | { done: false; value: Uint8Array };
+
+/**
+ * `stream` for {@link collectBounded}, in a form that can be left before its
+ * end. `return()` ends a `next()` that is still waiting; then the stream is
+ * read on in the background and dropped when `readsOn()` says so, and
+ * cancelled otherwise. An async generator can't do this: its `return()` waits
+ * behind the `next()` that is pending.
+ */
+function leavable(
+  stream: ReadableStream<Uint8Array>,
+  readsOn: () => boolean,
+): AsyncIterable<Uint8Array> {
+  const reader = stream.getReader();
+  const end: Read = { done: true, value: undefined };
+  let left = false;
+  // Replaced by each `next()`, so a long stream leaves nothing behind per chunk.
+  let endWaiting: () => void = () => undefined;
+  const readToEnd = async (): Promise<void> => {
+    try {
+      while (!(await reader.read()).done) {
+        // Dropped: only the reading matters to the program that writes.
+      }
+    } catch {
+      // The pipe failed; there is nothing left to read.
+    }
+  };
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: () =>
+        new Promise<Read>((resolve, reject) => {
+          if (left) {
+            resolve(end);
+            return;
+          }
+          endWaiting = () => resolve(end);
+          reader
+            .read()
+            .then((r) => resolve(r.done ? end : { done: false, value: r.value }), reject);
+        }),
+      return: async () => {
+        if (!left) {
+          left = true;
+          endWaiting();
+          if (readsOn()) void readToEnd();
+          else await reader.cancel().catch(() => undefined);
+        }
+        return end;
+      },
+    }),
+  };
+}
 
 export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnBoundedResult> {
   const started = performance.now();
@@ -356,7 +448,7 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
             : options.stdin,
       stdout: "pipe",
       stderr: "pipe",
-      detached: !isWindows,
+      detached: !isWindows && options.ends !== "tree",
     });
   } catch (err) {
     const code = (err as { code?: unknown }).code;
@@ -367,16 +459,34 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
       durationMs: elapsed(),
     };
   }
-  const group = proc.pid;
-  track(group);
+  const tree: ChildTree | undefined =
+    options.ends === "tree"
+      ? {
+          pid: proc.pid,
+          unreaped: () => proc.exitCode === null && proc.signalCode === null,
+          members: [],
+          waiting: false,
+        }
+      : undefined;
+  const command: Live = tree ?? proc.pid;
+  track(command);
+  /** With `ends: "tree"`, a child that has ended by itself: there is nothing left to end. */
+  const over = (): boolean => tree !== undefined && !tree.unreaped();
 
   let timedOut = false;
   let aborted = false;
   let killedForOverflow = false;
   let killStarted = false;
-  let hardKillSent = false;
-  let hardKill: ReturnType<typeof setTimeout> | undefined;
-  let reapGiveUp: { promise: Promise<void>; cancel: () => void } | undefined;
+  let reapTimer: ReturnType<typeof setTimeout> | undefined;
+  let onReapGivenUp: () => void = () => undefined;
+  const reapGivenUpP = new Promise<void>((resolve) => {
+    onReapGivenUp = resolve;
+  });
+  /** How long the child may still take to be reaped, counted from now. */
+  const giveUpAfter = (ms: number): void => {
+    clearTimeout(reapTimer);
+    reapTimer = setTimeout(onReapGivenUp, ms);
+  };
   let onKillStarted: () => void = () => undefined;
   const killStartedP = new Promise<void>((resolve) => {
     onKillStarted = resolve;
@@ -397,28 +507,39 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
     } catch {
       // The caller's hook must not stop the kill.
     }
-    killTree(group, "SIGTERM", signalChild);
-    // Not cleared when the child exits: another member of its group may
-    // ignore SIGTERM, and "then SIGKILL" is the promise. The timer is
-    // unref'd, and the group stays registered for host-exit cleanup until
-    // it fires.
-    hardKill = setTimeout(() => {
-      hardKillSent = true;
-      killTree(group, "SIGKILL", signalChild);
-      untrack(group);
-    }, killGraceMs);
-    hardKill.unref?.();
-    reapGiveUp = sleep(killGraceMs + reapGraceMs);
+    // The SIGKILL is not called off when the child exits: another program of
+    // the command may ignore SIGTERM, and "then SIGKILL" is the promise. Its
+    // timer is unref'd, and the command stays registered for host-exit
+    // cleanup until it is over.
+    if (tree === undefined || isWindows) {
+      killTree(proc.pid, "SIGTERM", signalChild);
+      setTimeout(() => {
+        killTree(proc.pid, "SIGKILL", signalChild);
+        untrack(command);
+      }, killGraceMs).unref?.();
+      giveUpAfter(killGraceMs + reapGraceMs);
+    } else {
+      endTree(tree, {
+        killGraceMs,
+        onSent: (sent) => {
+          // Counted from the signal: finding what to send it to can take a while.
+          if (over()) return;
+          giveUpAfter(sent === "SIGTERM" ? killGraceMs + reapGraceMs : reapGraceMs);
+        },
+        onOver: () => untrack(command),
+      });
+    }
     onKillStarted();
   };
 
   const drainStop = new AbortController();
+  const discardsLeft = options.onLeftOpen === "discard";
   const collect = (
     stream: ReadableStream<Uint8Array>,
     maxBytes: number,
     onChunk: ((chunk: Uint8Array, totalBytes: number) => void) | undefined,
   ): Promise<CollectResult> =>
-    collectBounded(stream, {
+    collectBounded(discardsLeft ? leavable(stream, () => !killStarted) : stream, {
       maxBytes,
       tailBytes,
       signal: drainStop.signal,
@@ -430,7 +551,7 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
             // A consumer's error must not stop the drain.
           }
         }
-        if (total > maxBytes && options.onOverflow === "kill" && !killStarted) {
+        if (total > maxBytes && options.onOverflow === "kill" && !killStarted && !over()) {
           killedForOverflow = true;
           beginKill("overflow");
         }
@@ -451,10 +572,12 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
     timeoutDelay === undefined
       ? undefined
       : setTimeout(() => {
+          if (over()) return;
           timedOut = true;
           beginKill("timeout");
         }, timeoutDelay);
   const unsubscribe = onAbort(options.signal, () => {
+    if (over()) return;
     aborted = true;
     beginKill("abort");
   });
@@ -468,12 +591,18 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
       proc.exited.then(() => "exited" as const),
       killStartedP.then(() => "killing" as const),
     ]);
-    if (first === "killing" && reapGiveUp !== undefined) {
+    if (first === "killing") {
       const second = await Promise.race([
         proc.exited.then(() => "exited" as const),
-        reapGiveUp.promise.then(() => "gave-up" as const),
+        reapGivenUpP.then(() => "gave-up" as const),
       ]);
       abandoned = second === "gave-up";
+    }
+
+    if (over() && !killStarted) {
+      if (deadline !== undefined) clearTimeout(deadline);
+      unsubscribe();
+      untrack(command);
     }
 
     // The child is gone (or given up on). Its pipes may still be held by a
@@ -512,11 +641,11 @@ export async function spawnBounded(options: SpawnBoundedOptions): Promise<SpawnB
     };
   } finally {
     if (deadline !== undefined) clearTimeout(deadline);
-    // A kill in progress keeps its SIGKILL timer (see beginKill); otherwise
-    // the command is over and its group is no longer ours to clean up.
-    if (!killStarted || hardKillSent) untrack(group);
-    if (!killStarted && hardKill !== undefined) clearTimeout(hardKill);
-    reapGiveUp?.cancel();
+    // A kill in progress takes the command off the list itself (see
+    // beginKill); otherwise the command is over and what it left is no longer
+    // ours to clean up.
+    if (!killStarted) untrack(command);
+    clearTimeout(reapTimer);
     unsubscribe();
     if (!drainStop.signal.aborted) drainStop.abort();
   }
