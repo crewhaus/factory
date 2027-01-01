@@ -1582,14 +1582,6 @@ describe("the folder a setup starts in, and cleaning it up", () => {
           },
           "it holds this harness's history",
         ],
-        "a link in place of its records": [
-          (dir) => {
-            const records = join(dir, ".crewhaus", "run", "control");
-            renameSync(records, join(parent, "records-elsewhere"));
-            symlinkSync(join(parent, "records-elsewhere"), records);
-          },
-          "it holds files this setup did not make",
-        ],
       };
       for (const [index, [what, [plant, why]]] of Object.entries(plants).entries()) {
         const name = `kept-${index}`;
@@ -1620,7 +1612,36 @@ describe("the folder a setup starts in, and cleaning it up", () => {
         });
       }
       expect(readFileSync(join(inMade("kept-0"), "notes.txt"), "utf8")).toBe("mine");
-      expect(readdirSync(join(parent, "records-elsewhere"))).toContain("commands");
+    },
+    SLOW,
+  );
+
+  test(
+    "with a link in place of its records nobody can say whether it ran, so nothing of it goes",
+    async () => {
+      const dir = inMade("kept-link");
+      const crs = await ready("kept-link", maintainer);
+      await generated(crs, {}, maintainer);
+      const records = join(dir, ".crewhaus", "run", "control");
+      const elsewhere = join(parent, "records-elsewhere");
+      renameSync(records, elsewhere);
+      symlinkSync(elsewhere, records);
+      try {
+        const dry = await clean(crs, {});
+        expect([dry.body["blocked"], rowsOf(dry.body, "removed")]).toEqual([true, []]);
+        const done = await clean(crs, { dryRun: false, confirmName: "kept-link" });
+        expect([done.status, String(errorOf(done.body)["message"])]).toEqual([
+          409,
+          expect.stringContaining("records can't be read now"),
+        ]);
+        expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
+        expect(readdirSync(elsewhere)).toContain("commands");
+      } finally {
+        // The next tests read every harness here. The link is moved away: Bun on Windows
+        // cannot remove one to a folder.
+        renameSync(records, join(parent, "records-link"));
+        renameSync(elsewhere, records);
+      }
     },
     SLOW,
   );

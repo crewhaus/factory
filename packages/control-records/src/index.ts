@@ -374,13 +374,17 @@ export {
 } from "./delegations";
 export type { CachedReader } from "./fail-closed";
 export {
+  type RehearsalEvidence,
   type RehearsalHolder,
   type RehearsalRow,
   type RehearsalsRead,
   type RehearsalState,
+  type RehearsedCall,
+  readRehearsalEvidence,
   readRehearsals,
   rehearsalOf,
   rehearsalsLedger,
+  standingRehearsal,
 } from "./rehearsals";
 export {
   ACTION_DECISION_TTL_MS,

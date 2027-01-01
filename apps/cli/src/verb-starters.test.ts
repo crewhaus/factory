@@ -121,8 +121,8 @@ function drift(inv: Inventory, table: Readonly<Record<string, Row>>): string[] {
 
 describe("the table is the inventory", () => {
   const real = async (): Promise<Inventory> => composeInventory(await loadFamilies());
-  // The job Home runs for a creation session is in no inventory: nobody types it.
-  const HIDDEN = ["left over: create _job"];
+  // The jobs Home runs for a setup and an activated build are in no inventory: nobody types them.
+  const HIDDEN = ["left over: create _job", "left over: deploy _install"];
 
   test("every verb, sub-verb, bare form and positional has a word, and no row is left over", async () => {
     const inv = await real();
@@ -212,9 +212,11 @@ const PERSONS: readonly string[] = [
   "budget extend",
   "changes decline",
   "changes withdraw",
+  "create activate",
   "create add",
   "create agree",
   "create answer",
+  "create build",
   "create cancel",
   "create cleanup",
   "create discover",
@@ -222,6 +224,7 @@ const PERSONS: readonly string[] = [
   "create generate",
   "create model",
   "create reflect",
+  "create rehearse",
   "create resume",
   "create start",
   "daemon disable",
@@ -504,6 +507,7 @@ describe("a verb that asks for itself", () => {
       "criteria apply: criteria-cmd.ts",
       "datasets release: index.ts",
       "delegations apply: delegations-cmd.ts",
+      "deploy _install: deploy-install-cmd.ts",
       "deploy activate: deploy-activate-cmd.ts",
       "deploy rollback: deploy-rollback-cmd.ts",
       "eval *: index.ts",

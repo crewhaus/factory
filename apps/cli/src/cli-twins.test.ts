@@ -395,6 +395,7 @@ describe("the server's twins, by import", () => {
     const CREATE = {
       crs: mintId("crs"),
       csrc: mintId("csrc"),
+      rh: mintId("rh"),
       outcome: "maintain-project",
       question: "result",
       answer: "yes",
@@ -415,6 +416,7 @@ describe("the server's twins, by import", () => {
         dir: "/srv/poly",
         choice: "grant",
         dep: "dep_01m76e6f05hp514w9j4v3qymka",
+        from: "dep_01m76e6f05hp514w9j4v3qymkb",
         ...PEOPLE,
         verdict: "keep",
         supersedeReason: "decided-in-error",
@@ -451,6 +453,7 @@ describe("the server's twins, by import", () => {
         dir: "/srv/poly",
         choice: "deny",
         dep: "dep_01m76e6f05hp514w9j4v3qymka",
+        from: "dep_01m76e6f05hp514w9j4v3qymkb",
         ...PEOPLE,
         verdict: "reopen",
         supersedeReason: "policy-changed",

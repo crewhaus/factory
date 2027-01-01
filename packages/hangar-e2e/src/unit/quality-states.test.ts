@@ -16,7 +16,7 @@ import {
   screenStates,
   touredScreens,
 } from "../journeys/a11y-states";
-import { axeStates } from "../journeys/axe-states.journey";
+import { axeStates, sweptStates } from "../journeys/axe-states.journey";
 import type { InspectSeed } from "../seed/inspect";
 
 const EVAL_RUN = "run_01KXQ0000000000000000000AB";
@@ -121,8 +121,8 @@ describe("the Quality rows of the states sweep", () => {
     expect(body).not.toContain("qualityExpectedStatuses");
   });
 
-  test("the sign-in rows are still last", () => {
-    const states = screenStates(harness);
+  test("the sign-in rows are last of all the sweep goes through: they sign its tab out", () => {
+    const states = sweptStates(harness);
     expect(states.slice(-2).map((s) => s.template)).toEqual([SIGN_IN_TEMPLATE, SIGN_IN_TEMPLATE]);
     expect(states.filter((s) => s.template === SIGN_IN_TEMPLATE)).toHaveLength(2);
   });

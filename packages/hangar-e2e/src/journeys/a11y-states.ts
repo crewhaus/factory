@@ -1040,7 +1040,11 @@ export async function enterState(session: Session, state: ScreenState): Promise<
 // ---------------------------------------------------------------------------
 
 /** One mocked answer: a JSON body at a status, for exactly this path. */
-type MockAnswer = { readonly pathname: string; readonly status: number; readonly body: unknown };
+export type MockAnswer = {
+  readonly pathname: string;
+  readonly status: number;
+  readonly body: unknown;
+};
 
 const enc = encodeURIComponent;
 /** The v1 quality reads, by the paths the contract gives them. */
@@ -1093,7 +1097,7 @@ export function qualityExpectedStatuses(
  * A state drawn from mocked answers: `open` installs them, reloads (the route was
  * already drawn unmocked) and waits for `ready`; `leave` removes exactly them.
  */
-function mockedState(
+export function mockedState(
   answers: readonly MockAnswer[],
   ready: string,
   what: string,

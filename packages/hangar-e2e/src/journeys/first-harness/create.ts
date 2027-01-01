@@ -6,7 +6,10 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { Page } from "playwright";
-import type { ExpectedStatus } from "../../session";
+import type { FakeGitHub } from "service-fakes";
+import type { Home } from "../../boot";
+import type { Fleet } from "../../seed/fleet";
+import type { ExpectedStatus, Session } from "../../session";
 import {
   NEW_HARNESS,
   PROJECT,
@@ -23,6 +26,7 @@ import {
   startFromRepository,
 } from "../creation-shared";
 import type { JourneyScope } from "../journey";
+import { commandsHere } from "../made-shared";
 
 const NAME = "budget-steward";
 /** What the project says of itself, written as a page would be: shown as words, never as a page. */
@@ -44,7 +48,7 @@ const WRONG = [
     "Give the repository as owner/name, like acme/budget-app.",
   ],
 ] as const;
-const NEXT = "Build and rehearse arrive with the next update. Finish now with the CLI:" as const;
+const NEXT = "Nothing runs yet. Build it and try one job, then activate it." as const;
 
 /** The setup the address names. */
 const sessionIn = (page: Page): string | null =>
@@ -98,7 +102,20 @@ function receiptsOfGenerate(hangarRoot: string): number {
   return new Set(rows.filter((r) => r.kind === "creation.generate").map((r) => r.id)).size;
 }
 
-export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
+/** Where one leg leaves the journey, for the next to go on from. */
+export type FirstHarness = {
+  readonly fleet: Fleet;
+  readonly home: Home;
+  readonly session: Session;
+  /** The fake GitHub its project is on. */
+  readonly fake: FakeGitHub;
+  /** The harness's folder. */
+  readonly dir: string;
+  /** The setup's own address. */
+  readonly address: string;
+};
+
+export async function bootstrapLeg(scope: JourneyScope): Promise<FirstHarness> {
   const fake = projectHost({
     "README.md": `# Budget app\n\n${SAID}\n`,
     "package.json": `${JSON.stringify({ name: "budget-app", scripts: { test: PROJECT_CHECK } })}\n`,
@@ -108,10 +125,15 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   // The reading job waits until it is let go, so the page is seen while it works.
   const reading = Promise.withResolvers<void>();
   scope.defer(() => reading.resolve());
-  const home = creationHome(scope, fleet, async (root, job) => {
-    await reading.promise;
-    return runHere(root, job, fakeHost(fake.url));
-  });
+  const home: Home = creationHome(
+    scope,
+    fleet,
+    async (root, job) => {
+      await reading.promise;
+      return runHere(root, job, fakeHost(fake.url));
+    },
+    commandsHere(fleet, () => home.hangarRoot),
+  );
   // The refusal of the link below, once its setup has an id.
   const expectedStatuses: ExpectedStatus[] = [];
   const viewport = { width: 1280, height: 900 };
@@ -181,7 +203,6 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
     throw new Error("the finished page says something was not done");
   }
   await page.getByText(NEXT, { exact: true }).waitFor(WAIT);
-  await page.getByText("crewhaus compile crewhaus.yaml -o dist", { exact: true }).waitFor(WAIT);
   await pageIsClean(page, "New harness, made");
 
   // One harness, in a folder of its own, registered once, working on the project it was given.
@@ -207,4 +228,5 @@ export async function bootstrapLeg(scope: JourneyScope): Promise<void> {
   await atPage(page, "Your harness is made", false);
   await page.getByRole("link", { name: "Open the harness", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: NAME }).first().waitFor(WAIT);
+  return { fleet, home, session, fake, dir, address };
 }

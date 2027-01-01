@@ -172,9 +172,11 @@ describe("a refused activation", () => {
   test("stays under the button in a polite region, and the button is never disabled", async () => {
     const root = new FakeNode("div");
     await renderDeploy(root, CTX);
-    const button = under(root).find((n) => n.attrs["aria-label"] === `Activate build ${DEP}`);
+    const button = under(root).find((n) => n.attrs["aria-label"] === `Activate this build, ${DEP}`);
     const region = under(root).find((n) => n.attrs["role"] === "status");
     if (button === undefined || region === undefined) throw new Error("not drawn");
+    // Its name, which holds the build, begins with the words it shows.
+    expect(button.textContent).toBe("Activate this build");
     expect([region.attrs["aria-live"], region.textContent]).toEqual(["polite", ""]);
     asked = [];
     answer = () => Response.json(REFUSED, { status: 409 });

@@ -4,56 +4,34 @@
  * "Not verified".
  *
  * A compile prepares a build; the newest prepared one carries "Activate this build", with
- * its exact CLI twin beside it. Automatic starts run only the active build. An activation
- * that is refused lists, under that button, each check that is not passed with what fixes it.
+ * its exact CLI twin beside it, "See what's missing", which lists each check that is not passed
+ * with what fixes it, as a refused activation does, and "Rehearse", which runs one job on it.
+ * An earlier build whose copy is kept can be run again, once both builds were named and
+ * confirmed. Automatic starts run only the active build. `?rehearsal=<rh>` shows one rehearsal.
  */
 
 import { api } from "../api.js";
-import {
-  clear,
-  copyBtn,
-  dot,
-  el,
-  emptyState,
-  jsonPre,
-  scrollRegion,
-  skeleton,
-  toast,
-} from "../dom.js";
+import { clear, copyBtn, dot, el, emptyState, jsonPre, scrollRegion, skeleton } from "../dom.js";
 import { actionBar } from "../inspect/actions.js";
-import { deploymentRow, shellQuote } from "../supervision.js";
+import { deploymentRow } from "../supervision.js";
+import { openDialog } from "../ui/dialog.js";
+import { announce } from "../ui/live.js";
+import { call, createAction } from "../v1.js";
+import {
+  BUILD_COPY,
+  commandAt,
+  gateList,
+  gateRows,
+  rehearsalCard,
+  rehearsalEnd,
+  rehearsalOf,
+  rehearseForm,
+} from "./create-build.js";
+import { field, radios } from "./create.js";
 
 /** The command that activates `dep` in harness `id`: the button's CLI twin. */
 export function activateTwin(dep, id) {
   return `crewhaus deploy activate ${dep} --harness ${id}`;
-}
-
-/** Each check an activation asks for, by the name a person knows it by. */
-const CHECKS = Object.freeze({
-  "protected-environment": "Approval for this environment",
-  rehearsal: "Rehearsal",
-  connections: "Keys and connections",
-  authority: "What it may do",
-  decisions: "Who decides",
-  spend: "Spending",
-});
-
-/** How a check that is not passed stands: its word, and the mark beside it. */
-const STANDS = Object.freeze({
-  failed: ["bad", "Failed"],
-  "needs-owner": ["warn", "Needs the owner"],
-  "not-run": ["warn", "Not done yet"],
-});
-
-/** The commands that take `--harness`; any other runs in the harness's own folder. */
-const TAKES_HARNESS =
-  /^crewhaus (?:rehearse (?:run|list|show)|deploy (?:activate|gates|rollback|list)|repo (?:bind|sync)|github refresh)(?: |$)/;
-
-/** A command the server named, as it runs for this harness from any folder. */
-function commandAt(command, ctx) {
-  if (TAKES_HARNESS.test(command)) return `${command} --harness ${ctx.id}`;
-  const dir = typeof ctx.dir === "string" ? ctx.dir : "";
-  return dir === "" ? command : `cd ${shellQuote(dir)} && ${command}`;
 }
 
 /**
@@ -63,29 +41,18 @@ function commandAt(command, ctx) {
 export function refusalModel(body, dep, ctx) {
   const b = body && typeof body === "object" ? body : {};
   const text = (value) => (typeof value === "string" ? value : "");
-  const problem = (p) => ({
-    say: text(p?.say),
-    command: text(p?.verb) === "" ? "" : commandAt(p.verb, ctx),
-  });
-  const gates = (Array.isArray(b.gates) ? b.gates : []).filter(
-    (g) => g && typeof g === "object" && Object.hasOwn(STANDS, g.result),
-  );
-  const accepted = gates.flatMap((g) => (Array.isArray(g.ack) ? g.ack.map(String) : []));
+  const rows = gateRows(b.gates, ctx).filter((row) => !row.passed);
+  const accepted = rows.flatMap((row) => row.ack);
+  const verb = text(b.verb);
+  const alone = { id: "", name: "", tone: "", word: "", passed: false, ack: [] };
   return {
     message: text(b.message) || "The build was not activated",
     rows:
-      gates.length > 0
-        ? gates.map((g) => ({
-            name: Object.hasOwn(CHECKS, g.gate) ? CHECKS[g.gate] : text(g.gate),
-            tone: STANDS[g.result][0],
-            word: STANDS[g.result][1],
-            problems: (Array.isArray(g.findings) && g.findings.length > 0 ? g.findings : [g]).map(
-              problem,
-            ),
-          }))
-        : text(b.verb) === ""
+      rows.length > 0
+        ? rows
+        : verb === ""
           ? []
-          : [{ name: "", tone: "", word: "", problems: [problem({ verb: b.verb })] }],
+          : [{ ...alone, problems: [{ say: "", command: commandAt(verb, ctx) }] }],
     accept:
       accepted.length === 0
         ? ""
@@ -100,27 +67,7 @@ const commandLine = (command) =>
 function refusalList(model) {
   return [
     el("p", { text: model.message }),
-    model.rows.length === 0
-      ? null
-      : el(
-          "ul",
-          null,
-          model.rows.map((row) =>
-            el("li", null, [
-              row.name === ""
-                ? null
-                : el("p", null, [
-                    el("strong", { text: row.name }),
-                    el("span", { text: " " }),
-                    dot(row.tone, row.word),
-                  ]),
-              ...row.problems.flatMap((p) => [
-                p.say === "" ? null : el("p", { text: p.say }),
-                p.command === "" ? null : commandLine(p.command),
-              ]),
-            ]),
-          ),
-        ),
+    model.rows.length === 0 ? null : gateList(model.rows),
     model.accept === ""
       ? null
       : el("div", null, [
@@ -148,7 +95,20 @@ function keptRow(record) {
           ? r.preparedAt
           : "—",
     digest: typeof artifact.digest === "string" ? artifact.digest : "—",
+    checks: checksWord(r, state),
+    // A build that ran before, and whose files are still kept, can be run again.
+    goesBack: state === "superseded" && r.kept === true,
   };
+}
+
+/**
+ * How a build's checks stood when it was activated: a word, or a dash before it was. A record
+ * from before they were one word lists other checks, so these were not run for it. Pure.
+ */
+function checksWord(record, state) {
+  if (state === "prepared" || record.gates === undefined) return "—";
+  if (record.gates === "passed") return "Passed";
+  return record.gates === "acknowledged" ? "Confirmed by the owner" : "Not run";
 }
 
 function stateWord(state) {
@@ -208,6 +168,16 @@ export async function renderDeploy(root, ctx) {
   const kept = rows.filter((row) => row && row.verified === true);
   const legacy = rows.filter((row) => row && row.verified !== true);
   const newestPrepared = kept.find((row) => keptRow(row.record).state === "prepared");
+  const active = kept.map((row) => keptRow(row.record)).find((row) => row.state === "active");
+  // What a rehearsal shows, and what a build is rehearsed with, stand above the table.
+  const above = el("div", { class: "create-page", id: "deploy-rehearsal" });
+  root.appendChild(above);
+  const asked = ctx.route?.query?.rehearsal;
+  if (typeof asked === "string" && asked !== "") {
+    void rehearsalOf(ctx.id, asked, "deploy-shown").then((card) => {
+      if (above.isConnected) above.replaceChildren(card);
+    });
+  }
 
   if (kept.length > 0) {
     const tbody = el("tbody");
@@ -215,8 +185,10 @@ export async function renderDeploy(root, ctx) {
       const cells = keptRow(row.record);
       const action =
         row === newestPrepared && cells.id !== ""
-          ? activateControl(root, ctx, cells.id)
-          : el("span", { class: "muted", text: "—" });
+          ? activateControl(root, ctx, cells.id, above)
+          : cells.goesBack && cells.id !== "" && active !== undefined
+            ? rollbackControl(root, ctx, cells, active)
+            : el("span", { class: "muted", text: "—" });
       tbody.appendChild(
         el("tr", null, [
           el("td", { class: "mono" }, [
@@ -234,6 +206,7 @@ export async function renderDeploy(root, ctx) {
           el("td", { text: cells.env }),
           el("td", { class: "mono", text: cells.when }),
           el("td", { class: "mono", text: cells.digest }),
+          el("td", { text: cells.checks }),
           el("td", null, [action]),
         ]),
       );
@@ -247,7 +220,7 @@ export async function renderDeploy(root, ctx) {
             el(
               "tr",
               null,
-              ["Deployment", "State", "Environment", "When", "Build", "Action"].map((h) =>
+              ["Deployment", "State", "Environment", "When", "Build", "Checks", "Action"].map((h) =>
                 el("th", { text: h }),
               ),
             ),
@@ -309,8 +282,190 @@ export async function renderDeploy(root, ctx) {
   );
 }
 
-/** "Activate this build", with its CLI twin. */
-function activateControl(root, ctx, dep) {
+const POLL_MS = 1500;
+
+/**
+ * Draw the page again after something on it changed which build is which, with what came of it in
+ * words at its top: the control that did it is gone, so focus goes to those words, unless the
+ * person went on to something else.
+ */
+async function drawnAgain(root, ctx, words) {
+  await renderDeploy(root, ctx);
+  const line = el("p", { tabindex: "-1", id: "deploy-said", text: words });
+  root.insertBefore(line, root.firstChild);
+  const on = document.activeElement;
+  if (on === null || on === document.body || !on.isConnected) line.focus();
+  else announce(words);
+}
+
+/**
+ * Wait for the rehearsal a job runs: the newest one of this build that was not there before, once
+ * it ended or its job did, whatever its row says by then, or the job's own words when it left
+ * none. `null` once the page is gone.
+ */
+async function awaitRehearsal(ctx, dep, before, job, page) {
+  for (;;) {
+    await new Promise((done) => setTimeout(done, POLL_MS));
+    if (!page.isConnected) return null;
+    const listed = await call("rehearsals.list", { params: { h: ctx.id }, query: { limit: "20" } });
+    const row = (listed.ok ? (listed.body?.items ?? []) : []).find(
+      (r) => r?.deployment === dep && !before.has(r.id),
+    );
+    if (row !== undefined && row.state !== "running") {
+      return { rh: String(row.id), said: rehearsalEnd(row) };
+    }
+    const jobs = await api.jobs().catch(() => null);
+    const ended = (jobs?.recent ?? []).find((j) => j?.jobId === job);
+    if (ended === undefined) continue;
+    const why = typeof ended.error === "string" ? ended.error : "";
+    return { said: [BUILD_COPY.notRehearsed, why].filter(Boolean).join(" ") };
+  }
+}
+
+/** "Rehearse": what to run and what it may do, above the table, then what it showed. */
+async function rehearseBuild(ctx, dep, above) {
+  const heading = el("h3", { class: "card-title", tabindex: "-1", text: `Rehearse ${dep}` });
+  const known = await call("rehearsals.list", { params: { h: ctx.id }, query: { limit: "1" } });
+  if (!above.isConnected) return;
+  const form = rehearseForm({
+    example: null,
+    // Offered only where Home says there is one.
+    sandbox: known.ok && known.body?.sandbox === true,
+    idBase: "deploy-rehearse",
+    radios,
+    field,
+  });
+  const says = el("p", { role: "status", "aria-live": "polite" });
+  const go = el("button", { class: "btn btn-primary", type: "button", text: "Rehearse it" });
+  go.addEventListener("click", async () => {
+    if (go.getAttribute("aria-disabled") === "true") return;
+    const body = form.body();
+    if (body === null) return;
+    go.setAttribute("aria-disabled", "true");
+    says.textContent = BUILD_COPY.rehearsing;
+    const listed = await call("rehearsals.list", { params: { h: ctx.id }, query: { limit: "20" } });
+    const before = new Set((listed.ok ? (listed.body?.items ?? []) : []).map((r) => r?.id));
+    const sent = await createAction("rehearsals.create", {
+      params: { h: ctx.id },
+      body: { deployment: dep, ...body },
+    }).run();
+    const ended = sent.ok
+      ? await awaitRehearsal(ctx, dep, before, sent.body?.job, says)
+      : { said: String(sent.error.message) };
+    if (ended === null) return;
+    go.setAttribute("aria-disabled", "false");
+    says.textContent = ended.said;
+    if (ended.rh === undefined) return;
+    const answer = await call("rehearsals.get", { params: { h: ctx.id, rh: ended.rh } });
+    shown.replaceChildren(
+      answer.ok
+        ? rehearsalCard(answer.body, "deploy-shown")
+        : el("p", { class: "reason", text: String(answer.error.message) }),
+    );
+  });
+  const shown = el("div");
+  above.replaceChildren(
+    el("section", { class: "card" }, [
+      heading,
+      el("p", { class: "muted", text: BUILD_COPY.rehearse }),
+      ...form.nodes,
+      el("div", { class: "twin" }, [
+        go,
+        el("code", {
+          class: "mono",
+          text: `crewhaus rehearse run --deployment ${dep} --harness ${ctx.id} --input-file <file>`,
+        }),
+      ]),
+      says,
+      shown,
+    ]),
+  );
+  heading.focus();
+}
+
+/** The command that goes back to `dep`: the button's CLI twin. */
+export const rollbackTwin = (to, from, id) =>
+  `crewhaus deploy rollback --to ${to} --from ${from} --harness ${id}`;
+
+/** What is left to do once an earlier build is the active one, by whether the harness is up. */
+async function afterRollback(id) {
+  const now = await call("harnesses.get", { params: { h: id } });
+  const state = now.ok ? now.body?.display?.state : undefined;
+  if (["running", "idle", "paused", "draining"].includes(state)) {
+    return "Restart the harness to run it.";
+  }
+  return ["stopped", "crashed", "disabled"].includes(state)
+    ? "It is used the next time the harness starts."
+    : "A harness that is running keeps its build until it is restarted.";
+}
+
+/** "Roll back to this build": both builds are named and confirmed first. */
+function rollbackControl(root, ctx, to, from) {
+  const said = el("div", { role: "status", "aria-live": "polite" });
+  const open = el("button", {
+    class: "btn",
+    type: "button",
+    text: "Roll back to this build",
+    "aria-label": `Roll back to this build, ${to.id}`,
+  });
+  open.addEventListener("click", () => {
+    const yes = el("button", { class: "btn btn-danger", type: "button", text: "Roll back" });
+    const no = el("button", { class: "btn", type: "button", text: "Keep the active build" });
+    const dialog = openDialog({
+      title: "Roll back to an earlier build?",
+      initialFocus: no,
+      body: [
+        el("p", null, [
+          "This one becomes active: ",
+          el("code", { text: to.id }),
+          `, from ${to.when}.`,
+        ]),
+        el("p", null, ["Instead of: ", el("code", { text: from.id }), `, from ${from.when}.`]),
+        el("p", {
+          text: "Your saved settings stay as they are. A running harness keeps its build until it is restarted.",
+        }),
+        commandLine(rollbackTwin(to.id, from.id, ctx.id)),
+      ],
+      actions: [no, yes],
+    });
+    no.addEventListener("click", () => dialog.close());
+    yes.addEventListener("click", async () => {
+      if (yes.getAttribute("aria-disabled") === "true") return;
+      yes.setAttribute("aria-disabled", "true");
+      const answer = await createAction("deployments.rollback", {
+        params: { h: ctx.id },
+        body: { from: from.id, to: to.id },
+      }).run();
+      dialog.close();
+      if (!answer.ok && answer.error.reason === "build_changed") {
+        // Another build is active than the one that was named: the page shows it, and nothing was done.
+        await drawnAgain(root, ctx, String(answer.error.message));
+        return;
+      }
+      if (!answer.ok) {
+        said.replaceChildren(
+          el("p", { text: String(answer.error.message) }),
+          ...(typeof answer.error.verb === "string"
+            ? [commandLine(commandAt(answer.error.verb, ctx))]
+            : []),
+        );
+        return;
+      }
+      const words = [
+        "The earlier build is the active one now.",
+        await afterRollback(ctx.id),
+        ...(answer.body?.savedSpecDiffers === true
+          ? ["Your saved settings are other ones: the next build uses them."]
+          : []),
+      ];
+      await drawnAgain(root, ctx, words.join(" "));
+    });
+  });
+  return el("div", null, [open, said]);
+}
+
+/** "Activate this build", with its CLI twin, what it still needs, and a rehearsal of it. */
+function activateControl(root, ctx, dep, above) {
   const command = activateTwin(dep, ctx.id);
   // Said once when it changes, without moving focus.
   const said = el("div", { class: "activate-refusal", role: "status", "aria-live": "polite" });
@@ -322,7 +477,7 @@ function activateControl(root, ctx, dep) {
     class: "btn btn-primary",
     type: "button",
     text: "Activate this build",
-    "aria-label": `Activate build ${dep}`,
+    "aria-label": `Activate this build, ${dep}`,
     onclick: async () => {
       // Still the focused control while it works: a disabled one would lose focus.
       if (button.getAttribute("aria-disabled") === "true") return;
@@ -330,8 +485,7 @@ function activateControl(root, ctx, dep) {
       try {
         const res = await api.deploymentActivate(ctx.id, dep, {});
         if (res && res.ok === true) {
-          toast(`Activated ${dep}`, "info");
-          await renderDeploy(root, ctx);
+          await drawnAgain(root, ctx, `Activated ${dep}.`);
           return;
         }
         refuse(res?.body);
@@ -342,12 +496,34 @@ function activateControl(root, ctx, dep) {
       }
     },
   });
+  const look = el("button", {
+    class: "btn",
+    type: "button",
+    text: "See what's missing",
+    "aria-label": `See what's missing for build ${dep}`,
+    onclick: async () => {
+      const answer = await call("deployments.gates", { params: { h: ctx.id, dep } });
+      if (!answer.ok) return refuse({ message: answer.error.message });
+      const missing = refusalModel({ gates: answer.body.gates }, dep, ctx);
+      if (missing.rows.length > 0)
+        return refuse({ message: "Still missing:", gates: answer.body.gates });
+      said.replaceChildren(el("p", { text: "Nothing is missing. It can be activated." }));
+    },
+  });
+  const rehearse = el("button", {
+    class: "btn",
+    type: "button",
+    text: "Rehearse",
+    "aria-label": `Rehearse build ${dep}`,
+    onclick: () => rehearseBuild(ctx, dep, above),
+  });
   return el("div", null, [
     el("div", { class: "twin" }, [
       button,
       el("code", { class: "mono", text: command }),
       copyBtn(command),
     ]),
+    el("div", { class: "modal-actions" }, [look, rehearse]),
     said,
   ]);
 }

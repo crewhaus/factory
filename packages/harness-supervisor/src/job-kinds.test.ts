@@ -9,27 +9,34 @@ import { join } from "node:path";
 import { mintId } from "@crewhaus/control-contract";
 import {
   AGENT_TOOL_ENV,
+  BUILD_JOB_KIND,
   EXPORT_JOB_KIND,
   HOME_JOB_COMMAND_ENV,
   HOME_JOB_DECIDER_ENV,
   HOME_JOB_ENV,
   HOME_JOB_OWNER_ENV,
+  INSTALL_JOB_KIND,
   JOB_KINDS,
   JobArgumentError,
   LEASE_REF_ENV,
   MODEL_KEY_VARIABLES,
+  PEOPLE_KEY_ENV,
   QUALITY_CHANGE_JOB_KIND,
+  REHEARSE_JOB_KIND,
   REMOTE_SERVER_ENV,
   RESERVED_ENV_NAMES,
   RUNS_RESUME_JOB_KIND,
   WORKSPACE_JOB_KINDS,
+  buildJobArgv,
   exportHarnessArgv,
   homeJobEnv,
   homeSpawnEnv,
+  installJobArgv,
   isJobKind,
   isReservedEnvName,
   jobArgv,
   qualityChangeArgv,
+  rehearseJobArgv,
   runsResumeArgv,
   workspaceJobArgv,
   workspaceJobEnv,
@@ -193,6 +200,70 @@ describe("the quality change job", () => {
       REV,
     ]);
     expect(isJobKind(QUALITY_CHANGE_JOB_KIND)).toBe(false);
+  });
+
+  test("a build always stages, and starts it once only when that was asked", () => {
+    expect(buildJobArgv()).toEqual(["compile", "crewhaus.yaml", "--stage"]);
+    expect(buildJobArgv({ check: true })).toEqual([
+      "compile",
+      "crewhaus.yaml",
+      "--stage",
+      "--check",
+    ]);
+    expect(installJobArgv()).toEqual(["deploy", "_install"]);
+    for (const kind of [BUILD_JOB_KIND, REHEARSE_JOB_KIND, INSTALL_JOB_KIND]) {
+      expect(`${kind}:${isJobKind(kind)}`).toBe(`${kind}:false`);
+    }
+  });
+
+  test("a rehearsal names a build, and a case by its id or a typed job by its command", () => {
+    const [deployment, cmd] = [mintId("dep"), mintId("cmd")];
+    const run = ["rehearse", "run", "--deployment", deployment];
+    expect(rehearseJobArgv({ deployment })).toEqual(run);
+    expect(rehearseJobArgv({ deployment, code: "none" })).toEqual(run);
+    expect(
+      rehearseJobArgv({ deployment, case: "rehearsal_01", code: "sandbox", jobsPerWeek: 12 }),
+    ).toEqual([
+      ...run,
+      "--case",
+      "rehearsal_01",
+      "--allow-code",
+      "sandbox",
+      "--jobs-per-week",
+      "12",
+    ]);
+    expect(rehearseJobArgv({ deployment, inputOf: cmd, code: "host" })).toEqual([
+      ...run,
+      "--input-file",
+      `.crewhaus/run/rehearsal-inputs/${cmd}.txt`,
+      "--allow-code",
+      "host",
+    ]);
+  });
+
+  test("a rehearsal takes no other word: not a flag, a path, a job's text or a number that is none", () => {
+    const deployment = mintId("dep");
+    for (const bad of [
+      { deployment: "previous" },
+      { deployment: `${deployment} --json` },
+      { deployment, case: "--allow-code" },
+      { deployment, case: "../dataset" },
+      { deployment, case: "a\nb" },
+      { deployment, inputOf: "/etc/passwd" },
+      { deployment, inputOf: "Tidy my notes" },
+      { deployment, case: "a", inputOf: mintId("cmd") },
+      { deployment, code: "all" as "host" },
+      { deployment, jobsPerWeek: 0 },
+      { deployment, jobsPerWeek: 1.5 },
+      { deployment, jobsPerWeek: "5" as unknown as number },
+    ]) {
+      expect(() => rehearseJobArgv(bad)).toThrow(JobArgumentError);
+    }
+  });
+
+  test("the key a rehearsal never gets is the one people's records are sealed with", async () => {
+    const { HARNESS_KEY_ENV } = await import("../../people/src/vault/harness-key");
+    expect(PEOPLE_KEY_ENV).toBe(HARNESS_KEY_ENV);
   });
 
   test("a change id or a revision that is not one is refused", () => {

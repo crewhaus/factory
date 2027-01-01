@@ -6,9 +6,10 @@
  * through a link: a folder that was swapped for one is somewhere else.
  *
  * CrewHaus keeps a harness's history in the harness's own folder, and making a harness
- * already leaves some there: the receipt of the generate, and the request to the owner. While
- * that is all there is, it is about this setup and goes with it. A run, a granted request or
- * a later change is the harness's history, and stays.
+ * already leaves some there: the receipt of the generate, the request to the owner, the builds
+ * that were kept and the rehearsals of them. While that is all there is, it is about this
+ * setup and goes with it. A build that was activated, a run, a granted request or a later
+ * change is the harness's history, and stays.
  */
 import {
   type Dirent,
@@ -19,26 +20,38 @@ import {
   rmdirSync,
   unlinkSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { AGREEMENT_APPROVAL_KIND } from "@crewhaus/control-contract";
 import {
   type FoldedObject,
+  type LeaseProbe,
   type Ledger,
+  type LedgerRecord,
   agreementRevisionsFileOf,
   attentionActionsLedger,
   commandsLedgerOf,
   controlPaths,
   decisionsLedger,
+  deploymentsLedger,
   foldStanding,
+  holderProvablyDead,
+  rehearsalOf,
+  rehearsalsLedger,
+  runsLedger,
+  standingRehearsal,
+  systemLeaseProbe,
   withLedgerLock,
+  withLedgerLockOrRefusal,
 } from "@crewhaus/control-records";
+import { specRevision } from "@crewhaus/ir/policy";
 import {
   LOG_MAX_BYTES,
   readRegularFile,
   readRegularText,
 } from "@crewhaus/tool-safety/regular-file";
 import { isBelow, isUnder } from "../contained";
-import { type ResourceRow, digestOf, isHeld, readResources } from "./store";
+import { type ResourceRow, digestOf, isHeld, readResources, recordResource } from "./store";
 
 /** The writers a generate replaces its own spec as. */
 export const SETUP_WRITERS = ["home.creation", "cli.create"] as const;
@@ -121,6 +134,22 @@ export function removeEmptyParents(top: string, path: string): void {
   }
 }
 
+/**
+ * Whether the folder is there and may not be listed, or what is in it may not be looked at. What
+ * it holds is not known then, its records included: never "nothing". The same on every system.
+ */
+export function isShut(dir: string): boolean {
+  try {
+    if (!isThere(dir)) return false;
+    isThere(join(dir, CREWHAUS_DIR));
+    if (lstatSync(dir).isDirectory()) readdirSync(dir);
+    return false;
+  } catch (err) {
+    if (!isFileError(err)) throw err;
+    return err.code === "EACCES" || err.code === "EPERM";
+  }
+}
+
 const folderNamed = (row: ResourceRow): string | undefined =>
   row.path === undefined
     ? undefined
@@ -161,6 +190,21 @@ export function startedFolder(root: string, crs: string): string | undefined {
   return row === undefined ? undefined : folderNamed(row);
 }
 
+/**
+ * Let go of the folder the session started in, as a cleanup does with what stays: nothing in it
+ * is touched, and the session names it and makes its harness somewhere else.
+ *
+ * First consumer: a generate that names another folder while this one is {@link isShut}.
+ */
+export function letFolderGo(root: string, crs: string, dir: string): void {
+  const rows = readResources(root, crs).filter(
+    (r) => isHeld(r) && !notKnownMade(r) && r.path !== undefined && isUnder(dir, r.path),
+  );
+  for (const { at: _, ...row } of rows) recordResource(root, crs, { ...row, state: "released" });
+  if (rows.some((r) => r.kind === "harness-dir")) return;
+  recordResource(root, crs, { kind: "harness-dir", path: dir, own: true, state: "released" });
+}
+
 /** Why a harness folder stays. */
 export const KEPT = {
   others: "it holds files this setup did not make",
@@ -171,16 +215,41 @@ export const KEPT = {
 } as const;
 
 const CREWHAUS_DIR = ".crewhaus";
-const SPEC_STATE = join(CREWHAUS_DIR, "run", "spec");
+const RUN_STATE = join(CREWHAUS_DIR, "run");
+const SPEC_STATE = join(RUN_STATE, "spec");
 const SPEC_COMMITS = join(SPEC_STATE, "commits.jsonl");
 
 const listed = (dir: string): Dirent[] => readdirSync(dir, { withFileTypes: true });
 
+/**
+ * What building and rehearsing leave: kept builds and what each rehearsal showed, whole, and the
+ * working files of a job. What the ledgers beside them say is judged by {@link aboutThisSetup}.
+ */
+const MADE_FOLDERS = ["artifacts", "stage", "rehearsals", "rehearsal-inputs", "logs"].map((name) =>
+  join(RUN_STATE, name),
+);
+const REHEARSAL_WORK = join(CREWHAUS_DIR, "rehearsal-work");
+/** The versions of the spec a build registers, one folder per name. */
+const SPEC_VERSIONS = join(CREWHAUS_DIR, "specs");
+
 /** Whether CrewHaus keeps this file beside a setup's own records. */
 function besideRecords(dir: string, rel: string): boolean {
   const at = controlPaths(dir);
-  const within = [at.claimsDir, at.decisionsDir, at.attentionDir, join(at.controlDir, "commands")];
+  const within = [
+    at.claimsDir,
+    at.decisionsDir,
+    at.attentionDir,
+    at.runsDir,
+    join(at.controlDir, "commands"),
+    dirname(at.mutatingLeaseFile),
+    ...MADE_FOLDERS,
+    REHEARSAL_WORK,
+    SPEC_VERSIONS,
+  ];
   const files = [
+    at.deploymentsFile,
+    at.rehearsalsFile,
+    at.harnessIdentityFile,
     at.lockFile,
     at.digestKeyFile,
     at.dedupeKeyFile,
@@ -194,11 +263,12 @@ function besideRecords(dir: string, rel: string): boolean {
 
 /**
  * A ledger's objects as their newest moves leave them, or `undefined` when a line or a move in it
- * cannot be read or does not fit.
+ * cannot be read or does not fit. A ledger that is not there holds none.
  */
 function objectsOf(ledger: Ledger): readonly FoldedObject[] | undefined {
   const fold = foldStanding(ledger);
-  if (!fold.ok || fold.unread.size > 0) return undefined;
+  if (!fold.ok) return fold.code === "not-found" ? [] : undefined;
+  if (fold.unread.size > 0) return undefined;
   if (fold.gaps.length > 0 || fold.anomalies.length > 0) return undefined;
   return [...fold.objects.values()];
 }
@@ -219,8 +289,144 @@ function linesOf(path: string): Record<string, unknown>[] | undefined {
   }
 }
 
+/** Why nothing of a harness that ran goes with a cleanup, and what ends it. */
+export const RETIRE_INSTEAD =
+  "It was activated, so it has a history of its own. Retire it instead.";
+/** Said while nobody can tell whether a build was activated, or whether something still runs. */
+export const RECORDS_UNREADABLE =
+  "Some of its records can't be read now, so nothing of it is removed. Check the folder's permissions and try again, or retire it instead.";
+const REHEARSING = "It is being rehearsed. Wait until that ended, or stop it, then try again.";
+export const HARNESS_AT_WORK =
+  "A command on it is still running or waiting its turn. Wait until it ended, or stop it, then try again.";
+
+/** Whether the process a receipt names is provably gone: what it was doing has ended. */
+function executorGone(record: LedgerRecord, probe: LeaseProbe): boolean {
+  const { pid, host, startedAt } = (record["executor"] ?? {}) as Record<string, unknown>;
+  if (typeof pid !== "number" || typeof host !== "string") return false;
+  const at = Date.parse(String(startedAt));
+  const holder = { pid, host, ...(Number.isFinite(at) ? { startedAtMs: at } : {}) };
+  return holderProvablyDead(holder, probe, hostname());
+}
+
+/**
+ * Why nothing of the harness in this folder is a setup's to remove now, by the harness's own
+ * records, or `undefined`: a build of it was activated, so they say what it did; a rehearsal or
+ * another command on it is at work, or waits its turn; or they cannot be read, and then nobody
+ * knows that neither is so. What a process that is gone left open holds nothing. Pure.
+ *
+ * First consumer: a cleanup, before it asks anything and again right before its first file goes.
+ */
+export function heldByRecords(
+  dir: string,
+  probe: LeaseProbe = systemLeaseProbe,
+): string | undefined {
+  if (isShut(dir)) return RECORDS_UNREADABLE;
+  const builds = foldStanding(deploymentsLedger(dir));
+  // What can be read already says so, also when a later line of it cannot be.
+  const moved = builds.ok && [...builds.objects.values()].some(({ state }) => state !== "prepared");
+  if (moved) return RETIRE_INSTEAD;
+  const [known, rehearsals, receipts] = [
+    objectsOf(deploymentsLedger(dir)),
+    objectsOf(rehearsalsLedger(dir)),
+    objectsOf(commandsLedgerOf(dir)),
+  ];
+  if (!known || !rehearsals || !receipts) return RECORDS_UNREADABLE;
+  const isRehearsing = rehearsals.some(({ state, record }) => {
+    if (state !== "running") return false;
+    const row = rehearsalOf({ ...record, state });
+    return row === undefined || standingRehearsal(row, probe).state === "running";
+  });
+  if (isRehearsing) return REHEARSING;
+  const isAtWork = receipts.some(
+    ({ state, record }) =>
+      (state === "accepted" || state === "running") && !executorGone(record, probe),
+  );
+  return isAtWork ? HARNESS_AT_WORK : undefined;
+}
+
+/**
+ * Run `remove` once nothing holds the harness in this folder, under the lock an activation and
+ * every other writer of its records takes: what was recorded first is seen, and what comes after
+ * finds the files gone. Answers why it is held instead, with nothing removed.
+ */
+export async function whileUnheld(dir: string, remove: () => void): Promise<string | undefined> {
+  // With no records there is no build that anybody could activate, and nothing to lock.
+  if (!existsSync(join(dir, controlPaths(dir).controlDir))) {
+    const why = heldByRecords(dir);
+    if (why === undefined) remove();
+    return why;
+  }
+  const held = await withLedgerLockOrRefusal(deploymentsLedger(dir), () => {
+    const why = heldByRecords(dir);
+    if (why === undefined) remove();
+    return why;
+  });
+  return typeof held === "object" ? RECORDS_UNREADABLE : held;
+}
+
+/** The commands a setup sends its own harness before anybody activates a build of it. */
+const SETUP_COMMANDS: ReadonlySet<unknown> = new Set([
+  "creation.generate",
+  "creation.build",
+  "creation.rehearse",
+  "deployments.prepare",
+  "rehearsals.create",
+]);
+
+/** The ones that change nothing when they are refused. */
+const REFUSABLE: ReadonlySet<unknown> = new Set(["creation.activate", "deployments.activate"]);
+
+/**
+ * Whether every registered version of the spec is the text of one of these builds, and none was
+ * pinned: a version a person put there, or chose, is the harness's history.
+ */
+function registeredByBuilds(dir: string, builds: readonly FoldedObject[]): boolean {
+  const top = join(dir, SPEC_VERSIONS);
+  if (!isThere(top)) return true;
+  const own = new Set(
+    builds.map(({ record }) => (record["artifact"] as { specHash?: unknown } | null)?.specHash),
+  );
+  try {
+    return listed(top).every(({ name }) => {
+      const at = join(top, name);
+      const read = (file: string): string => readRegularText(join(at, file), LOG_MAX_BYTES);
+      const { pins } = isThere(join(at, "manifest.json"))
+        ? (JSON.parse(read("manifest.json")) as { readonly pins?: object })
+        : { pins: {} };
+      const versions = listed(at).filter((entry) => entry.name.endsWith(".yaml"));
+      return (
+        Object.keys(pins ?? {}).length === 0 &&
+        versions.every((entry) => own.has(specRevision(read(entry.name))))
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the harness only ever rehearsed: no build of it was activated, each of its runs is a
+ * rehearsal's, and its spec was registered by its builds alone.
+ */
+function onlyRehearsed(dir: string): boolean {
+  const [builds, rehearsals, runs] = [
+    objectsOf(deploymentsLedger(dir)),
+    objectsOf(rehearsalsLedger(dir)),
+    objectsOf(runsLedger(dir)),
+  ];
+  if (!builds || !rehearsals || !runs) return false;
+  const isRehearsals = ({ record }: FoldedObject): boolean =>
+    (record["trigger"] as { readonly kind?: unknown } | undefined)?.kind === "rehearsal";
+  return (
+    builds.every(({ state }) => state === "prepared") &&
+    runs.every(isRehearsals) &&
+    registeredByBuilds(dir, builds)
+  );
+}
+
 /** Whether the records in the folder are all about this setup, and nobody granted it anything. */
 function aboutThisSetup(dir: string, crs: string): boolean {
+  if (!onlyRehearsed(dir)) return false;
   const requests = objectsOf(decisionsLedger(dir));
   const receipts = objectsOf(commandsLedgerOf(dir));
   const inbox = objectsOf(attentionActionsLedger(dir));
@@ -246,8 +452,9 @@ function aboutThisSetup(dir: string, crs: string): boolean {
   const made = new Set(commits.map((row) => row["toRev"]));
   return (
     receipts.every(
-      ({ id, record }) =>
-        record["kind"] === "creation.generate" ||
+      ({ id, state, record }) =>
+        SETUP_COMMANDS.has(record["kind"]) ||
+        (REFUSABLE.has(record["kind"]) && state === "rejected") ||
         refusals.has(id) ||
         requests.some((asked) => String(record["target"]).endsWith(`/decision/${asked.id}`)),
     ) &&
@@ -280,7 +487,9 @@ function setupRecords(dir: string, crs: string): Records {
   const top = join(dir, CREWHAUS_DIR);
   if (!isThere(top)) return { files, folders };
   if (!lstatSync(top).isDirectory() || !walk(top)) return { why: KEPT.others };
-  return history || !aboutThisSetup(dir, crs) ? { why: KEPT.history } : { files, folders };
+  if (history || !aboutThisSetup(dir, crs)) return { why: KEPT.history };
+  const held = heldByRecords(dir);
+  return held === undefined ? { files, folders } : { why: held };
 }
 
 /**
@@ -341,9 +550,11 @@ async function removeSetupRecords(dir: string, crs: string): Promise<string | un
     if ("why" in records) return records.why;
     // What names another record goes first, so a stop part way leaves nothing unexplained.
     const { decisionsDir, attentionDir } = controlPaths(dir);
-    const named = [decisionsDir, attentionDir, SPEC_STATE];
-    const last = (path: string) => named.some((at) => isBelow(join(dir, at), path));
-    const ordered = [...records.files.filter((p) => !last(p)), ...records.files.filter(last)];
+    const turn = (path: string): number => {
+      const isIn = (at: string) => isBelow(join(dir, at), path);
+      return isIn(SPEC_VERSIONS) ? 0 : [decisionsDir, attentionDir, SPEC_STATE].some(isIn) ? 2 : 1;
+    };
+    const ordered = [...records.files].sort((x, y) => turn(x) - turn(y));
     for (const path of ordered) {
       if (linkBetween(dir, path)) return KEPT.others;
       if (relative(dir, path) !== lockFile) unlinkSync(path);

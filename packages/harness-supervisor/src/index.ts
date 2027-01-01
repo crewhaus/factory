@@ -444,6 +444,7 @@ export {
   KEPT_PREPARED,
   keptSpecText,
   materializeBuild,
+  installCommand,
   needsInstall,
   runtimePackagesDiffer,
   previousDeployment,

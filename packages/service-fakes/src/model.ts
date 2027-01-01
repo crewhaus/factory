@@ -48,6 +48,12 @@ export type FakeModelPrice = {
 
 export type FakeModelOptions = {
   readonly defaultReply?: FakeModelReply;
+  /**
+   * What a prompt nobody scripted by its digest is answered, from its own text and how many
+   * requests came before it: for a conversation whose ids are only known once it runs.
+   * `undefined` leaves it to `defaultReply`.
+   */
+  readonly answer?: (prompt: string, before: number) => FakeModelReply | undefined;
   readonly faults?: readonly FakeModelFault[];
   /** When supplied, an id outside the table answers 404 `not_found_error`. */
   readonly models?: Readonly<Record<string, FakeModelPrice | "unpriced">>;
@@ -233,7 +239,10 @@ export function fakeModel(opts: FakeModelOptions = {}): FakeModel {
     }
 
     const digest = promptDigest(body);
-    const reply = scripted.get(digest) ?? opts.defaultReply;
+    const reply =
+      scripted.get(digest) ??
+      opts.answer?.(JSON.stringify(body.messages ?? []), requestNumber - 1) ??
+      opts.defaultReply;
     if (reply === undefined) {
       return apiError(400, "invalid_request_error", `no reply is scripted for prompt ${digest}`);
     }

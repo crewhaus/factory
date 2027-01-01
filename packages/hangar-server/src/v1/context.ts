@@ -118,6 +118,17 @@ export type V1Deps = {
     command: { readonly commandId: string; readonly by: string },
   ) => JobRecord;
   /**
+   * Resolves once a job has ended and its receipt says so, with the job as it ended;
+   * `undefined` when Home does not hold it any more. Absent: Home starts no jobs.
+   */
+  readonly jobEnded?: (jobId: string) => Promise<JobRecord | undefined>;
+  /** Stop a job: a queued one never starts, a running one is ended. */
+  readonly cancelJob?: (jobId: string) => void;
+  /** Whether a job of Home's runs on this harness, or waits its turn. */
+  readonly harnessAtWork?: (harnessDir: string) => boolean;
+  /** Whether a harness's code can run in a sandbox here, with the environment it starts in. */
+  readonly sandboxFor?: (harnessDir: string) => boolean;
+  /**
    * Queue one of a creation session's jobs: its command line comes from its kind and session
    * alone. Absent: Home starts no jobs, and the session says which command to run instead.
    */

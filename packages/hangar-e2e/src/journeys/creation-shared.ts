@@ -10,7 +10,7 @@ import {
 } from "@crewhaus/creation-engine/session";
 import type { Page } from "playwright";
 import { type FakeGitHub, fakeGitHub } from "service-fakes";
-import { reflowFinding } from "../a11y/reflow";
+import { spacedReflowFinding } from "../a11y/reflow";
 import { type Home, bootHome } from "../boot";
 import type { Fleet } from "../seed/fleet";
 import { axeClean } from "./interrupted-retry.journey";
@@ -52,10 +52,13 @@ export function fakeHost(url: string): JobDeps {
   };
 }
 
-type RunJob = NonNullable<NonNullable<Parameters<typeof bootHome>[1]>["runJob"]>;
+export type RunJob = NonNullable<NonNullable<Parameters<typeof bootHome>[1]>["runJob"]>;
 type CreationJob = { readonly crs: string; readonly suffix: "discover" | "fetch" | "reflect" };
 
-/** Boot Home over `fleet` with its creation jobs run by `run`; `onStop` hears Home stop the job. */
+/**
+ * Boot Home over `fleet` with its creation jobs run by `run`; `onStop` hears Home stop the job.
+ * A job on a harness that was made is run by `made`.
+ */
 export function creationHome(
   scope: JourneyScope,
   fleet: Fleet,
@@ -64,9 +67,11 @@ export function creationHome(
     job: CreationJob,
     onStop: (stopped: () => void) => void,
   ) => Promise<{ exitCode?: number; error?: string }>,
+  made?: RunJob,
 ): Home {
   const at: { root?: string } = {};
   const runJob: RunJob = (job, ctx) => {
+    if (made !== undefined && job.harnessDir !== undefined) return made(job, ctx);
     const suffix = CREATION_JOB_SUFFIXES[job.kind as keyof typeof CREATION_JOB_SUFFIXES];
     if (job.crs === undefined || suffix === undefined || at.root === undefined) {
       return Promise.resolve({ exitCode: 1, error: `no ${job.kind} job here` });
@@ -98,10 +103,10 @@ export async function atPage(page: Page, title: string, focused = true): Promise
   if (!on) throw new Error(`${title}: focus did not move to the page's heading`);
 }
 
-/** The page is axe-clean wide and at 320 px, where it never scrolls sideways. */
+/** The page is axe-clean wide and at 320 px, where it never scrolls sideways in any font. */
 export async function pageIsClean(page: Page, where: string): Promise<void> {
   await axeClean(page, `${where} (1280 px)`);
-  const wide = await reflowFinding(page);
+  const wide = await spacedReflowFinding(page);
   if (wide !== undefined) throw new Error(`${where} at 320 px: ${wide.detail}`);
   await axeClean(page, `${where} (320 px)`);
   await page.setViewportSize(WIDE);

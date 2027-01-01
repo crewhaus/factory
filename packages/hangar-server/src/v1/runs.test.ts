@@ -94,18 +94,22 @@ function hookOf(dir: string, preSpawn?: readonly string[]): void {
 
 type Child = NonNullable<V1Home["t"]["ops"]>["children"][number];
 
-/** The first child spawned on `on` since `from` that `matches`, waited for over a bounded count of ticks. */
+/** How long a child is waited for: a tests' machine may be busy. The tests that wait declare more. */
+const CHILD_WITHIN_MS = 20_000;
+
+/** The first child spawned on `on` since `from` that `matches`, waited for by the clock. */
 async function childWhere(
   on: V1Home,
   from: number,
   matches: (child: Child) => boolean,
 ): Promise<Child> {
-  for (let tick = 0; tick < 5000; tick += 1) {
+  const until = performance.now() + CHILD_WITHIN_MS;
+  for (;;) {
     const found = (on.t.ops?.children ?? []).slice(from).find(matches);
     if (found !== undefined) return found;
-    await Bun.sleep(0);
+    if (performance.now() > until) throw new Error("no such child was spawned");
+    await Bun.sleep(1);
   }
-  throw new Error("no such child was spawned");
 }
 
 const isHook = (child: Child) => child.request.argv[0] === "/usr/bin/false";
@@ -826,7 +830,7 @@ describe("every API start runs the harness's operator prep", () => {
     });
     expect(started.status).toBe(202);
     expect(spawnedSince(next).filter(isJob)).toHaveLength(1);
-  });
+  }, 30_000); // waits for a child
 
   test("a resume whose preSpawn hook refuses runs only the hook, fails its receipt, and leaves the run parked", async () => {
     const h = await cliHarness("prep-resume");
@@ -842,7 +846,7 @@ describe("every API start runs the harness's operator prep", () => {
     expect(spawnedSince(before)[0]?.request.argv).toEqual(["/usr/bin/false"]);
     expect(newestState(h.dir, runId)).toBe("waiting-for-approval");
     expect(inputsIn(h.dir)).toEqual([`${runId}.json`]);
-  });
+  }, 30_000); // waits for a child
 });
 
 describe("Home holds a bounded number of API runs at once", () => {

@@ -92,6 +92,8 @@ export const PATH_PARAMS = deepFreeze({
   // questions, and a kept spec draft.
   crs: prefixed("crs"),
   csrc: prefixed("csrc"),
+  // One rehearsal of a build.
+  rh: prefixed("rh"),
   q: (segments: readonly string[]): boolean =>
     segments.length === 1 && CREATION_QUESTION_RE.test(segments[0] ?? ""),
   draft: (segments: readonly string[]): boolean =>

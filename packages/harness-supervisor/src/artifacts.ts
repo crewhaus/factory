@@ -1091,6 +1091,23 @@ export function needsInstall(harnessDir: string, digest: string, bundleDir: stri
 }
 
 /**
+ * The command that installs the packages of a build that is in place, in the harness's folder, or
+ * `undefined` when they are there: by the lockfile it was kept with, when it has one.
+ *
+ * First consumers: what `crewhaus deploy activate` says to run, and Home's activation.
+ */
+export function installCommand(
+  harnessDir: string,
+  artifact: { readonly digest: string; readonly entry: string },
+): string | undefined {
+  const bundle = bundleDirOf(artifact.entry);
+  if (!needsInstall(harnessDir, artifact.digest, join(harnessDir, bundle))) return undefined;
+  const kept = verifyKept(harnessDir, artifact.digest);
+  const isLocked = kept.state === "kept" && kept.manifest.lockfile !== undefined;
+  return `bun install${isLocked ? " --frozen-lockfile" : ""} --cwd ${bundle}`;
+}
+
+/**
  * Whether what a bundle would load is not what its `package.json` names: a package that is
  * missing, or at another version than an exact pin. A bundle may use what is installed above
  * it. `false` for one that names no package.

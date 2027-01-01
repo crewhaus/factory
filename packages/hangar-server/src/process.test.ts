@@ -31,7 +31,7 @@ import {
   createProcessOps,
   runLogPath,
 } from "@crewhaus/harness-supervisor";
-import { RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
+import { PEOPLE_KEY_ENV, RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureHarness } from "./fixture";
 import {
   JobArgumentError,
@@ -1345,6 +1345,62 @@ describe("ProcessLayer.held", () => {
       await t.stop();
     }
   }, 20_000);
+});
+
+describe("the jobs that make a harness ready to run", () => {
+  /** Run one job of this kind through the real runner, and answer what it was started with. */
+  async function ran(kind: string, exitCode: number, log = "") {
+    const ops = createTestProcessOps(() => NOW);
+    const dir = makeFixtureHarness(join(mkdtempSync(join(tmpdir(), "hangar-ready-")), "h"), {
+      specName: "ready",
+    });
+    writeFileSync(join(dir, ".env"), `${PEOPLE_KEY_ENV}=from-the-file\n`);
+    const job = {
+      jobId: "job_00000000000000d1",
+      harnessDir: dir,
+      kind,
+      argv: ["x"],
+      mutating: false,
+      state: "running",
+      enqueuedAt: new Date(NOW).toISOString(),
+    } as Parameters<ReturnType<typeof defaultJobRunner>>[0];
+    const running = defaultJobRunner(ops, () => "/bin/crewhaus")(job, {
+      register: () => undefined,
+      isCancelled: () => false,
+    } as unknown as Parameters<ReturnType<typeof defaultJobRunner>>[1]);
+    for (let i = 0; i < 200 && ops.children.length === 0; i++) await Bun.sleep(1);
+    const child = ops.last();
+    if (log !== "") child?.writeLog(log);
+    child?.exit(exitCode);
+    return { env: child?.request.env ?? {}, said: await running };
+  }
+
+  test("a rehearsal is started without the key of people's records; another job keeps it", async () => {
+    const before = process.env[PEOPLE_KEY_ENV];
+    process.env[PEOPLE_KEY_ENV] = "from-home";
+    try {
+      expect((await ran("harness-rehearse", 0)).env[PEOPLE_KEY_ENV]).toBe("");
+      for (const kind of ["harness-build", "eval"]) {
+        expect((await ran(kind, 0)).env[PEOPLE_KEY_ENV]).toStartWith("from-");
+      }
+    } finally {
+      if (before === undefined) Reflect.deleteProperty(process.env, PEOPLE_KEY_ENV);
+      else process.env[PEOPLE_KEY_ENV] = before;
+    }
+  });
+
+  test("one that fails says why in its own last words, never in a hint below them", async () => {
+    const log = "compiling\nThere is no tool called wriet.\n  try: crewhaus tools list\n\n";
+    for (const kind of ["harness-build", "harness-rehearse", "harness-install"]) {
+      const { said } = await ran(kind, 3, log);
+      expect([kind, said]).toEqual([
+        kind,
+        { exitCode: 3, error: "There is no tool called wriet." },
+      ]);
+      expect((await ran(kind, 3)).said).toEqual({ exitCode: 3, error: "the job stopped early" });
+    }
+    expect((await ran("doctor", 3, log)).said).toEqual({ exitCode: 3 });
+  });
 });
 
 describe("a mutating job holds the harness's mutating lease", () => {

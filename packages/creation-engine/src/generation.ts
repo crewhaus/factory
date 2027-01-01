@@ -53,7 +53,9 @@ import {
   harnessFolders,
   isFileError,
   isRealFolder,
+  isShut,
   isThere,
+  letFolderGo,
   linkBetween,
   mayBeThere,
   notKnownMade,
@@ -288,7 +290,8 @@ export function newFolderProblem(root: string, dir: string): FolderProblem | und
 
 /**
  * Where the harness goes, checked: an absolute path that is not a filesystem root, the home
- * folder, or anywhere among Home's own records. A session that started one folder keeps it.
+ * folder, or anywhere among Home's own records. A session that started one folder keeps it,
+ * unless nobody can look into that one now.
  */
 function targetDir(root: string, crs: string, opts: GenerateOptions): string {
   const given = opts.dir;
@@ -301,7 +304,7 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
   requirePath(given);
   if (resolve(given) === before) return before;
   const dir = realTarget(given);
-  if (before !== undefined && dir !== before) {
+  if (before !== undefined && dir !== before && !isShut(before)) {
     const where = opts.seesFolders === true ? before : "another folder";
     throw new SessionError(
       "conflict",
@@ -315,6 +318,12 @@ function targetDir(root: string, crs: string, opts: GenerateOptions): string {
 /** What a person does when the folder a setup started in can no longer be used. */
 const elsewhere = (crs: string): string =>
   `Clean up with crewhaus create cleanup ${crs}, then pick another folder.`;
+
+/** {@link elsewhere} for the folder `dir`: one nobody can look into is not cleaned up either. */
+const wayOut = (crs: string, dir: string): string =>
+  isShut(dir)
+    ? `Check the folder's permissions, or use another one with crewhaus create generate ${crs} --dir <an empty folder>.`
+    : elsewhere(crs);
 
 const conflict = (message: string, field?: "dir"): GenerateAnswer => ({
   ok: false,
@@ -462,7 +471,8 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
 
   // The folder. One that was there before is the person's: it is used only while it is empty.
   // So is one that is there now and that the session was only about to make.
-  const started = startedFolder(root, crs) !== undefined;
+  const before = startedFolder(root, crs);
+  const started = before === dir;
   try {
     if (started && realTarget(dir) !== dir) return stop(replaced(crs));
     const full = started ? undefined : occupied(dir);
@@ -470,11 +480,13 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
     if (isThere(dir) && !lstatSync(dir).isDirectory()) return stop(replaced(crs));
   } catch (err) {
     if (started && (isFileError(err) || err instanceof SessionError)) {
-      return stop(`The folder this setup started in cannot be read now. ${elsewhere(crs)}`);
+      return stop(`The folder this setup started in cannot be read now. ${wayOut(crs, dir)}`);
     }
     if (err instanceof SessionError) return stop(err.message, "dir");
     throw err;
   }
+  // One nobody can look into, left for this one: all of it stays as it is.
+  if (before !== undefined && !started) letFolderGo(root, crs, before);
   for (const row of readResources(root, crs)) {
     // A folder that was only about to be made is not the session's, whoever made one there.
     // One that is there keeps its row, so a cleanup names it.
@@ -554,14 +566,14 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
       if (!isFileError(err)) throw err;
       why = `${file.path} cannot be read now.`;
     }
-    if (why !== undefined) return stop(`${why} ${elsewhere(crs)}`);
+    if (why !== undefined) return stop(`${why} ${wayOut(crs, dir)}`);
   }
   for (const { kind, path } of stale) {
     try {
       if (isThere(path)) unlinkSync(path);
     } catch (err) {
       if (!isFileError(err)) throw err;
-      return stop(`${relative(dir, path)} could not be removed. ${elsewhere(crs)}`);
+      return stop(`${relative(dir, path)} could not be removed. ${wayOut(crs, dir)}`);
     }
     removeEmptyParents(dir, path);
     recordResource(root, crs, { kind, path, state: "removed" });
@@ -577,7 +589,7 @@ async function generate(root: string, crs: string, opts: GenerateOptions): Promi
       recordResource(root, crs, { kind: file.kind, path, sha256, ...replaces, state: "created" });
       seam(`${file.kind}:created`);
       if (!(await writeOwnFile(dir, file, there, opts))) {
-        return stop(`${file.path} could not be written there. ${elsewhere(crs)}`);
+        return stop(`${file.path} could not be written there. ${wayOut(crs, dir)}`);
       }
     }
     recordResource(root, crs, { kind: file.kind, path, sha256, state: "finished" });

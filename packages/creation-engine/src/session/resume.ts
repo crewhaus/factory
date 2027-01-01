@@ -11,7 +11,8 @@
  * bytes are the ones the session wrote: a file a person has edited stays, and so does the
  * registry entry of the harness it is the spec of. It takes the files first, then the folder,
  * then the entry. Anything that is the harness's needs the folder's name typed and, once the
- * harness was registered, someone who may remove it; and it is never removed while it runs,
+ * harness was registered, someone who may remove it; and it is never removed once a build of it
+ * was activated, while it runs or something on it is at work, while its records cannot say so,
  * or while something keeps it as it is, such as GitHub access on record for it. Then nothing
  * goes at all, and the plan says so before anyone confirms.
  * The folder goes only when nothing but this setup's own records is left in it, and a folder
@@ -26,14 +27,17 @@ import { isBelow } from "../contained";
 import { REFLECTION_RELEASED } from "../release";
 import {
   KEPT,
+  RETIRE_INSTEAD,
   cannotRead,
   clearOwnFolder,
   fileDigest,
   folderKept,
   harnessFolders,
+  heldByRecords,
   isFileError,
   isOwnPath,
   isRealFolder,
+  isShut,
   isThere,
   linkBetween,
   mayBeThere,
@@ -42,7 +46,9 @@ import {
   partWritten,
   removeEmptyParents,
   removeHarnessFolder,
+  whileUnheld,
 } from "./harness-folder";
+import { type MadeStep, followMade, nextMade } from "./making";
 import { unread } from "./sources";
 import {
   type LeaseOptions,
@@ -114,7 +120,7 @@ export function registryReconciler(registry: {
   };
 }
 
-/** The steps a session runs, in order: the first not done is the one to retry. */
+/** The steps an open session runs, in order: the first not done is the one to retry. */
 const ORDER = ["context", "discover", "reflect", "agreement", "generate"] as const;
 
 const done = (state: string | undefined): boolean =>
@@ -133,12 +139,15 @@ export type ResumePlan = {
   readonly reused: readonly ResourceRow[];
   readonly absent: readonly ResourceRow[];
   /** The first step that is not done, or `null` when every one is. */
-  readonly retry: (typeof ORDER)[number] | null;
+  readonly retry: (typeof ORDER)[number] | MadeStep | null;
 };
 
-/** The first step of an open session that is not done, or `null` when every one is. */
+/**
+ * The first step of a session that is not done, or `null` when every one is. Once it made its
+ * harness, that is what the harness as it is now still needs before it runs.
+ */
 export function nextStep(root: string, crs: string, head: SessionHead): ResumePlan["retry"] {
-  if (head.state !== "open") return null;
+  if (head.state !== "open") return nextMade(root, head);
   // One that was asked to make the harness and did not finish goes on there.
   if (UNFINISHED.has(head.steps["generate"])) return "generate";
   const sources = readSources(root, crs).filter((s) => s.included);
@@ -156,8 +165,10 @@ export function nextStep(root: string, crs: string, head: SessionHead): ResumePl
 }
 
 /**
- * Reconcile the session's unfinished resources, then name the step to retry. A resource
- * that is there is recorded finished (reused); one that is absent is left to its step.
+ * Reconcile the session's unfinished resources, and the steps on its harness that a stop left
+ * open, then name the step to retry. A resource that is there is recorded finished (reused);
+ * one that is absent is left to its step. A build or a rehearsal that ended is read back from
+ * the harness's own records and never started a second time.
  * Refused `busy` while the command that was changing the session still runs.
  */
 export async function resume(
@@ -194,6 +205,10 @@ export async function resume(
           absent.push(resource);
         }
       }
+      followMade(root, crs, {
+        ...(cmd !== undefined ? { cmd } : {}),
+        ...(opts.now !== undefined ? { now: opts.now } : {}),
+      });
       const { head } = readSession(root, crs);
       return { head, reused, absent, retry: nextStep(root, crs, head) };
     },
@@ -372,6 +387,7 @@ function ownFolderKept(
   rows: readonly ResourceRow[],
   gone: ReadonlySet<string>,
 ): string | undefined {
+  if (isShut(dir)) return UNREADABLE;
   try {
     const why = isRealFolder(dir) ? folderKept(dir, crs, rows, gone) : undefined;
     // The file itself is named as kept, and its folder was never the session's.
@@ -598,9 +614,15 @@ async function cleanupUnderLease(
   const whole = judged(root, crs, all).go.every(asks);
   const items = whole ? all : made.filter(asks);
   const folders = harnessFolders(readResources(root, crs));
+  const isActivated = readSession(root, crs).head.state === "activated";
   const holds = new Map<string, string>();
   for (const dir of new Set(items.map((item) => folderOf(item, folders)))) {
-    const hold = dir !== undefined ? opts.harness?.held?.(dir) : undefined;
+    const hold =
+      dir === undefined
+        ? undefined
+        : isActivated
+          ? RETIRE_INSTEAD
+          : (heldByRecords(dir) ?? opts.harness?.held?.(dir));
     if (dir !== undefined && hold !== undefined) holds.set(dir, hold);
   }
   const { go, kept: stays } = judged(root, crs, items, whole, holds);
@@ -639,25 +661,58 @@ async function cleanupUnderLease(
     recordResource(root, crs, { ...held, state: "released" });
   };
   const own = ownFolders(readResources(root, crs));
+  /** What was tried and how it went, so what is judged by its folder is tried once. */
+  const tried = new Set<CleanupItem>();
+  const wentOrStayed = (item: CleanupItem, why: string | undefined): void => {
+    if (why !== undefined) {
+      kept.push({ item, why });
+      release(item);
+      return;
+    }
+    recordResource(root, crs, {
+      kind: item.kind,
+      ...(item.id !== undefined ? { id: item.id } : { path: item.path as string }),
+      state: "removed",
+    });
+    removed.push(item);
+  };
+  /**
+   * Remove a harness's files in one go, with its records locked and looked at again: what was
+   * activated or began since this cleanup looked keeps every one of them.
+   */
+  const removeFiles = async (dir: string): Promise<void> => {
+    const files = items.filter(
+      (item) => HARNESS_FILES.has(item.kind) && about(item) && folderOf(item, folders) === dir,
+    );
+    const held = await whileUnheld(dir, () => {
+      for (const item of files) {
+        tried.add(item);
+        let why = keptFor(root, crs, item, new Set());
+        try {
+          if (why === undefined) removeFile(root, crs, item);
+        } catch {
+          why = "it could not be removed";
+        }
+        wentOrStayed(item, why);
+      }
+    });
+    if (held !== undefined) throw new SessionError("conflict", held);
+  };
   for (const item of items) {
+    if (tried.has(item)) continue;
     if (!about(item)) {
       kept.push({ item, why: "it is in another folder, which has its own name to type" });
+      continue;
+    }
+    const dir = HARNESS_FILES.has(item.kind) ? folderOf(item, folders) : undefined;
+    if (dir !== undefined) {
+      await removeFiles(dir);
       continue;
     }
     try {
       // Looked at again here: what came before it in this cleanup is gone by now.
       const why = keptFor(root, crs, item, new Set()) ?? (await remove(root, crs, item, opts));
-      if (why !== undefined) {
-        kept.push({ item, why });
-        release(item);
-        continue;
-      }
-      recordResource(root, crs, {
-        kind: item.kind,
-        ...(item.id !== undefined ? { id: item.id } : { path: item.path as string }),
-        state: "removed",
-      });
-      removed.push(item);
+      wentOrStayed(item, why);
     } catch (err) {
       // Access recorded since this cleanup looked: the entry stays, and the words say what ends it.
       const why = err instanceof HarnessHeldError ? err.forAnyone : "it could not be removed";
@@ -705,11 +760,15 @@ async function remove(
       return isThere(path) ? removeHarnessFolder(path, crs, readResources(root, crs)) : undefined;
     case "connection":
       return undefined;
-    default: {
-      if (isThere(path)) unlinkSync(path);
-      const top = folderOf(item, harnessFolders(readResources(root, crs)));
-      if (top !== undefined) removeEmptyParents(top, path);
+    default:
+      removeFile(root, crs, item);
       return undefined;
-    }
   }
+}
+
+/** Remove one file that can go, and the empty folders it leaves in a harness. */
+function removeFile(root: string, crs: string, { kind, path = "" }: CleanupItem): void {
+  if (isThere(path)) unlinkSync(path);
+  const top = folderOf({ kind, path }, harnessFolders(readResources(root, crs)));
+  if (top !== undefined) removeEmptyParents(top, path);
 }

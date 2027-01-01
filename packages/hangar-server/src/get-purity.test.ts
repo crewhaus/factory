@@ -293,6 +293,7 @@ describe("GET routes change nothing", () => {
         src: mintId("src"),
         name: "app",
         week: "2026-W48",
+        rh: mintId("rh"),
         chg: mintId("chg"),
         criterion: "dates-local",
         dataset: "cases",

@@ -42,6 +42,7 @@ import {
   readReflections,
   readSession,
   readSources,
+  sessionExists,
   transition,
   underLease,
   updateHead,
@@ -160,8 +161,23 @@ export function leaveOut(
   );
 }
 
+/**
+ * Refuse to cancel a setup whose build a person activated: what is left is a harness of its own.
+ * Asked before the session is taken, which what still runs on the harness may hold.
+ */
+function refuseActivated(root: string, crs: string): void {
+  const { state, harness } = readSession(root, crs).head;
+  if (state !== "activated") return;
+  const named = typeof harness?.id === "string" ? ` ${harness.id}` : "";
+  throw new SessionError(
+    "illegal",
+    `This harness is activated, so its setup can't be cancelled any more. Stop the harness instead: crewhaus daemon stop${named}`,
+  );
+}
+
 /** Cancel a session: it takes no more changes, and what it made waits for a cleanup. */
 export function cancelSession(root: string, crs: string, opts: StepMove = {}): SessionHead {
+  if (sessionExists(root, crs)) refuseActivated(root, crs);
   const command = { kind: "creation.cancel", cmd: opts.cmd } as const;
   return underLease(
     root,

@@ -145,6 +145,7 @@ import {
 } from "@crewhaus/harness-supervisor";
 import { EXPORT_JOB_KIND } from "@crewhaus/harness-supervisor/job-kinds";
 import { type PortChecker, runPreflight } from "@crewhaus/preflight";
+import { sandboxAvailableFromEnv } from "@crewhaus/sandbox";
 import { type HomeSecrets, type KeychainPort, createHomeSecrets } from "@crewhaus/secrets-manager";
 import {
   type AccessView,
@@ -412,6 +413,7 @@ import type { V1Deps } from "./v1/context";
 import { sessionVisibleToRequest } from "./v1/creation-sessions";
 import { scopedNamer } from "./v1/decided-by";
 import { decisionView } from "./v1/decisions";
+import { dropLeftInputs } from "./v1/harness-jobs";
 import { indexedNow } from "./v1/knowledge-index-sweep";
 import { QUEUE_EXPIRY_SWEEP } from "./v1/recovery";
 import { createV1Router, daemonStateOf } from "./v1/router";
@@ -3926,6 +3928,17 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         ...(job.needs.length > 0 ? { needs: [...job.needs] } : {}),
         ...(job.decider !== undefined ? { decider: job.decider } : {}),
       }),
+    jobEnded: async (jobId) => {
+      await processes.jobs.ended(jobId);
+      await controlService.jobs.idle();
+      return processes.jobs.recent(Number.MAX_SAFE_INTEGER).find((job) => job.jobId === jobId);
+    },
+    cancelJob: (jobId) => void processes.jobs.cancel(jobId),
+    harnessAtWork: (dir) =>
+      [...processes.jobs.pending(), ...processes.jobs.running()].some(
+        (job) => job.harnessDir === dir,
+      ),
+    sandboxFor: (dir) => sandboxAvailableFromEnv(mergedSpawnEnv(env, dir).env),
     ...(processes.apiRunCapacity !== undefined
       ? { apiRunCapacity: processes.apiRunCapacity.bind(processes) }
       : {}),
@@ -4558,6 +4571,22 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         `hangar-server: process boot failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       return { adopted: 0, lost: 0, jobs: 0 };
+    })
+    // What a person typed for a rehearsal stays only while a job is still to read it.
+    .then((booted) => {
+      const waiting = new Set(
+        [...processes.jobs.pending(), ...processes.jobs.running()].flatMap((job) =>
+          job.commandId !== undefined ? [job.commandId] : [],
+        ),
+      );
+      for (const { dir } of registry.list()) {
+        try {
+          dropLeftInputs(dir, waiting);
+        } catch (err) {
+          onWarn(`hangar-server: a typed job was not removed: ${(err as Error).message}`);
+        }
+      }
+      return booted;
     })
     // Command recovery last: after adoption and the job restore, so it judges an accurate
     // process picture and the receipts the restore already moved.

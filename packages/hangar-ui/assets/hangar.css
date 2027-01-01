@@ -994,10 +994,7 @@ button.tab {
 .project-action {
   margin-top: 6px;
 }
-/* A badge that says why wraps; a link among words is told apart by more than its color. */
-.project-row .status-badge {
-  white-space: normal;
-}
+/* A link among words is told apart by more than its color. */
 .project-row a,
 .project-part a,
 .project-quote a {
@@ -1481,9 +1478,6 @@ dl.kv dd {
 .editor-body {
   font-size: 0.84375rem;
 }
-.foot-version {
-  white-space: nowrap;
-}
 
 /* A toast is shown here and spoken through the live regions (ui/live.js);
    the box itself is not a live region, so nothing is read twice. */
@@ -1694,6 +1688,8 @@ dialog.modal::backdrop {
   overflow: auto;
 }
 .modal-body {
+  /* An id wider than the dialog breaks, so nothing in it is read sideways. */
+  overflow-wrap: anywhere;
   margin: 6px 0;
 }
 .modal-actions {
@@ -2486,17 +2482,24 @@ dialog.sheet {
    Readability, density.
    ========================================================================== */
 
-/* A state in words beside its mark (dom.js statusBadge). */
+/* A state in words beside its mark (dom.js statusBadge). One that says why is a sentence: it
+   wraps where its line is too narrow, whatever the font, and never before that. In a table,
+   which scrolls in its own box, it stays on one line. */
 .status-badge {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   padding: 1px 7px;
   border: 1px solid var(--boundary);
-  border-radius: 999px;
+  border-radius: 0.85rem;
   font-size: 0.71875rem;
   color: var(--ink);
   background: var(--panel-3);
+  overflow-wrap: anywhere;
+}
+:is(td, th) .status-badge {
   white-space: nowrap;
 }
 .status-badge .dot {
@@ -3664,6 +3667,26 @@ dialog.assistant-full .assistant-body {
 .create-add {
   display: grid;
   gap: 12px;
+}
+.create-page [hidden] {
+  display: none;
+}
+.create-gates {
+  display: grid;
+  /* A long command scrolls in its own box, and never widens the page. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.create-gates p {
+  margin: 0 0 4px;
+}
+.create-page p.wrap,
+.create-page pre.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .create-foot {
   display: grid;

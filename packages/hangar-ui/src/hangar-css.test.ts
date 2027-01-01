@@ -52,12 +52,24 @@ test("the offer to show what changed stays in sight, and covers no control in us
 
 test("words a person wrote wrap: between them where they can, and inside one that is too long", () => {
   // A claim is prose, so it is never broken inside a word that would fit the next line.
-  for (const selector of [".proof-claims", ".check-list .reason,\n.case-grades"]) {
+  for (const selector of [".modal-body", ".proof-claims", ".check-list .reason,\n.case-grades"]) {
     expect(rule(selector)).toContain("overflow-wrap: anywhere;");
   }
   const broken = [...CSS.matchAll(/([^{}]*)\{[^{}]*word-break: break-all;/g)].map((m) => m[1]);
   expect(broken.length).toBeGreaterThan(0);
   for (const selectors of broken) expect(selectors).not.toMatch(/\.proof-claims|\.reason/);
+});
+
+test("a badge never widens its page: it wraps, but for one in a table that scrolls", () => {
+  const badge = rule(".status-badge");
+  expect(badge).toContain("max-width: 100%;");
+  expect(badge).not.toContain("nowrap");
+  // No screen says otherwise for its own badges: a table's are the one exception.
+  const held = [...CSS.matchAll(/([^{}]*)\{[^{}]*white-space: nowrap;/g)].map((m) => m[1] ?? "");
+  expect(held.length).toBeGreaterThan(10);
+  expect(held.filter((s) => s.includes(".status-badge")).map((s) => s.trim())).toEqual([
+    ":is(td, th) .status-badge",
+  ]);
 });
 
 test("the criterion an address asks to see shows its ring however the person came", () => {

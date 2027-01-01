@@ -308,6 +308,7 @@ export {
   type RollbackAnswer,
   type RollbackRequest,
   reconcileRollback,
+  otherBuildRuns,
   rollbackDeployment,
 } from "./rollback";
 export { CREATION_ACTIVATION_GATES, collectGateFacts } from "./areas/creation-gates";

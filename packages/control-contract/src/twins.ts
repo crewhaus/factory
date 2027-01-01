@@ -63,7 +63,9 @@ export const CLI_VERBS = deepFreeze({
     "wake",
   ],
   approvals: ["show", "grant", "deny", "supersede", "defer", "rules", "revoke"],
-  deploy: ["activate", "list", "approve"],
+  deploy: ["activate", "gates", "rollback", "list", "approve"],
+  compile: ["crewhaus.yaml"],
+  rehearse: ["run", "list", "show"],
   access: ["members", "tokens", "revoke", "unlink"],
   commands: ["list", "show"],
   runs: ["list", "show", "cancel", "resume", "inspect", "retry"],
@@ -139,6 +141,10 @@ export const CLI_VERBS = deepFreeze({
     "answer",
     "agree",
     "generate",
+    "build",
+    "rehearse",
+    "gates",
+    "activate",
     "resume",
     "cancel",
     "cleanup",
@@ -228,6 +234,8 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point
   "{dir}": /^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]*$/,
   "{dep}": DEPLOYMENT_ID_RE,
+  /** The deployment a rollback leaves. */
+  "{from}": DEPLOYMENT_ID_RE,
   "{psn}": /^psn_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pcl}": /^pcl_[0-9a-hjkmnp-tv-z]{26}$/,
   "{pgr}": /^pgr_[0-9a-hjkmnp-tv-z]{26}$/,
@@ -285,6 +293,7 @@ export const TWIN_PLACEHOLDERS = deepFreeze({
   "{week}": ISO_WEEK_RE,
   "{crs}": /^crs_[0-9a-hjkmnp-tv-z]{26}$/,
   "{csrc}": /^csrc_[0-9a-hjkmnp-tv-z]{26}$/,
+  "{rh}": /^rh_[0-9a-hjkmnp-tv-z]{26}$/,
   "{outcome}": new RegExp(`^(?:${CREATION_OUTCOMES.join("|")})$`),
   "{question}": CREATION_QUESTION_RE,
   // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing control characters is the point

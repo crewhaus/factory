@@ -18,6 +18,9 @@ import { openHangarRegistry } from "@crewhaus/harness-registry";
 import type { Fleet } from "./seed/fleet";
 import type { HomeAddress } from "./session";
 
+type JobRunner = NonNullable<ProcessLayerOptions["runJob"]>;
+type JobStore = Parameters<NonNullable<ProcessLayerOptions["wrapJobStore"]>>[0];
+
 export type RecordedNotifications = {
   readonly os: Delivery[];
   readonly webhook: Array<{ readonly delivery: Delivery; readonly url: string }>;
@@ -64,6 +67,11 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
   const now = opts.now ?? Date.now;
   const notifications: RecordedNotifications = { os: [], webhook: [] };
   const onWarn = (): void => {};
+  // A job this Home is given to run settles its receipt as one that Home runs itself does.
+  // The adapter that moves it exists once the server does, so both ends are joined late.
+  const given = opts.runJob;
+  let store: JobStore | undefined;
+  let settling: { readonly store: JobStore; readonly run: JobRunner } | undefined;
 
   const processLayer =
     opts.ops === undefined && opts.runJob === undefined
@@ -78,7 +86,18 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
           noPreflight: true,
           ...(opts.ops !== undefined ? { ops: opts.ops } : {}),
           ...(opts.clock !== undefined ? { clock: opts.clock } : {}),
-          ...(opts.runJob !== undefined ? { runJob: opts.runJob } : {}),
+          ...(given !== undefined
+            ? {
+                runJob: (job, ctx) => (settling?.run ?? given)(job, ctx),
+                wrapJobStore: (own) => {
+                  store = own;
+                  return {
+                    append: (record) => (settling?.store ?? own).append(record),
+                    read: () => own.read(),
+                  };
+                },
+              }
+            : {}),
         });
 
   const pluginsDir = join(scratch, "plugins");
@@ -107,6 +126,10 @@ export function bootHome(fleet: Fleet, opts: BootHomeOptions = {}): Home {
     ...(opts.assistant !== undefined ? { assistant: opts.assistant } : {}),
     ...(opts.github !== undefined ? { github: opts.github } : {}),
   });
+  if (given !== undefined && store !== undefined) {
+    const { jobs } = server.controlService;
+    settling = { store: jobs.wrapStore(store), run: jobs.wrapRun(given) };
+  }
   const { bootPath, token } = server;
   if (bootPath === undefined || token === undefined) {
     throw new Error("Home booted without auth, which no journey asks for");

@@ -207,6 +207,10 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
       answer: "person",
       agree: "person",
       generate: "person",
+      build: "person",
+      rehearse: "person",
+      gates: "reads",
+      activate: "person",
       resume: "person",
       cancel: "person",
       cleanup: "person",
@@ -296,6 +300,8 @@ export const VERB_STARTERS: Readonly<Record<string, Row>> = deepFreeze<Record<st
       // Home queues it once a version is approved; an agent's tool may not.
       activate: asks("deploy-activate-cmd.ts", "agentToolRefusal"),
       gates: "anyone",
+      // The job Home runs for an activated build, in no inventory: a person never types it.
+      _install: asks("deploy-install-cmd.ts", "agentToolRefusal"),
       list: "reads",
     },
   },
