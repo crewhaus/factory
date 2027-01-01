@@ -17,6 +17,7 @@ import appJs from "../../assets/js/app.js" with { type: "text" };
 import assistantAskJs from "../../assets/js/assistant/ask.js" with { type: "text" };
 import assistantModelJs from "../../assets/js/assistant/model.js" with { type: "text" };
 import assistantPanelJs from "../../assets/js/assistant/panel.js" with { type: "text" };
+import assistantPlanJs from "../../assets/js/assistant/plan.js" with { type: "text" };
 import assistantSuggestionJs from "../../assets/js/assistant/suggestion.js" with { type: "text" };
 import destinationsJs from "../../assets/js/destinations.js" with { type: "text" };
 import domJs from "../../assets/js/dom.js" with { type: "text" };
@@ -72,6 +73,9 @@ import v1Js from "../../assets/js/v1.js" with { type: "text" };
 import accessViewJs from "../../assets/js/views/access.js" with { type: "text" };
 import activityViewJs from "../../assets/js/views/activity.js" with { type: "text" };
 import advisorViewJs from "../../assets/js/views/advisor.js" with { type: "text" };
+import assistantActionsViewJs from "../../assets/js/views/assistant-actions.js" with {
+  type: "text",
+};
 import channelsViewJs from "../../assets/js/views/channels.js" with { type: "text" };
 import connectionsViewJs from "../../assets/js/views/connections.js" with { type: "text" };
 import controlViewJs from "../../assets/js/views/control.js" with { type: "text" };
@@ -126,6 +130,7 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/assistant/ask.js": asset(assistantAskJs, "ask.js"),
   "/assets/js/assistant/model.js": asset(assistantModelJs, "model.js"),
   "/assets/js/assistant/panel.js": asset(assistantPanelJs, "panel.js"),
+  "/assets/js/assistant/plan.js": asset(assistantPlanJs, "plan.js"),
   "/assets/js/assistant/suggestion.js": asset(assistantSuggestionJs, "suggestion.js"),
   "/assets/js/destinations.js": asset(destinationsJs, "destinations.js"),
   "/assets/js/dom.js": asset(domJs, "dom.js"),
@@ -186,6 +191,7 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/util.js": asset(utilJs, "util.js"),
   "/assets/js/views/activity.js": asset(activityViewJs, "activity.js"),
   "/assets/js/views/advisor.js": asset(advisorViewJs, "advisor.js"),
+  "/assets/js/views/assistant-actions.js": asset(assistantActionsViewJs, "assistant-actions.js"),
   "/assets/js/views/channels.js": asset(channelsViewJs, "channels.js"),
   "/assets/js/views/connections.js": asset(connectionsViewJs, "connections.js"),
   "/assets/js/views/control.js": asset(controlViewJs, "control.js"),

@@ -11,12 +11,16 @@
  * entry never imports `./delegation`. The pure functions over them (`effectiveRuleState`,
  * `authorizeDelegated`, `renderConsequences`, `decidedByText`) are `./delegation`'s.
  *
+ * An owner's rules for Home's assistant (#523) are Home's own, over harnesses it names: the
+ * `home.delegations.*` operations read, turn on and end them, and no `delegations.*` one
+ * does. A receipt under such a rule names the member who confirmed as its actor.
+ *
  * A rule is a `rule_` id on the core's `rule` ref kind; this module declares no new id
  * grammar, ref kind or path parameter. No action is wired by this module: an action is
  * registered by the area that performs it.
  */
 import type { CommandReceipt } from "../commands.js";
-import { HARNESS_COMMAND, NOT_MODEL_BOUND, READ } from "../operations/shared.js";
+import { HARNESS_COMMAND, NOT_MODEL_BOUND, READ, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule } from "./types.js";
 
@@ -361,6 +365,8 @@ export type DelegationDetail = {
   readonly revisions: readonly DelegationRevisionView[];
   readonly log: readonly DelegationLogView[];
   readonly truncated?: { readonly reason: string; readonly verb?: string };
+  /** On a rule over several harnesses: it covers some the reader may not see. */
+  readonly hidesHarnesses?: true;
 };
 
 export type DelegationPreviewRequest = {
@@ -426,6 +432,18 @@ export type DelegationPauseRequest = {
   readonly reason?: "paused-by-member";
 };
 
+/** `home.delegations.preview`: the page of a rule for the assistant with these terms. */
+export type HomeDelegationPreviewRequest = {
+  readonly terms: DelegationTermsRequest;
+};
+
+/** `home.delegations.enable`: turn it on, from the page that was read. */
+export type HomeDelegationEnableRequest = {
+  readonly terms: DelegationTermsRequest;
+  readonly consequencesDigest: string;
+  readonly confirm: string;
+};
+
 /** A delegation command's answer: its receipt, and the rule or request it wrote. */
 export type DelegationAnswer = {
   readonly receipt: CommandReceipt;
@@ -451,6 +469,11 @@ const TWINS = {
 } as const;
 
 const RULE_PATH = "/api/v1/harnesses/{h}/delegations";
+
+const HOME_RULE_PATH = "/api/v1/home/delegations";
+
+const homeRuleVerb = (id: string, args = ""): string =>
+  `\`crewhaus api ${id}${args}\` sends the same request; \`crewhaus delegations\` is about one harness's own rules.`;
 
 const LIVE_ONWARD = ["revised", "suspended", "revoked", "expired", "exhausted"] as const;
 
@@ -585,6 +608,68 @@ export const DELEGATION_MODULE = {
         "The CLI has no verb for this; `crewhaus api delegations.watches.keep` calls it.",
       qualifiers: [],
     },
+    {
+      ...READ,
+      id: "home.delegations.list",
+      method: "GET",
+      path: HOME_RULE_PATH,
+      permission: "home.read",
+      request: "listQuery",
+      response: "delegationList",
+      cliTwin: null,
+      noTwinReason: homeRuleVerb("home.delegations.list"),
+      qualifiers: [],
+    },
+    {
+      ...READ,
+      id: "home.delegations.get",
+      method: "GET",
+      path: `${HOME_RULE_PATH}/{rule}`,
+      permission: "home.read",
+      request: "noBody",
+      response: "delegationDetail",
+      cliTwin: null,
+      noTwinReason: homeRuleVerb("home.delegations.get"),
+      qualifiers: [],
+    },
+    {
+      ...READ,
+      id: "home.delegations.preview",
+      method: "POST",
+      path: `${HOME_RULE_PATH}/preview`,
+      permission: "home.settings.manage",
+      request: "homeDelegationPreviewRequest",
+      response: "delegationPage",
+      noReceiptReason: "a read-only page: it changes nothing",
+      cliTwin: null,
+      noTwinReason: homeRuleVerb("home.delegations.preview", " --body-file <file>"),
+      qualifiers: [],
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "home.delegations.enable",
+      method: "POST",
+      path: HOME_RULE_PATH,
+      permission: "home.settings.manage",
+      request: "homeDelegationEnableRequest",
+      response: "delegationAnswer",
+      cliTwin: null,
+      noTwinReason: homeRuleVerb("home.delegations.enable", " --body-file <file>"),
+      qualifiers: ["human-only"],
+      modelBound: { confirm: NOT_MODEL_BOUND.name },
+    },
+    {
+      ...WORKSPACE_COMMAND,
+      id: "home.delegations.revoke",
+      method: "POST",
+      path: `${HOME_RULE_PATH}/{rule}/revoke`,
+      permission: "home.settings.manage",
+      request: "delegationRevokeRequest",
+      response: "delegationAnswer",
+      cliTwin: null,
+      noTwinReason: homeRuleVerb("home.delegations.revoke"),
+      qualifiers: ["human-only"],
+    },
   ],
   refKinds: [],
   eventFamilies: [
@@ -675,6 +760,20 @@ export const DELEGATION_MODULE = {
       idempotent: true,
       effect: "local",
       cliTwin: TWINS.apply,
+    },
+    {
+      id: "home.delegations.enable",
+      permission: "home.settings.manage",
+      idempotent: false,
+      effect: "local",
+      cliTwin: null,
+    },
+    {
+      id: "home.delegations.revoke",
+      permission: "home.settings.manage",
+      idempotent: true,
+      effect: "local",
+      cliTwin: null,
     },
   ],
   permissions: [

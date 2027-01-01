@@ -1,5 +1,5 @@
 /**
- * The assistant's part of the home area: its three rows, who may use it, and what its
+ * The assistant's part of the home area: its rows, who may use it, and what its
  * requests take.
  */
 import { describe, expect, test } from "bun:test";
@@ -82,6 +82,25 @@ describe("what the assistant's requests take", () => {
       );
     }
     expect(takes("assistantAskRequest", { ...ok, question: "x".repeat(4000) })).toBe(true);
+  });
+
+  test("a confirmation names one plan by its number and its digest, and nothing else", () => {
+    const ok = { plan: 1, planDigest: "a".repeat(64) };
+    expect(takes("assistantActRequest", ok)).toBe(true);
+    for (const wrong of [
+      { plan: 1 },
+      { planDigest: ok.planDigest },
+      { ...ok, plan: 0 },
+      { ...ok, plan: 1.5 },
+      { ...ok, planDigest: "A".repeat(64) },
+      { ...ok, planDigest: "a".repeat(63) },
+      // What it runs is what Home holds: a caller hands it no operation.
+      { ...ok, operations: [{ operation: "controls.pause" }] },
+    ]) {
+      expect(`${JSON.stringify(wrong)} ${takes("assistantActRequest", wrong)}`).toBe(
+        `${JSON.stringify(wrong)} false`,
+      );
+    }
   });
 
   test("caps inside their bounds, and a provider's short name", () => {

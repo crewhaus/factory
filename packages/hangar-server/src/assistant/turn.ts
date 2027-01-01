@@ -1,8 +1,9 @@
 /**
  * One question and its answer. The question is scrubbed, checked at `api` and tagged; the
  * object asked about is read for the member; then the model reads more through the closed
- * list of tools, or suggests an action, until it answers in words. It has no tool that
- * changes anything, and nothing here does either.
+ * list of tools, or suggests an action, until it answers in words. Under an owner's rule it
+ * may also propose a plan (`./act.ts`). No tool changes anything, and nothing here does
+ * either: a plan waits, held by Home, until the member confirms it (`../v1/assistant-act.ts`).
  *
  * A turn is bounded: model calls, reads, tokens, stored text, and one deadline joined with
  * the request's own end. Each read is decided on the access records as they stand at that
@@ -15,15 +16,12 @@
  */
 import { classifyBoundary } from "@crewhaus/boundary-classifier";
 import type { AssistantAnswer, AssistantUsedToday } from "@crewhaus/control-contract";
-import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { costOf } from "@crewhaus/creation-engine";
 import { tagContent } from "@crewhaus/run-context";
 import type { AssistantSettings } from "../settings";
 import type { V1Context } from "../v1/context";
 import { V1Error } from "../v1/errors";
-import { OPERATION_BY_ID } from "../v1/match";
-import { entryOf } from "../v1/resolve";
-import { twinVerb } from "../v1/twin-verb";
+import { ACT_TOOL, NO_SUCH_TOOL, actSpec, createActing, proposalDeps } from "./act";
 import type { Conversation } from "./conversations";
 import {
   LOCAL_LAYERS_ONLY,
@@ -41,7 +39,7 @@ import type {
   AssistantToolCall,
   AssistantToolResult,
 } from "./port";
-import { type AskScope, FIRST_READS, freshAccess } from "./scope";
+import { type AskScope, FIRST_READS } from "./scope";
 import type { Assistant } from "./service";
 import { agreementEnded } from "./states";
 import { createSuggestions } from "./suggest";
@@ -61,6 +59,9 @@ const SYSTEM = [
   "You can read and suggest; you cannot do anything. Use `suggest` only when an action would plainly help with what the person asked. They decide.",
   "Answer in plain text. No links and no markup.",
 ].join("\n\n");
+
+/** Added only to a call that is offered the tool it speaks of. */
+const SYSTEM_ACT = `${SYSTEM}\n\nWhen the person asks for something to be done, you may propose a plan with \`act\`. Home shows it to them, and nothing is done before they confirm it.`;
 
 const refusedQuestion = (): V1Error =>
   new V1Error({
@@ -197,29 +198,24 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
     }
   };
 
-  const suggestions = createSuggestions(() => {
-    const access = freshAccess(ctx);
-    return {
-      harness: { id: harness, name: scope.harness.name },
-      about: { ref: scope.ref, kind: scope.kind },
-      now: ctx.deps.now(),
-      operations: OPERATION_BY_ID,
-      actsOn: ctx.actsOn,
-      harnessNamed: (name) => entryOf(ctx.deps, name)?.id,
-      bodyFits: (op, body) =>
-        (SCHEMAS as Readonly<Record<string, { safeParse(v: unknown): { success: boolean } }>>)[
-          op.request
-        ]?.safeParse(body).success === true,
-      mayRun: (permission) =>
-        access.authorize(permission, permission.startsWith("h.") ? { harness } : undefined).allow,
-      twin: (op, params) => twinVerb(op, params) ?? null,
-    };
-  });
+  const checks = () => proposalDeps(ctx, scope);
+  const suggestions = createSuggestions(checks);
+
+  /**
+   * Whether anything in this conversation read as instructions: the question, an earlier turn
+   * (its answer comes back as context), a record the model was shown, or one kept from it.
+   */
+  const suspicious = (): boolean =>
+    question.suspicious ||
+    conversation.suspicious ||
+    context.warned > 0 ||
+    context.withheld.some((one) => one.reason === "instructions");
+  const acting = createActing({ ctx, assistant, conversation, turn, scope, suspicious, checks });
 
   /** One read for the member, as the text the model is given. */
   const read = async (name: string, given: unknown): Promise<string> => {
     const tool = READ_TOOLS.get(name);
-    if (tool === undefined) return "There is no such tool.";
+    if (tool === undefined) return NO_SUCH_TOOL;
     const checked = checkedInput(tool, given);
     if (!checked.ok) return checked.refused;
     const call = tool.call(checked.input, harness);
@@ -277,7 +273,7 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
       warned: context.warned,
       toolCalls,
       suggestions: suggestions.kept.length,
-      dropped: suggestions.dropped.length,
+      dropped: suggestions.dropped.length + acting.dropped(),
       outcome,
     });
   };
@@ -329,6 +325,8 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
       }
       const final = call === MODEL_CALLS_MAX || toolCalls >= TOOL_CALLS_MAX;
       if (final) messages = inWords(messages);
+      // Decided again before every call: what was read since may have taken it away.
+      const act = final ? undefined : await acting.offered();
       // Sent from here on: until its answer is counted, what it cost is not known.
       const before = spent.costUsdMicros;
       spent.costUsdMicros = null;
@@ -336,9 +334,9 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
         model.complete({
           connection: asked,
           stillAgreed: () => endedBy() === undefined,
-          system: SYSTEM,
+          system: act === undefined ? SYSTEM : SYSTEM_ACT,
           messages,
-          tools: final ? [] : tools,
+          tools: final ? [] : act === undefined ? tools : [...tools, actSpec(act.operations)],
           maxTokens: CALL_TOKENS_MAX,
           signal,
         }),
@@ -358,7 +356,12 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
         }
         toolCalls += 1;
         if (name === SUGGEST_TOOL) suggestions.propose(given);
-        const said = name === SUGGEST_TOOL ? "noted" : await read(name, given);
+        const said =
+          name === SUGGEST_TOOL
+            ? "noted"
+            : name === ACT_TOOL
+              ? await acting.propose(given)
+              : await read(name, given);
         results.push({ type: "tool_result", id: callId, text: said });
       }
       messages = [
@@ -371,19 +374,22 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
     const answer = text === "" ? "The model gave no answer." : text;
     conversations.settle(conversation.id, {
       exchange: { question: question.text, answer },
-      suspicious: question.suspicious || context.warned > 0,
+      suspicious: suspicious(),
     });
     end(outcome);
+    const { plan, actWithheld } = await acting.finish();
     return {
       conversation: conversation.id,
       turn,
-      kind: suggestions.kept.length > 0 ? "suggestion" : "answer",
+      kind: suggestions.kept.length > 0 || plan !== undefined ? "suggestion" : "answer",
       text: answer,
       used: context.used,
       withheld: context.withheld,
       warned: context.warned,
       suggestions: suggestions.kept,
-      dropped: suggestions.dropped.length,
+      dropped: suggestions.dropped.length + acting.dropped(),
+      ...(plan !== undefined ? { plan } : {}),
+      ...(actWithheld === true ? { actWithheld } : {}),
       usage: {
         ...spent,
         model: last?.model ?? asked.model,
@@ -396,9 +402,7 @@ export async function runTurn(input: TurnInput): Promise<AssistantAnswer> {
     };
   } catch (err) {
     if (outcome === "answered") throw err;
-    conversations.settle(conversation.id, {
-      suspicious: question.suspicious || context.warned > 0,
-    });
+    conversations.settle(conversation.id, { suspicious: suspicious() });
     // A port that found another connection sent nothing: the turn ends with that state's words.
     const ended = err instanceof V1Error ? undefined : endedBy();
     if (ended !== undefined) outcome = "stopped";

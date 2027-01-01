@@ -27,7 +27,7 @@ import type { Fleet, SeededHarness } from "../seed/fleet";
 import type { InspectSeed } from "../seed/inspect";
 import type { ExpectedStatus, Session } from "../session";
 import { settle } from "../settle";
-import { modelOnLoopback, turnAssistantOn } from "./assistant-shared";
+import { letAssistantAct, modelOnLoopback, turnAssistantOn } from "./assistant-shared";
 import type { JourneyScope } from "./journey";
 import { type PlantedQuality, plantQuality } from "./planted-evals";
 
@@ -93,7 +93,8 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     seed,
     ...(harness.inspect !== undefined ? { proof: { sessionId: harness.inspect.evalSession } } : {}),
   });
-  // The assistant is on, so what it adds to a page, its panel and its card are swept too.
+  // The assistant is on, and may pause this harness, so what it adds to a page, its panel, its
+  // cards and its rules are swept too.
   const model = modelOnLoopback(scope);
   model.script({
     content: [
@@ -103,11 +104,17 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
         name: "suggest",
         input: { operation: "controls.pause", params: {}, body: {}, reason: "To be safe." },
       },
+      {
+        type: "tool_use",
+        name: "act",
+        input: { operations: [{ operation: "controls.pause" }] },
+      },
     ],
   });
-  const home = bootHome(fleet, { assistant: model.options });
+  const home = bootHome(fleet, { assistant: { ...model.options, actReleased: true } });
   scope.defer(() => home.stop());
   await turnAssistantOn(home);
+  await letAssistantAct(home, harness.id, "controls.pause");
   // One installed plugin, waiting for the owner's OK, so the plugin review is swept.
   mkdirSync(join(home.pluginsDir, "notes-pane"), { recursive: true });
   writeFileSync(
@@ -383,6 +390,29 @@ export function screenStates(
         await page.locator(".assistant-used > summary").first().click();
       },
       leave: closeAssistant,
+    },
+    {
+      template: "#/h/:id",
+      state: "assistant plan, cancelled",
+      route: h("#/h/:id"),
+      open: async (page) => {
+        await openAssistant(page);
+        await page.locator("#assistant-question").fill("Please pause it.");
+        await page.keyboard.press("Enter");
+        await waitFor(page, "[data-assistant] .plan", "the plan's card");
+        await page.locator(".plan").getByRole("button", { name: "Cancel" }).click();
+        await page.locator(".plan").getByText("Nothing was done").waitFor({ timeout: 10_000 });
+      },
+      leave: closeAssistant,
+    },
+    {
+      template: "#/settings/home",
+      state: "assistant rule choices",
+      route: "#/settings/home",
+      open: async (page) => {
+        await page.getByRole("button", { name: "Let the assistant carry out actions" }).click();
+        await waitFor(page, ".assistant-choices", "the choices of a rule for the assistant");
+      },
     },
     {
       template: "#/settings/home",
@@ -1010,7 +1040,11 @@ export async function enterState(session: Session, state: ScreenState): Promise<
 // ---------------------------------------------------------------------------
 
 /** One mocked answer: a JSON body at a status, for exactly this path. */
-type MockAnswer = { readonly pathname: string; readonly status: number; readonly body: unknown };
+export type MockAnswer = {
+  readonly pathname: string;
+  readonly status: number;
+  readonly body: unknown;
+};
 
 const enc = encodeURIComponent;
 /** The v1 quality reads, by the paths the contract gives them. */
@@ -1063,7 +1097,7 @@ export function qualityExpectedStatuses(
  * A state drawn from mocked answers: `open` installs them, reloads (the route was
  * already drawn unmocked) and waits for `ready`; `leave` removes exactly them.
  */
-function mockedState(
+export function mockedState(
   answers: readonly MockAnswer[],
   ready: string,
   what: string,

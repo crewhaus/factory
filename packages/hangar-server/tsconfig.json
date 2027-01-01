@@ -41,6 +41,7 @@
     { "path": "../quality-service" },
     { "path": "../run-context" },
     { "path": "../run-inspect" },
+    { "path": "../sandbox" },
     { "path": "../secrets-manager" },
     { "path": "../service-fakes" },
     { "path": "../spec" },

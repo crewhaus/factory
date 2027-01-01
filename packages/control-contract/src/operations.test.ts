@@ -88,6 +88,33 @@ const CORE_ROWS = [
     "commandAccepted",
   ],
   [
+    "deployments.gates",
+    "GET",
+    "/api/v1/harnesses/{h}/deployments/{dep}/gates",
+    "h.read",
+    "none",
+    "noBody",
+    "deploymentGatesAnswer",
+  ],
+  [
+    "deployments.prepare",
+    "POST",
+    "/api/v1/harnesses/{h}/builds",
+    "h.deploy",
+    "harness",
+    "deploymentPrepareRequest",
+    "commandAccepted",
+  ],
+  [
+    "deployments.rollback",
+    "POST",
+    "/api/v1/harnesses/{h}/deployments/rollback",
+    "h.deploy",
+    "harness",
+    "deploymentRollbackRequest",
+    "deploymentRollbackAnswer",
+  ],
+  [
     "controls.pause",
     "POST",
     "/api/v1/harnesses/{h}/controls/pause",
@@ -597,9 +624,8 @@ describe("the table holds together", () => {
     expect(OPERATIONS.length).toBeGreaterThanOrEqual(66);
   });
 
-  test("the core has exactly 67 rows, and rollback is not one of them", () => {
-    expect(CORE).toHaveLength(67);
-    expect(CORE.some((op) => op.id === "deployments.rollback")).toBe(false);
+  test("the core has exactly 70 rows", () => {
+    expect(CORE).toHaveLength(70);
   });
 
   // A kind another surface carries (the inbox) holds its twin itself, so its vocabulary is used.
@@ -611,13 +637,12 @@ describe("the table holds together", () => {
 
   test("every twin verb and placeholder is used, by a row or by a kind the CLI submits first", () => {
     // The inbox's two, Home's own model and its public address, which its owner sets in a
-    // terminal, and GitHub's delivery and callback, which no API caller submits: every
-    // quality kind has its row.
+    // terminal, and GitHub's delivery and callback and an activation's installation, which no
+    // API caller submits: every quality kind has its row.
     expect(cliFirst.map((op) => op.id).sort()).toEqual([
       "creation.model.set",
       "deployments.approve",
-      "deployments.prepare",
-      "deployments.rollback",
+      "deployments.install",
       "github.callback",
       "github.delivery",
       "graphs.resume",
@@ -822,7 +847,7 @@ describe("rows, pinned", () => {
       op.response,
     ]);
     expect(actual).toEqual(CORE_ROWS.map((cells) => [...cells]));
-    expect(actual).toHaveLength(67);
+    expect(actual).toHaveLength(70);
   });
 
   test("each core command kind's permission, written apart from its row", () => {
@@ -910,7 +935,12 @@ describe("rows, pinned", () => {
       "maintainer-or-above": ["decisions.supersede"],
       "subject-assert": ["runs.create"],
       "creating-service": ["runs.cancel", "runs.get", "runs.list"],
-      "human-only": ["deployments.activate", "rules.create", "rules.revoke"],
+      "human-only": [
+        "deployments.activate",
+        "deployments.rollback",
+        "rules.create",
+        "rules.revoke",
+      ],
       self: [
         "access.devices.list",
         "access.devices.revoke",
@@ -995,6 +1025,9 @@ describe("rows, pinned", () => {
       ["harnesses.get", "harness show {hrn}"],
       ["deployments.list", "deploy list --harness {hrn}"],
       ["deployments.activate", "deploy activate {dep} --harness {hrn}"],
+      ["deployments.gates", "deploy gates {dep} --harness {hrn}"],
+      ["deployments.prepare", "compile crewhaus.yaml --stage"],
+      ["deployments.rollback", "deploy rollback --to {dep} --from {from} --harness {hrn}"],
       ["controls.pause", "daemon pause {hrn}"],
       ["controls.resume", "daemon resume {hrn}"],
       ["controls.drain", "daemon drain {hrn}"],
@@ -1073,8 +1106,7 @@ describe("rows, pinned", () => {
       ].sort(),
     );
     const receipted = CORE.filter((op) => op.receipt !== "none");
-    expect(receipted).toHaveLength(31);
-    // A build is prepared, and gone back to, by a command with no row of its own yet.
+    expect(receipted).toHaveLength(33);
     expect(CORE_MODULE.commandKinds).toHaveLength(33);
     expect(CORE_MODULE.commandKinds.every((kind) => kind.effect === "local")).toBe(true);
   });
@@ -1111,6 +1143,7 @@ describe("path params", () => {
         "lnk",
         "prn",
         "ref",
+        "rh",
         "rule",
         "run",
         "psn",
@@ -1133,6 +1166,7 @@ describe("path params", () => {
         "q",
         "draft",
         "item",
+        "cnv",
       ].sort(),
     );
     expect(isPathParam("nope", ["x"])).toBe(false);
@@ -1172,7 +1206,17 @@ describe("path params", () => {
   });
 
   test("prefixed params take their own prefix only", () => {
-    for (const prefix of ["dep", "cmd", "rule", "inv", "grt", "crd", "lnk", "dev"] as const) {
+    for (const prefix of [
+      "dep",
+      "cmd",
+      "rule",
+      "inv",
+      "grt",
+      "crd",
+      "lnk",
+      "dev",
+      "cnv",
+    ] as const) {
       expect(isPathParam(prefix, [mintId(prefix)])).toBe(true);
       expect(isPathParam(prefix, [mintId("prn")])).toBe(false);
     }
@@ -1197,6 +1241,44 @@ describe("path params", () => {
     expect(isPathParam("ref", [hrn, "decision"])).toBe(false);
     expect(isPathParam("ref", ["home", "session", "sess_0123456789abcdef"])).toBe(false);
     expect(isPathParam("ref", ["run_abcd1234"])).toBe(false);
+  });
+});
+
+describe("Home's own rules for the assistant, and the plan a member confirms", () => {
+  const row = (id: string) => {
+    const op = OPERATIONS.find((one) => one.id === id);
+    if (op === undefined) throw new Error(`no operation ${id}`);
+    return [
+      `${op.method} ${op.path}`,
+      op.permission,
+      op.receipt,
+      `${op.request} -> ${op.response}`,
+      op.qualifiers.join(","),
+    ].join(" | ");
+  };
+
+  test("two reads for whoever may read Home; the page and both changes for whoever manages it", () => {
+    const ids = OPERATIONS.map((op) => op.id).filter((id) => id.startsWith("home.delegations."));
+    expect(ids.map(row)).toEqual([
+      "GET /api/v1/home/delegations | home.read | none | listQuery -> delegationList | ",
+      "GET /api/v1/home/delegations/{rule} | home.read | none | noBody -> delegationDetail | ",
+      "POST /api/v1/home/delegations/preview | home.settings.manage | none | homeDelegationPreviewRequest -> delegationPage | ",
+      "POST /api/v1/home/delegations | home.settings.manage | workspace | homeDelegationEnableRequest -> delegationAnswer | human-only",
+      "POST /api/v1/home/delegations/{rule}/revoke | home.settings.manage | workspace | delegationRevokeRequest -> delegationAnswer | human-only",
+    ]);
+    // A harness's own rules keep their own rows.
+    expect(row("delegations.list")).toBe(
+      "GET /api/v1/harnesses/{h}/delegations | h.read | none | listQuery -> delegationList | ",
+    );
+    expect(COMMAND_KINDS["home.delegations.enable"].idempotent).toBe(false);
+    expect(COMMAND_KINDS["home.delegations.revoke"].idempotent).toBe(true);
+  });
+
+  test("a confirmed plan is a person's receipted command, never repeated by itself", () => {
+    expect(row("assistant.act")).toBe(
+      "POST /api/v1/assistant/turns/{cnv}/act | home.assistant.use | workspace | assistantActRequest -> assistantActed | human-only",
+    );
+    expect(COMMAND_KINDS["assistant.act"].idempotent).toBe(false);
   });
 });
 
@@ -1320,6 +1402,14 @@ describe("the creation area's rows", () => {
       "creation.resume",
       "creation.cancel",
       "creation.cleanup",
+      "creation.build",
+      "creation.rehearse",
+      "creation.gates",
+      "creation.activate",
+      "creation.corrections.add",
+      "rehearsals.list",
+      "rehearsals.get",
+      "rehearsals.create",
       "specs.get",
       "specs.commit",
       "specs.drafts.list",

@@ -10,7 +10,6 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -30,6 +29,7 @@ import { planGeneration } from "../plan";
 import { readAgreement, readIntent } from "./drafts";
 import { recordInitSession, recordMadeHarness } from "./init";
 import { runCreationJob } from "./jobs";
+import { runMadeStep } from "./making";
 import {
   type HarnessChecks,
   cleanup,
@@ -525,6 +525,17 @@ describe("a finished command", () => {
   const COMMANDS: Readonly<
     Record<Exclude<SessionCommandKind, "creation.start">, { first?: Run; run: Run }>
   > = {
+    ...(Object.fromEntries(
+      (["build", "rehearse", "activate"] as const).map((step) => [
+        `creation.${step}`,
+        {
+          first: (root: string, crs: string) =>
+            moveSession(root, crs, "generated", { harness: { id: null, dir: temp("made") } }),
+          run: (root: string, crs: string, cmd: string) =>
+            runMadeStep(root, crs, step, { cmd }, async () => ({ state: "succeeded" })),
+        },
+      ]),
+    ) as Record<`creation.${"build" | "rehearse" | "activate"}`, { first: Run; run: Run }>),
     "creation.sources.add": { run: (root, crs, cmd) => addToTray(root, crs, LINK, { cmd }) },
     "creation.sources.exclude": {
       first: (root, crs) => addToTray(root, crs, LINK),
@@ -574,12 +585,14 @@ describe("a finished command", () => {
     "creation.cleanup": { run: (root, crs, cmd) => cleanup(root, crs, [], { cmd }) },
   };
 
-  test("each of the thirteen leaves one row naming its receipt, with no content, and none when refused", async () => {
+  test("each command leaves one row naming its receipt, with no content, and none when refused", async () => {
     const kinds = CREATION_COMMAND_KINDS.map((row) => row.id as string).filter(
-      (id) => id.startsWith("creation.") && id !== "creation.model.set",
+      (id) =>
+        id.startsWith("creation.") &&
+        !["creation.model.set", "creation.corrections.add"].includes(id),
     );
     expect([...Object.keys(COMMANDS), "creation.start"].sort()).toEqual([...kinds].sort());
-    expect(kinds).toHaveLength(13);
+    expect(kinds).toHaveLength(16);
     for (const [kind, { first, run }] of Object.entries(COMMANDS)) {
       const root = home(`finished-${kind.replaceAll(".", "-")}`);
       const { crs } = open(root);
@@ -928,7 +941,7 @@ describe("cleanup", () => {
       new Set(["a folder on the way to it is a link"]),
     );
     expect(existsSync(join(whole, "crewhaus.yaml"))).toBe(true);
-    unlinkSync(h.dir);
+    renameSync(h.dir, join(temp("link"), "helper"));
     renameSync(whole, h.dir);
     const some = await h.clean({});
     expect(some.kept.map((k) => [k.item.kind, k.why])).toEqual([

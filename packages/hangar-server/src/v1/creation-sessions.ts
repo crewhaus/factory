@@ -7,6 +7,9 @@
  *   answers the same 404 as one that does not exist.
  * - Every change is one receipted command in Home's own ledger. Discovery, and reading with a
  *   model, run as jobs that end the receipt; everything else ends with the answer.
+ * - What acts on the harness a session made (building it, rehearsing it, activating it, one
+ *   example more) is a command in that harness's ledger, and needs the caller's own permission
+ *   on that harness beside the session. The session is held until the job behind it ended.
  * - A session that another command is changing answers 409 `session_busy` before anything is
  *   recorded, so the same request, key and all, runs once that command is done.
  * - A place on Home's computer (a folder, the demo checkout, how many folders Home looks in)
@@ -17,17 +20,24 @@ import { join } from "node:path";
 import { type AccessSnapshotRead, readModelConnection } from "@crewhaus/access-control";
 import {
   type CommandReceipt,
+  type CreationActivateRequest,
   type CreationAgreementRequest,
   type CreationAnswerRequest,
+  type CreationBuildRequest,
   type CreationCleanupRequest,
+  type CreationCorrectionRequest,
   type CreationGenerateRequest,
   type CreationIntentRequest,
   type CreationSourceRequest,
+  type CreationStartEnd,
   type CreationStartRequest,
+  type CreationStartView,
+  type CreationStartWhy,
   type ErrorCode,
   isId,
   mintId,
 } from "@crewhaus/control-contract";
+import { type LedgerRecord, readRehearsals } from "@crewhaus/control-records";
 import {
   fileAgreementApproval,
   outcomeOf,
@@ -53,24 +63,32 @@ import {
 } from "@crewhaus/creation-engine";
 import {
   type AgreementDraft,
+  type BeginStep,
+  HARNESS_AT_WORK,
   type HarnessChecks,
   SESSION_FILES_REFUSED,
   SessionError,
   type SessionHead,
   type SessionHolder,
   type SourceAdd,
+  type StepEnd,
   addToTray,
   answerQuestion,
   busyForCancel,
   cancelSession,
   cleanup,
   connectionSource,
+  currentBuild,
   editAgreement,
   editIntent,
+  holdMade,
   isFileError,
+  keepsRunning,
   leaveOut,
   listSessions,
+  madeHarness,
   madeItems,
+  markActivated,
   openSession,
   pathReconcilers,
   readSession,
@@ -78,19 +96,51 @@ import {
   registryReconciler,
   resume,
   runCreationJob,
+  runMadeStep,
   sessionBusy,
   sessionExists,
   sessionHolder,
   startedFolder,
   uploadToTray,
 } from "@crewhaus/creation-engine/session";
-import { createProcessOps, observeRunfile } from "@crewhaus/harness-supervisor";
-import { type RequestAccess, currentRequestAccess, isOwnerCaller } from "../access";
+import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
+import {
+  artifactOf,
+  createProcessOps,
+  installCommand,
+  observeRunfile,
+  readRunfile,
+} from "@crewhaus/harness-supervisor";
+import { BUILD_JOB_KIND, buildJobArgv } from "@crewhaus/harness-supervisor/job-kinds";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
+import {
+  type RequestAccess,
+  currentRequestAccess,
+  isOwnerCaller,
+  visibleToRequest,
+} from "../access";
 import { REGISTRY_MANAGE, REGISTRY_PATHS_NOTE, gateOnboarding } from "../onboarding";
 import { placeholderIssues } from "../spec-edit";
 import type { RefResolver, V1Context, V1Handler } from "./context";
+import {
+  activateBuild,
+  activationRefusal,
+  checkActivation,
+  gatesAnswer,
+  refuseServices,
+  servedDeployment,
+} from "./deployments";
 import { V1Error } from "./errors";
+import { addCorrection } from "./examples";
+import {
+  type StartedJob,
+  rehearseAskOf,
+  startHarnessJob,
+  startRehearsal,
+  submitInstall,
+} from "./harness-jobs";
 import { fleetSnapshot } from "./lists";
+import { liveDirOf, liveDirOr409 } from "./resolve";
 import {
   type Submitted,
   acceptedAnswer,
@@ -222,12 +272,35 @@ function startedIn(receipt: CommandReceipt): string | undefined {
   return ref?.startsWith("home/creation/") ? ref.slice("home/creation/".length) : undefined;
 }
 
+/** The harness a session made, as Home lists it, for a caller who may act on it. */
+type Made = { readonly entry: HangarHarnessEntry; readonly dir: string };
+
 type ActOptions = {
+  /** The harness the command acts on: its receipt is in that harness's own history. */
+  readonly on?: Made;
   /** A job ends the receipt, so this leaves it open. */
   readonly open?: boolean;
   /** Why the command holding the session stops this one; `undefined` when it does not. */
   readonly busy?: (holder: SessionHolder) => SessionError | undefined;
+  /** Submits the command with the session held already: what this refuses leaves no receipt. */
+  readonly hold?: (submit: () => Promise<Submitted<Ended>>) => Promise<Submitted<Ended>>;
 };
+
+/** What a session could not be held for, in the words every head answers. */
+async function whileHeld<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (err) {
+    if (err instanceof SessionError) throw sessionRefusal(err);
+    if (!isFileError(err)) throw err;
+    throw new V1Error({
+      status: 503,
+      code: "unavailable",
+      reason: "not_written",
+      message: SESSION_FILES_REFUSED,
+    });
+  }
+}
 
 /** A repeat of a command: what it answered, or the refusal it was given the first time. */
 function repeated(ctx: V1Context, crs: string | undefined, replay: Submitted<unknown>) {
@@ -269,64 +342,66 @@ async function act(
   ctx: V1Context,
   crs: string | undefined,
   run: (receipt: CommandReceipt) => Extra | Promise<Extra>,
-  { open = false, busy = sessionBusy }: ActOptions = {},
+  { on, open = false, busy = sessionBusy, hold }: ActOptions = {},
 ) {
-  const command = {
-    ...(crs !== undefined ? { target: refOf(crs) } : {}),
-    ledger: "workspace" as const,
-  };
+  const command =
+    on !== undefined
+      ? { target: `home/harness/${on.entry.id}`, ledger: { harness: on.dir } }
+      : { ...(crs !== undefined ? { target: refOf(crs) } : {}), ledger: "workspace" as const };
   const replay = await replayedCommand(ctx, command);
   if (replay !== undefined) return repeated(ctx, crs, replay);
   const holder = crs !== undefined ? sessionHolder(rootOf(ctx), crs) : undefined;
   const held = holder !== undefined ? busy(holder) : undefined;
   if (held !== undefined) throw sessionRefusal(held);
-  const submitted = await submitCommand<Ended>(ctx, {
-    ...command,
-    effect: async (receipt) => {
-      try {
-        const extra = await run(receipt);
-        const made = crs ?? (extra["session"] as string | undefined);
-        return {
-          ...(open
-            ? {}
-            : {
-                settle: {
-                  state: "succeeded" as const,
-                  effects: [
-                    {
-                      kind: "creation",
-                      ...(made !== undefined ? { ref: refOf(made) } : {}),
-                      status: "done" as const,
-                    },
-                  ],
-                },
-              }),
-          value: { extra },
-        };
-      } catch (err) {
-        const refused =
-          err instanceof V1Error
-            ? err
-            : err instanceof SessionError
-              ? sessionRefusal(err)
-              : undefined;
-        if (refused === undefined) {
-          if (!isFileError(err)) throw err;
+  const submit = () =>
+    submitCommand<Ended>(ctx, {
+      ...command,
+      effect: async (receipt) => {
+        try {
+          const extra = await run(receipt);
+          const made = crs ?? (extra["session"] as string | undefined);
           return {
-            settle: { state: "failed" as const, outcome: outcomeOf("unavailable") },
-            value: { refused: notWritten(SESSION_FILES_REFUSED, receipt) },
+            ...(open
+              ? {}
+              : {
+                  settle: {
+                    state: "succeeded" as const,
+                    effects: [
+                      {
+                        kind: "creation",
+                        ...(made !== undefined ? { ref: refOf(made) } : {}),
+                        status: "done" as const,
+                      },
+                    ],
+                  },
+                }),
+            value: { extra },
+          };
+        } catch (err) {
+          const refused =
+            err instanceof V1Error
+              ? err
+              : err instanceof SessionError
+                ? sessionRefusal(err)
+                : undefined;
+          if (refused === undefined) {
+            if (!isFileError(err)) throw err;
+            return {
+              settle: { state: "failed" as const, outcome: outcomeOf("unavailable") },
+              value: { refused: notWritten(SESSION_FILES_REFUSED, receipt) },
+            };
+          }
+          return {
+            settle: {
+              state: "rejected" as const,
+              outcome: outcomeOf(refused.input.code as ErrorCode),
+            },
+            value: { refused },
           };
         }
-        return {
-          settle: {
-            state: "rejected" as const,
-            outcome: outcomeOf(refused.input.code as ErrorCode),
-          },
-          value: { refused },
-        };
-      }
-    },
-  });
+      },
+    });
+  const submitted = await (hold === undefined ? submit() : whileHeld(hold(submit)));
   // The same key, sent twice at once: the other one is the command.
   if (submitted.replayed) return repeated(ctx, crs, submitted);
   const value = submitted.value;
@@ -337,10 +412,14 @@ async function act(
       details: { ...(input.details ?? {}), receipt: submitted.receipt },
     });
   }
-  return acceptedAnswer(submitted, {
-    ...(crs !== undefined ? { session: crs } : {}),
-    ...(value?.extra ?? (crs !== undefined ? replayExtra(ctx, crs) : {})),
-  });
+  return acceptedAnswer(
+    submitted,
+    {
+      ...(crs !== undefined ? { session: crs } : {}),
+      ...(value?.extra ?? (crs !== undefined ? replayExtra(ctx, crs) : {})),
+    },
+    on?.dir,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -419,8 +498,20 @@ const list: V1Handler = async (ctx) => {
 
 const get: V1Handler = async (ctx) => {
   const { crs, viewer } = sessionOf(ctx);
-  const session = sessionView(rootOf(ctx), crs, viewer, { model: modelOf(ctx), hidden: HIDDEN });
-  return { status: 200, body: { session } };
+  const { sandboxFor } = ctx.deps;
+  const session = sessionView(rootOf(ctx), crs, viewer, {
+    model: modelOf(ctx),
+    hidden: HIDDEN,
+    ...(sandboxFor !== undefined ? { sandboxFor } : {}),
+  });
+  const { built } = session;
+  const entry = session.harness === null ? undefined : ctx.deps.registry.get(session.harness);
+  if (built === null || built.start === null || entry === undefined) {
+    return { status: 200, body: { session } };
+  }
+  // The session keeps closed words of a start; here they are said, with what puts it right.
+  const start = startSaid(ctx, entry, built.start as CreationStartEnd);
+  return { status: 200, body: { session: { ...session, built: { ...built, start } } } };
 };
 
 // ---------------------------------------------------------------------------
@@ -699,6 +790,392 @@ const generate: V1Handler = async (ctx) => {
   });
 };
 
+// ---------------------------------------------------------------------------
+// The harness it made: build, rehearse, activate
+// ---------------------------------------------------------------------------
+
+/**
+ * The harness this session made, on Home's list and in its folder, for a caller who holds
+ * `permission` on it: owning a setup is not enough to act on a harness.
+ */
+function harnessMade(ctx: V1Context, crs: string, permission: string): Made {
+  const { id, dir: at } = madeHarness(rootOf(ctx), crs);
+  const entry = ctx.deps.registry.get(id ?? at);
+  if (entry === undefined || !visibleToRequest(entry.id)) {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "harness_unlisted",
+      message: "This setup's harness is not on Home's list any more.",
+      verb: "crewhaus harness list",
+    });
+  }
+  if (!ctx.access.authorize(permission, { harness: entry.id }).allow) {
+    throw new V1Error({
+      status: 403,
+      code: "forbidden",
+      reason: "permission",
+      needs: permission,
+      message: "You need more access to this harness to do that.",
+    });
+  }
+  return { entry, dir: liveDirOr409(entry) };
+}
+
+/** The build an activation would take, or the way to make one. */
+function buildOf(crs: string, { dir }: Made): LedgerRecord {
+  const build = currentBuild(dir);
+  if (build === undefined) {
+    throw new V1Error({
+      status: 409,
+      code: "conflict",
+      reason: "nothing_built",
+      message: "Nothing is built yet. Build it first.",
+      verb: `crewhaus create build ${crs}`,
+    });
+  }
+  return build;
+}
+
+/**
+ * Each session's step on its harness now, by session: the job at work, its whole end, and for an
+ * activation the moment the build runs, after which there is no setup left to cancel.
+ */
+type Going = {
+  readonly jobId?: string;
+  readonly activated?: Promise<void>;
+  readonly over: Promise<void>;
+};
+const going = new Map<string, Going>();
+
+/** Remember a step until it ended, so a cancel can stop it and wait. */
+function track(
+  ctx: V1Context,
+  crs: string,
+  step: Promise<unknown>,
+  more: { readonly job?: StartedJob; readonly activated?: Promise<void> } = {},
+): void {
+  const { job, activated } = more;
+  const key = `${rootOf(ctx)}:${crs}`;
+  const over = step.then(
+    () => undefined,
+    (err: unknown) => {
+      if (err instanceof V1Error || err instanceof SessionError) return;
+      ctx.deps.onWarn(`hangar-server: a setup's step did not end: ${(err as Error).message}`);
+    },
+  );
+  const now: Going = {
+    ...(job !== undefined ? { jobId: job.jobId } : {}),
+    ...(activated !== undefined ? { activated } : {}),
+    over,
+  };
+  going.set(key, now);
+  void over.then(() => {
+    if (going.get(key) === now) going.delete(key);
+  });
+}
+
+/**
+ * Stop the build or the rehearsal this Home runs on a session's harness, and wait until the
+ * session is let go. An activation is waited for only until its build runs: what comes after it
+ * is the harness's, and a cancel does not stop it.
+ */
+async function stopGoing(ctx: V1Context, crs: string): Promise<void> {
+  const now = going.get(`${rootOf(ctx)}:${crs}`);
+  if (now === undefined) return;
+  if (now.jobId !== undefined) ctx.deps.cancelJob?.(now.jobId);
+  await Promise.race([now.over, ...(now.activated !== undefined ? [now.activated] : [])]);
+}
+
+/** Run one step as a job: the session is held until the job ended, and then says how it went. */
+function madeByJob(
+  ctx: V1Context,
+  crs: string,
+  made: Made,
+  step: "build" | "rehearse",
+  start: (receipt: CommandReceipt) => StartedJob,
+) {
+  return act(
+    ctx,
+    crs,
+    (receipt) => {
+      let job: StartedJob | undefined;
+      const stepEnds = runMadeStep(
+        rootOf(ctx),
+        crs,
+        step,
+        { cmd: receipt.id, homeJob: true, now: () => new Date(ctx.deps.now()) },
+        () => {
+          job = start(receipt);
+          return job.ended.then(() => undefined);
+        },
+      );
+      track(ctx, crs, stepEnds, job !== undefined ? { job } : {});
+      return { harness: made.entry.id, ...(job !== undefined ? { job: job.jobId } : {}) };
+    },
+    { on: made, open: true },
+  );
+}
+
+const build: V1Handler = async (ctx) => {
+  const { crs } = sessionOf(ctx);
+  const made = harnessMade(ctx, crs, "h.deploy");
+  const { check } = ctx.body as CreationBuildRequest;
+  const job = {
+    kind: BUILD_JOB_KIND,
+    argv: buildJobArgv({ check: check === true }),
+    needs: ["h.deploy"],
+  };
+  return madeByJob(ctx, crs, made, "build", (receipt) =>
+    startHarnessJob(ctx, made.entry, job, receipt),
+  );
+};
+
+const rehearse: V1Handler = async (ctx) => {
+  const { crs } = sessionOf(ctx);
+  const made = harnessMade(ctx, crs, "h.eval.run");
+  const ask = rehearseAskOf(ctx, made.dir);
+  const deployment = String(buildOf(crs, made)["id"]);
+  return madeByJob(ctx, crs, made, "rehearse", (receipt) =>
+    startRehearsal(ctx, made.entry, made.dir, deployment, ask, receipt),
+  );
+};
+
+const gates: V1Handler = async (ctx) => {
+  const { crs } = sessionOf(ctx);
+  const made = harnessMade(ctx, crs, "h.read");
+  const { entry, dir } = made;
+  const body = await gatesAnswer(ctx, entry, dir, String(buildOf(crs, made)["id"]));
+  return { status: 200, body, scrubDir: dir };
+};
+
+const START_SAYS: Readonly<Record<CreationStartWhy, string>> = {
+  "not-made": "It is activated, and could not be started",
+  "runs-this": "It already runs this build.",
+  "runs-another": "It still runs another build. Restart it to run this one.",
+  "runs-unknown":
+    "It runs already, and which build it runs is not known. Restart it to be sure it runs this one.",
+};
+
+/** How a start ended, in words, with the command that puts right what stopped it. */
+function startSaid(
+  ctx: V1Context,
+  entry: HangarHarnessEntry,
+  end: CreationStartEnd,
+): CreationStartView {
+  const { why, cmd } = end;
+  if (end.state === "starting" || why === undefined) return end;
+  if (why === "runs-this") return { ...end, message: START_SAYS[why] };
+  if (why !== "not-made") {
+    return { ...end, message: START_SAYS[why], verb: `crewhaus daemon restart ${entry.id}` };
+  }
+  const dir = liveDirOf(entry);
+  const receipt =
+    cmd === undefined || dir === undefined
+      ? undefined
+      : ctx.deps.control.commands.get({ harness: dir }, cmd);
+  const because = receipt?.outcome?.message;
+  return {
+    ...end,
+    message: `${START_SAYS[why]}${because === undefined ? "" : ` (${because})`}.`,
+    verb: `crewhaus daemon start ${entry.id}`,
+  };
+}
+
+/** Which build a harness that is up runs, beside the active one: by what its start recorded. */
+function runsWhich(dir: string): CreationStartWhy {
+  const active = currentBuild(dir);
+  const runs = readRunfile(dir)?.artifactDigest;
+  const wanted = active === undefined ? undefined : artifactOf(active)?.digest;
+  if (runs === undefined || wanted === undefined) return "runs-unknown";
+  return runs === wanted ? "runs-this" : "runs-another";
+}
+
+/** Ask Home's supervisor to start the harness, as a command of its own. Never throws. */
+async function startNow(ctx: V1Context, { entry, dir }: Made): Promise<CreationStartEnd> {
+  // The activation's key is its own: this is another command.
+  const { idempotency: _its, ...own } = ctx;
+  try {
+    const state = await ctx.deps.observedDaemonState(entry);
+    if (state === "running" || state === "starting") {
+      return { state: "not-started", why: runsWhich(dir) };
+    }
+    const { receipt } = await submitCommand(
+      { ...own, body: {} },
+      {
+        kind: "controls.start",
+        target: `home/harness/${entry.id}`,
+        ledger: { harness: dir },
+      },
+    );
+    return receipt.state === "rejected" || receipt.state === "failed"
+      ? { state: "not-started", cmd: receipt.id, why: "not-made" }
+      : { state: "starting", cmd: receipt.id };
+  } catch (err) {
+    ctx.deps.onWarn(`hangar-server: a start was not made: ${(err as Error).message}`);
+    return { state: "not-started", why: "not-made" };
+  }
+}
+
+type Activated = { readonly extra: Extra } | { readonly refused: V1Error };
+
+/** Another build is there than the one a person was shown: refused, with that one's checks. */
+async function buildChanged(ctx: V1Context, { entry, dir }: Made, dep: string): Promise<V1Error> {
+  const { owner, gates } = await gatesAnswer(ctx, entry, dir, dep);
+  return new V1Error({
+    status: 409,
+    code: "conflict",
+    reason: "build_changed",
+    message: "A newer build is there now. Look at its checks, then activate it.",
+    details: { deployment: dep, owner, gates },
+  });
+}
+
+/** What a person may be told to run where the harness is: with its folder, to who may see it. */
+const inFolder = (viewer: SessionViewer, dir: string, command: string): string =>
+  viewer.managesRegistry ? `cd ${shellWord(dir)} && ${command}` : command;
+
+/**
+ * Activate the build the person was shown: with the session held, and before anything is
+ * written, it has to be the one an activation would take now. Then start the harness when that
+ * was asked for and it keeps running. The
+ * packages of a build that never ran here are installed first, by a job; the answer comes
+ * before that, and the session says how it ended. Nothing after the activation undoes it.
+ */
+const activate: V1Handler = async (ctx) => {
+  const { crs, viewer } = sessionOf(ctx);
+  refuseServices(ctx, "Activating a build");
+  const made = harnessMade(ctx, crs, "h.deploy");
+  const { entry, dir } = made;
+  const body = ctx.body as CreationActivateRequest;
+  const { deployment: shown, host, start: asksToStart, acknowledge } = body;
+  if (asksToStart) harnessMade(ctx, crs, "h.control");
+  const ask = { host, ...(acknowledge !== undefined ? { acknowledge } : {}) };
+  checkActivation(ctx, dir, ask);
+  buildOf(crs, made);
+  const move = { now: () => new Date(ctx.deps.now()) };
+  const activated = Promise.withResolvers<void>();
+  let confirmed: { readonly build: LedgerRecord; readonly begin: BeginStep } | undefined;
+  const hold = async (submit: () => Promise<Submitted<Ended>>) => {
+    const submitted = Promise.withResolvers<Submitted<Ended>>();
+    const over = holdMade(
+      rootOf(ctx),
+      crs,
+      "activate",
+      { homeJob: true, ...move },
+      async (begin) => {
+        const build = buildOf(crs, made);
+        if (build["id"] !== shown) throw await buildChanged(ctx, made, String(build["id"]));
+        confirmed = { build, begin };
+        submitted.resolve(await submit());
+      },
+    );
+    track(ctx, crs, over, { activated: activated.promise });
+    over.catch(submitted.reject);
+    return submitted.promise;
+  };
+  return act(
+    ctx,
+    crs,
+    async (receipt) => {
+      if (confirmed === undefined) throw new Error("an activation was not held");
+      const { build, begin } = confirmed;
+      const answered = Promise.withResolvers<Activated>();
+      const stepEnds = begin(receipt.id, async (): Promise<StepEnd> => {
+        let record = build;
+        // One that runs already, activated somewhere else, is what this setup came to.
+        if (record["state"] !== "active") {
+          const answer = await activateBuild(ctx, entry, dir, String(record["id"]), ask, receipt);
+          if (!answer.ok) {
+            answered.resolve({ refused: activationRefusal(answer, entry) });
+            return { state: "pending" };
+          }
+          record = answer.record;
+        }
+        markActivated(rootOf(ctx), crs, { cmd: receipt.id, ...move });
+        activated.resolve();
+        const deployment = servedDeployment(record, entry);
+        const done = (start?: CreationStartView) =>
+          answered.resolve({
+            extra: { harness: entry.id, deployment, ...(start !== undefined ? { start } : {}) },
+          });
+        const artifact = artifactOf(record);
+        const { shape } = (record["artifact"] ?? {}) as { readonly shape?: string };
+        if (artifact === undefined || shape === undefined || !keepsRunning(shape)) {
+          done();
+          return { state: "succeeded" };
+        }
+        const install = installCommand(dir, artifact);
+        if (!asksToStart) {
+          done({
+            state: "not-started",
+            message:
+              install === undefined
+                ? "It stays stopped until you start it."
+                : "Its packages have to be installed before it starts.",
+            verb:
+              install === undefined
+                ? `crewhaus daemon start ${entry.id}`
+                : inFolder(viewer, dir, install),
+          });
+          return { state: "succeeded" };
+        }
+        if (install === undefined) {
+          const start = await startNow(ctx, made);
+          done(startSaid(ctx, entry, start));
+          return { state: "succeeded", start };
+        }
+        let queued: Awaited<ReturnType<typeof submitInstall>>;
+        try {
+          queued = await submitInstall(ctx, entry, dir);
+        } catch {
+          done({
+            state: "not-started",
+            message: "Its packages have to be installed before it starts.",
+            verb: inFolder(viewer, dir, install),
+          });
+          return { state: "needs-user-action", remedy: "install-runtime-packages" };
+        }
+        done({ state: "installing", cmd: queued.cmd });
+        const ended = await queued.job.ended;
+        if (ended?.state !== "done") {
+          return { state: "needs-user-action", remedy: "install-runtime-packages" };
+        }
+        // The answer was given before this: the session keeps how the start went.
+        return { state: "succeeded", start: await startNow(ctx, made) };
+      });
+      // An error before the answer is the answer; one after it is Home's own to say.
+      stepEnds.catch(answered.reject);
+      const answer = await answered.promise;
+      if ("refused" in answer) throw answer.refused;
+      return answer.extra;
+    },
+    { on: made, hold },
+  );
+};
+
+const correct: V1Handler = async (ctx) => {
+  const { crs } = sessionOf(ctx);
+  const made = harnessMade(ctx, crs, "h.data.write");
+  const { rh, expected } = ctx.body as CreationCorrectionRequest;
+  const read = readRehearsals(made.dir);
+  const row = read.state === "present" ? read.rows.find((r) => r.id === rh) : undefined;
+  if (row === undefined) {
+    throw new V1Error({
+      status: 404,
+      code: "not_found",
+      reason: "rehearsal_unknown",
+      message: "This setup has no rehearsal by that id.",
+    });
+  }
+  return act(
+    ctx,
+    crs,
+    async (receipt) => ({ case: await addCorrection(made.dir, row, expected, receipt.id) }),
+    { on: made },
+  );
+};
+
 const resumeSession: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
   return act(ctx, crs, async (receipt) => {
@@ -710,7 +1187,8 @@ const resumeSession: V1Handler = async (ctx) => {
 
 /**
  * Cancelling stops the session's own jobs first, and waits for them to end. What Home did not
- * start, a command in a terminal, is never stopped from here.
+ * start, a command in a terminal, is never stopped from here. A setup whose build was activated
+ * has nothing left to cancel, and is told so at once.
  */
 const cancel: V1Handler = async (ctx) => {
   const { crs } = sessionOf(ctx);
@@ -719,6 +1197,7 @@ const cancel: V1Handler = async (ctx) => {
     crs,
     async (receipt) => {
       await ctx.deps.cancelWorkspaceJobs?.(crs);
+      await stopGoing(ctx, crs);
       cancelSession(rootOf(ctx), crs, { cmd: receipt.id });
       return {};
     },
@@ -746,7 +1225,9 @@ function harnessChecks(ctx: V1Context, viewer: SessionViewer): HarnessChecks {
       const state = await ctx.deps.observedDaemonState(entry);
       return state === "running" || state === "starting" || state === "draining";
     },
-    held: (dir) => ctx.deps.registry.heldBy(dir, { forAnyone: true }),
+    held: (dir) =>
+      ctx.deps.registry.heldBy(dir, { forAnyone: true }) ??
+      (ctx.deps.harnessAtWork?.(entryOf(dir)?.dir ?? dir) === true ? HARNESS_AT_WORK : undefined),
   };
 }
 
@@ -804,6 +1285,11 @@ const HANDLERS: Readonly<Record<string, V1Handler>> = {
   "creation.answer": answer,
   "creation.agreement.edit": agree,
   "creation.generate": generate,
+  "creation.build": build,
+  "creation.rehearse": rehearse,
+  "creation.gates": gates,
+  "creation.activate": activate,
+  "creation.corrections.add": correct,
   "creation.resume": resumeSession,
   "creation.cancel": cancel,
   "creation.cleanup": cleanUp,

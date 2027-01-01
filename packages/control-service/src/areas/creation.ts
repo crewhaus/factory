@@ -81,7 +81,11 @@ import {
   readConnectionGrants,
   readHomeInstallationBindings,
   readProjectUsage,
+  readRecordFile,
+  readRehearsals,
   readSubjects,
+  standingRehearsal,
+  systemLeaseProbe,
   warnTrouble,
   writeConnectionBindings,
   writeConnectionGrants,
@@ -89,6 +93,7 @@ import {
   writeSubjects,
 } from "@crewhaus/control-records";
 import { deleteLease, endLeases, repositorySubject } from "@crewhaus/github-app";
+import { activeDeployment, artifactOf, installCommand } from "@crewhaus/harness-supervisor";
 import {
   GITHUB_SERVER,
   codehostServerOf,
@@ -103,6 +108,7 @@ import {
   readActiveBindings,
 } from "@crewhaus/tool-work/workspace";
 import type { Commands, SubmitRequest } from "../commands";
+import { reconcileActivation, reconcilePrepared } from "../deployments";
 import type { AreaRuntime, Executor, Reconciler, RetireRevoker, Settlement } from "../executor";
 import { fingerprintOf } from "../idempotency";
 import { readLedgerKey } from "../ledgers";
@@ -1846,6 +1852,73 @@ const reconcileSession: Reconciler = (receipt, { hangarRoot, harnessDir }) => {
   return root !== undefined && sessionNames(receipt, root) ? "done" : "unknown";
 };
 
+/**
+ * What a rehearsal's own record says of the command that started it: `done` once it completed,
+ * `not-done` when it ended any other way, its process is gone or it never began, `unknown`
+ * while it runs.
+ *
+ * First consumers: the `creation.rehearse` and `rehearsals.create` reconcilers.
+ */
+export const reconcileRehearsal: Reconciler = (receipt, { harnessDir, probe }) => {
+  if (harnessDir === undefined) return "unknown";
+  const read = readRehearsals(harnessDir);
+  if (read.state === "unreadable") return "unknown";
+  const rows = read.state === "present" ? read.rows : [];
+  const found = rows.find((r) => r.cmd === receipt.id);
+  const row = found === undefined ? undefined : standingRehearsal(found, probe);
+  if (row?.state === "completed") return "done";
+  return row?.state === "running" ? "unknown" : "not-done";
+};
+
+/** An installation is done once the build that runs here has every package it names. */
+const reconcileInstall = ({ harnessDir }: { readonly harnessDir: string | undefined }) => {
+  const active = harnessDir === undefined ? undefined : activeDeployment(harnessDir);
+  const artifact = active === undefined ? undefined : artifactOf(active.record);
+  if (harnessDir === undefined || artifact === undefined) return "unknown";
+  return installCommand(harnessDir, artifact) === undefined ? "done" : "not-done";
+};
+
+/** The largest file of examples a lost correction is looked up in. */
+const EXAMPLES_MAX_BYTES = 16 * 1024 * 1024;
+
+/** A correction is done once an example of the harness names the command that wrote it. */
+const reconcileCorrection: Reconciler = (receipt, { harnessDir }) => {
+  if (harnessDir === undefined) return "unknown";
+  const read = readRecordFile(harnessDir, join("eval", "dataset.jsonl"), EXAMPLES_MAX_BYTES);
+  if (!read.ok) return read.code === "not-found" ? "not-done" : "unknown";
+  if (read.truncated) return "unknown";
+  return read.text.includes(`"cmd":${JSON.stringify(receipt.id)}`) ? "done" : "not-done";
+};
+
+/**
+ * The commands of a session that act on the harness it made, each looked up in that harness's
+ * own records. None is ever run again from its receipt: a person picks the session up.
+ */
+const MADE_RECONCILERS = {
+  "creation.build": (receipt, ctx) => reconcilePrepared(receipt, ctx),
+  "creation.rehearse": reconcileRehearsal,
+  "rehearsals.create": reconcileRehearsal,
+  "creation.activate": (receipt, ctx) => reconcileActivation(receipt, ctx),
+  "deployments.install": (_receipt, ctx) => reconcileInstall(ctx),
+  "creation.corrections.add": reconcileCorrection,
+} as const satisfies Readonly<Record<string, Reconciler>>;
+
+const MADE_KINDS = Object.keys(MADE_RECONCILERS) as (keyof typeof MADE_RECONCILERS)[];
+
+/** What was done stands; anything else waits for a person. */
+const madeExecutors: Readonly<Record<string, Executor>> = Object.fromEntries(
+  MADE_KINDS.map((kind): [string, Executor] => [
+    kind,
+    async ({ receipt, harnessDir, probe = systemLeaseProbe, now }) => {
+      const reconcile: Reconciler = MADE_RECONCILERS[kind];
+      const seen = await reconcile(receipt, { harnessDir, probe, now });
+      return seen === "done"
+        ? { state: "succeeded" }
+        : { state: "unknown", outcome: NEEDS_DECISION };
+    },
+  ]),
+);
+
 /** The command that sets, or clears, the model Home itself may ask. */
 export const MODEL_SET_KIND = "creation.model.set";
 /** The owner's block it writes, as its receipt names it. */
@@ -2007,6 +2080,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "project.sources.exclude": executorFor(onSources),
     "project.usage.connect": executorFor(onUsage),
     ...forEachSession(onSession),
+    ...madeExecutors,
     [MODEL_SET_KIND]: onModelSet,
   },
   reconcilers: {
@@ -2018,6 +2092,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "project.sources.exclude": reconcilerFor(onSources),
     "project.usage.connect": reconcilerFor(onUsage),
     ...forEachSession(reconcileSession),
+    ...MADE_RECONCILERS,
     [MODEL_SET_KIND]: reconcileModelSet,
   },
   unsupervised: [
@@ -2033,6 +2108,7 @@ export const CREATION_RUNTIME: AreaRuntime = {
     "project.usage.connect",
     "project.usage.disconnect",
     ...SESSION_KINDS,
+    ...MADE_KINDS,
     MODEL_SET_KIND,
   ],
   workspace: [...SESSION_KINDS, MODEL_SET_KIND],

@@ -49,6 +49,7 @@ import {
   type CreationRemedy,
   type CreationResourceKind,
   type CreationSessionState,
+  type CreationStartEnd,
   type CreationStepState,
   isStoredActor,
   mintId,
@@ -125,6 +126,8 @@ export type StepRow = {
   readonly job?: string;
   readonly remedy?: CreationRemedy;
   readonly ref?: string;
+  /** `activate`: what became of the start that was asked for with it. */
+  readonly start?: CreationStartEnd;
 };
 
 /**
@@ -365,7 +368,8 @@ export function sessionHolder(
 /** A command that changes a creation session, by its receipt's kind. */
 export type SessionCommandKind = Exclude<
   Extract<(typeof CREATION_COMMAND_KINDS)[number]["id"], `creation.${string}`>,
-  "creation.model.set"
+  // The first is Home's own setting, and the second changes the harness and not the session.
+  "creation.model.set" | "creation.corrections.add"
 >;
 
 /** A command that did what it was asked: never what it was asked or what it wrote. */
@@ -748,6 +752,7 @@ export type MoveOptions = {
   readonly cmd?: string;
   readonly job?: string;
   readonly ref?: string;
+  readonly start?: CreationStartEnd;
   readonly now?: () => Date;
 };
 
@@ -805,6 +810,7 @@ export function transition(
       ...(opts.job !== undefined ? { job: opts.job } : {}),
       ...(opts.remedy !== undefined ? { remedy: opts.remedy } : {}),
       ...(opts.ref !== undefined ? { ref: opts.ref } : {}),
+      ...(opts.start !== undefined ? { start: opts.start } : {}),
     };
     appendStep(root, crs, row);
     afterStepAppend?.();

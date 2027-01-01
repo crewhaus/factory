@@ -10,6 +10,7 @@ export * from "./harness-folder";
 export { htmlText, scanHtml } from "./html-text";
 export * from "./init";
 export * from "./jobs";
+export * from "./making";
 export * from "./resume";
 export * from "./sources";
 export * from "./steps";

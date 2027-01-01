@@ -54,6 +54,7 @@ import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { templateRegistry } from "./__fixtures__/template-registry";
 import { atDispatch } from "./__test__/at-dispatch";
+import { runThisCli } from "./__test__/this-cli";
 import { AGENT_TOOL_ENV, runApprovalsCommand } from "./approvals-cmd";
 import { type NextOf, nextCommand, runCreateCommand } from "./create-cmd";
 import { runCreateJob } from "./create-job";
@@ -121,6 +122,7 @@ function world() {
           cwd: work,
           control,
           identity: IDENTITY,
+          runSelf: runThisCli,
         }),
       ),
     /** The same command typed by someone else, or in another folder. */
@@ -1193,7 +1195,7 @@ describe("crewhaus create", () => {
     const out = await w.create(["show", mintId("crs")]);
     expect(out.exitCode).toBe(EXIT_FOR_ERROR.not_found);
     expect((await w.create(["show", "../../etc"])).exitCode).toBe(EXIT_FOR_ERROR.not_found);
-    await expect(w.create(["activate"])).rejects.toThrow('unknown create verb "activate"');
+    await expect(w.create(["launch"])).rejects.toThrow('unknown create verb "launch"');
   });
 });
 
@@ -1314,7 +1316,7 @@ describe("the next command", () => {
     ["--outcome", "recurring-work"],
     ["--template", "cli"],
   ])(
-    "typed each time as printed, takes a setup from start to a made harness (%s %s)",
+    "typed each time as printed, takes a setup from start to a build to rehearse (%s %s)",
     async (flag, value) => {
       const w = world();
       let out = await w.create(["start", flag, value]);
@@ -1330,7 +1332,8 @@ describe("the next command", () => {
         expect([shown, resumed, listed]).toEqual([next, next, next]);
         expect(typed).not.toContain(next);
         typed.push(next);
-        if (!next.startsWith("crewhaus create ")) break;
+        // A rehearsal asks the harness's own model: `create-made.test.ts` goes on from here.
+        if (next === `crewhaus create rehearse ${crs}`) break;
         const argv = next.slice("crewhaus create ".length).split(" ");
         if (argv[0] === "answer") {
           const said = CREATION_WORDS[argv[2] ?? ""];
@@ -1342,9 +1345,12 @@ describe("the next command", () => {
       }
       const dir = join(w.work, "my-harness");
       expect(existsSync(join(dir, "crewhaus.yaml"))).toBe(true);
-      expect(typed.at(-1)).toBe(
-        `crewhaus compile ${join(dir, "crewhaus.yaml")} -o ${join(dir, "dist")}`,
-      );
+      expect(typed.slice(-2)).toEqual([
+        `crewhaus create build ${crs}`,
+        `crewhaus create rehearse ${crs}`,
+      ]);
+      // It is built beside what would run: nothing runs from the folder yet.
+      expect(existsSync(join(dir, "dist"))).toBe(false);
       const { questions } = JSON.parse((await w.create(["show", crs, "--json"])).lines.join("\n"))
         .session as { questions: { id: string }[] };
       expect(typed.filter((t) => t.includes(" answer "))).toHaveLength(questions.length);
@@ -1366,6 +1372,8 @@ describe("the next command", () => {
       problem: null,
       folder: null,
       removed: false,
+      harness: null,
+      built: null,
       ...over,
     });
     const answerTo = (question: string) =>
@@ -1382,7 +1390,14 @@ describe("the next command", () => {
       expect(nextCommand(view({ questions }), step)).toBe(answerTo("budget"));
       expect(nextCommand(view({ questions, missing: ["repo"] }), step)).toBe(answerTo("repo"));
     }
-    for (const step of ["discover", "reflect", "generate"] as const) {
+    for (const step of [
+      "discover",
+      "reflect",
+      "generate",
+      "build",
+      "rehearse",
+      "activate",
+    ] as const) {
       expect(nextCommand(view(), step)).toBe(`crewhaus create ${step} ${crs}`);
     }
     expect(nextCommand(view({ missing: ["purpose"] }), "generate")).toBe(answerTo("purpose"));
@@ -1395,11 +1410,15 @@ describe("the next command", () => {
       `crewhaus create generate ${crs}`,
     );
     const folder = "/work/my harness";
-    for (const state of ["generated", "ready", "activated"] as const) {
-      expect(nextCommand(view({ state, folder }), null)).toBe(
-        "crewhaus compile '/work/my harness/crewhaus.yaml' -o '/work/my harness/dist'",
+    const harness = "hrn_0123456789abcdef";
+    const built = (runsContinuously: boolean) => ({ runsContinuously }) as NextOf["built"];
+    const run = (runsContinuously: boolean) =>
+      nextCommand(
+        view({ state: "activated", folder, harness, built: built(runsContinuously) }),
+        null,
       );
-    }
+    expect(run(true)).toBe(`crewhaus daemon start ${harness}`);
+    expect(run(false)).toBe("crewhaus run '/work/my harness/crewhaus.yaml'");
     const again = "crewhaus create start --outcome maintain-project";
     expect(nextCommand(view({ state: "cancelled", folder }), null)).toBe(again);
     expect(nextCommand(view({ state: "generated", removed: true }), null)).toBe(again);

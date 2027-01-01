@@ -46,6 +46,7 @@ import { CORE_REF_RESOLVERS, META_HANDLERS } from "./meta";
 import { PROJECT_HANDLERS, PROJECT_REF_RESOLVERS } from "./project";
 import { PROJECT_STREAM_SOURCE } from "./project-events";
 import { HOME_QUALITY } from "./quality";
+import { REHEARSAL_HANDLERS, REHEARSAL_REF_RESOLVERS, REHEARSAL_STREAM_SOURCE } from "./rehearsals";
 import { RULE_HANDLERS } from "./rules";
 import { RUN_HANDLERS } from "./runs";
 import { HOME_RUNTIME } from "./work";
@@ -96,9 +97,13 @@ export const HOME_CORE: HomeAreaRuntime = {
  */
 export const HOME_CREATION: HomeAreaRuntime = {
   area: "creation",
-  handlers: { ...CREATION_HANDLERS, ...PROJECT_HANDLERS },
-  refResolvers: { ...PROJECT_REF_RESOLVERS, ...SESSION_REF_RESOLVERS },
-  streamSources: [PROJECT_STREAM_SOURCE],
+  handlers: { ...CREATION_HANDLERS, ...PROJECT_HANDLERS, ...REHEARSAL_HANDLERS },
+  refResolvers: {
+    ...PROJECT_REF_RESOLVERS,
+    ...SESSION_REF_RESOLVERS,
+    ...REHEARSAL_REF_RESOLVERS,
+  },
+  streamSources: [PROJECT_STREAM_SOURCE, REHEARSAL_STREAM_SOURCE],
 };
 
 export const HOME_AREAS: readonly HomeAreaRuntime[] = [

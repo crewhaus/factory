@@ -160,6 +160,21 @@ export {
 } from "./areas/creation";
 export { DELEGATION_RUNTIME } from "./areas/delegation";
 export {
+  ASSISTANT_CEILING_DIGEST,
+  ASSISTANT_RULE_CONFIRM,
+  type ActiveAssistantRule,
+  type AssistantHarnessOf,
+  type AssistantRuleDetail,
+  type AssistantRuleListing,
+  type AssistantRuleWrite,
+  type AssistantRules,
+  type AssistantRulesDeps,
+  type AssistantUse,
+  type AssistantUseEnd,
+  type RuledOutReason,
+  createAssistantRules,
+} from "./assistant-rules";
+export {
   RUNTIME_RUNTIME,
   WORK_EXECUTORS,
   WORK_RECONCILERS,
@@ -293,6 +308,7 @@ export {
   type RollbackAnswer,
   type RollbackRequest,
   reconcileRollback,
+  otherBuildRuns,
   rollbackDeployment,
 } from "./rollback";
 export { CREATION_ACTIVATION_GATES, collectGateFacts } from "./areas/creation-gates";
@@ -311,6 +327,7 @@ export {
   workspaceCommandsLedger,
 } from "./ledgers";
 export {
+  NOT_ENFORCED_NOTE,
   OPERATOR_CONTROL_KINDS,
   OPERATOR_CONTROL_REASONS,
   OPERATOR_EXECUTORS,

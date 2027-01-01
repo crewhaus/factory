@@ -53,6 +53,16 @@ while its actor still holds the permission over a fresh read of the access recor
 the live credential its receipt names when it names one. A receipt names a credential only together
 with its own principal. A head without domain checkers refuses a domain permission.
 
+A command under an owner's rule for Home's assistant is checked against that rule as well
+(`assistantRules.allows`), and against `assistantMayAct` where a head passes one: it runs only while
+the rule stands at that revision, on that harness, for that operation, and the assistant may act. A
+managed run queued under one waits for its daemon, which asks nothing, so Home cancels it once the rule or
+the assistant no longer lets it start (`rule-ended`): as either is turned off, and otherwise on its next
+pass, within about a minute (`assistantRules.ruledOut`). On a harness that a rule covers or covered, any
+waiting run whose receipt can't be read is cancelled too (`rule-unreadable`), since nothing says whether it
+is under one. While Home is not running, or the harness is not on Home's list, such a run goes by the rule's
+end date, and Home asks again as soon as it can.
+
 ## Receipts
 
 | Ledger | Holds |
@@ -94,6 +104,7 @@ the next touch. A claim whose receipt never landed is completed from the claim o
 | Found | Action |
 |---|---|
 | a job's receipt | the job queue moves it; Home settles one no job row names as `unknown` |
+| one a member confirmed for Home's assistant (its `authority` is an `assistant-rule`) | `unknown`: interrupted, needs a decision, never run again |
 | a control a later control of the same family on the same harness overtook | `unknown`: superseded by a later command, never run |
 | a disable or enable in a harness's ledger after which another command recorded a disable in the operator record | `unknown`: superseded by a later command, never run |
 | a daemon start accepted before the machine booted | `unknown`: not started, the machine restarted |
@@ -253,9 +264,11 @@ check cannot be decided, when its receipt names a credential or a session. While
 cannot be read, a start counts the harness in no group, so one that rests on a role on a group is
 refused. A managed run's daemon cannot ask, so it starts a run Home queued only once Home has admitted
 it (`admitManagedRun`), which Home does when the check has passed. It waits no longer than the token it
-was queued with lasts. While runs wait, a revocation cancels them, and Home asks again once a minute
-about whoever a command names on each (`expireQueuedRuns`, with `revocations.mayStart`): on a no the run
-is cancelled (`authority-revoked`), and one that cannot be decided, also because the list of harnesses
+was queued with, or the rule for Home's assistant it was queued under, lasts. While runs wait, a
+revocation cancels them, and Home asks again once a minute about whoever a command names on each
+(`expireQueuedRuns`, with `revocations.mayStart`), and about the rule for Home's assistant that command
+is under, if any (`assistantRules.ruledOut`): on a no the run is cancelled (`authority-revoked`, or
+`rule-ended` for the rule), and one whose asker cannot be decided, also because the list of harnesses
 cannot be read, is asked about on the next pass. So a run also ends when a role ends with no access
 change (its harness left a group), and, within about a minute, when Home sees its harness again after a
 while without its folder.
@@ -264,7 +277,8 @@ A revocation reads the list of harnesses (`registeredHarnesses`). A list that ca
 empty one: the sweep throws, the receipt says nothing was looked at, and the catch-up holds its place. A
 harness whose folder is not there is named (`harnessesAway`), and holds nothing back. The catch-up's
 full pass and the question asked once a minute leave what waits for somebody this Home's access records
-never held: another Home over the same harness let them in, and settles its own.
+never held, or for a rule its records never held: another Home over the same harness let them in, and
+settles its own.
 
 A job's environment names its run (`CREWHAUS_RUN_ID`) and the origin of its input
 (`CREWHAUS_INPUT_ORIGIN=api`); its argv is a closed vocabulary.

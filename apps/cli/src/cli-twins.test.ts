@@ -149,6 +149,10 @@ describe("the checker", () => {
       ["crewhaus runs cancel <run> --drain --server <home>", "does not run against another Home"],
       ["crewhaus runs cancel <run> --server", "--server needs a value"],
       ["crewhaus run crewhaus.yaml --server <home>", "unknown flag"],
+      // One of Home's operations, by its id.
+      ["crewhaus api home.delegations.pause", 'Home has no operation "home.delegations.pause"'],
+      ["crewhaus api harnesses.list --body-file", "--body-file needs a value"],
+      ["crewhaus api harnesses", 'unknown api verb "harnesses"'],
     ];
     for (const [line, reason] of refused) {
       expect(`${line} ⇒ ${checkLine(inv, line) ?? "runs"}`).toContain(reason);
@@ -188,6 +192,8 @@ describe("the checker", () => {
       "crewhaus daemon submit --brief-file <file> --ignore-pause",
       "crewhaus eval crewhaus.yaml --dataset <dataset> --graders <graders> --ignore-pause",
       "crewhaus retire crewhaus.yaml --stop --force-unverified --dry-run",
+      "crewhaus api harnesses.list",
+      "crewhaus api home.delegations.preview --body-file terms.json",
     ]) {
       expectRunnable("accepted", line);
     }
@@ -389,6 +395,7 @@ describe("the server's twins, by import", () => {
     const CREATE = {
       crs: mintId("crs"),
       csrc: mintId("csrc"),
+      rh: mintId("rh"),
       outcome: "maintain-project",
       question: "result",
       answer: "yes",
@@ -409,6 +416,7 @@ describe("the server's twins, by import", () => {
         dir: "/srv/poly",
         choice: "grant",
         dep: "dep_01m76e6f05hp514w9j4v3qymka",
+        from: "dep_01m76e6f05hp514w9j4v3qymkb",
         ...PEOPLE,
         verdict: "keep",
         supersedeReason: "decided-in-error",
@@ -445,6 +453,7 @@ describe("the server's twins, by import", () => {
         dir: "/srv/poly",
         choice: "deny",
         dep: "dep_01m76e6f05hp514w9j4v3qymka",
+        from: "dep_01m76e6f05hp514w9j4v3qymkb",
         ...PEOPLE,
         verdict: "reopen",
         supersedeReason: "policy-changed",

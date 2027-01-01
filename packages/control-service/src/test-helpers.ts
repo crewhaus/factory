@@ -129,6 +129,7 @@ export function plantRehearsal(
     readonly deployment: string;
     readonly digest: string;
     readonly state: RehearsalRow["state"];
+    readonly over?: Partial<RehearsalRow>;
   },
 ): string {
   const id = mintId("rh");
@@ -144,6 +145,7 @@ export function plantRehearsal(
     cost: { usdMicros: 1000, unpriced: false },
     holder: { pid: 1, host: HOST, startedAt: "2026-11-01T00:00:00.000Z", head: "cli" },
     startedAt: "2026-11-01T00:00:00.000Z",
+    ...of.over,
   });
   const states = of.state === "running" ? ["running" as const] : ["running" as const, of.state];
   for (const state of states) {
@@ -281,6 +283,7 @@ export function rig(
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
     readonly agreements?: ControlDeps["agreements"];
     readonly observeExternal?: ControlDeps["observeExternal"];
+    readonly assistantMayAct?: ControlDeps["assistantMayAct"];
     readonly homeUrl?: string;
   } = {},
 ): Rig {
@@ -315,6 +318,9 @@ export function rig(
       ...(options.agreements !== undefined ? { agreements: options.agreements } : {}),
       ...(options.observeExternal !== undefined
         ? { observeExternal: options.observeExternal }
+        : {}),
+      ...(options.assistantMayAct !== undefined
+        ? { assistantMayAct: options.assistantMayAct }
         : {}),
       ...(options.homeUrl !== undefined ? { homeUrl: options.homeUrl } : {}),
     },
@@ -460,6 +466,7 @@ export async function accessHome(
     readonly grouped?: () => boolean;
     /** The groups the harness is in. */
     readonly groups?: readonly string[];
+    readonly assistantMayAct?: ControlDeps["assistantMayAct"];
   } = {},
 ): Promise<AccessHome> {
   const hangarRoot = tempDir("control-service-access-");
@@ -485,6 +492,7 @@ export async function accessHome(
     hangarRoot,
     mode: "server",
     authorizeActor: options.authorize?.(real) ?? real,
+    ...(options.assistantMayAct !== undefined ? { assistantMayAct: options.assistantMayAct } : {}),
     registeredHarnesses: () => {
       if (!listed()) throw new Error("the list cannot be read");
       return harnesses;

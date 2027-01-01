@@ -1632,6 +1632,71 @@
             }
           ]
         },
+        "build": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "check",
+              "takesValue": false
+            }
+          ]
+        },
+        "rehearse": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "case",
+              "takesValue": true
+            },
+            {
+              "name": "input-file",
+              "takesValue": true
+            },
+            {
+              "name": "allow-code",
+              "takesValue": true
+            },
+            {
+              "name": "jobs-per-week",
+              "takesValue": true
+            }
+          ]
+        },
+        "gates": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            }
+          ]
+        },
+        "activate": {
+          "flags": [
+            {
+              "name": "json",
+              "takesValue": false
+            },
+            {
+              "name": "deployment",
+              "takesValue": true
+            },
+            {
+              "name": "host",
+              "takesValue": true
+            },
+            {
+              "name": "ack",
+              "takesValue": true,
+              "repeatable": true
+            }
+          ]
+        },
         "resume": {
           "flags": [
             {

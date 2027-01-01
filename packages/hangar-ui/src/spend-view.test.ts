@@ -623,6 +623,8 @@ describe("the new console files", () => {
       "runs.list",
       "delegations.list",
       "budget.get",
+      // How the running build was activated, once there is one.
+      "deployments.get",
       // The Operating limits card's retry, only when a person asks to read its rules again.
       "delegations.list",
     ]);

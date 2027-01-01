@@ -6,6 +6,7 @@ import {
   type ControlService,
   type HomeProjection,
   type Projection,
+  type RuledOutReason,
   type RunCreator,
   commandsLedgerOf,
   endExpiredRules,
@@ -143,6 +144,15 @@ export type HomePorts = {
     harness: { readonly id: string; readonly dir: string },
     asker: RunCreator,
   ): boolean | undefined;
+  /**
+   * Which of these commands, each of which queued a run that waits on this harness, the owner's
+   * rule for the assistant they are under no longer lets start it, and why. Absent: no rule is
+   * asked about.
+   */
+  ruledOut?(
+    harness: { readonly id: string; readonly dir: string },
+    cmds: readonly string[],
+  ): ReadonlyMap<string, RuledOutReason>;
   /** This computer's facts, probed now (`readHostFacts`). Absent: Home does not probe. */
   hostFacts?(): HostFacts;
   /** Give up the place a start holds for a queued run (its pending job). */

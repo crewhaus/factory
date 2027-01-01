@@ -20158,8 +20158,9 @@ async function runDeploy(args: ParsedArgs, action: string): Promise<void> {
         "       [--host here|service] [--ack <name>]...      make a prepared build the one this\n" +
         "       [--no-autostart] [--json]                    harness runs (newest prepared by default)\n" +
         "  crewhaus deploy gates [<dep>] [--harness <hrn|dir>] [--json]   what that still needs\n" +
-        "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]\n" +
-        "                                                    run an earlier build of it again\n" +
+        "  crewhaus deploy rollback --to previous|<dep> [--from <dep>] [--harness <hrn|dir>]\n" +
+        "       [--json]                                     run an earlier build of it again; with\n" +
+        "                                                    --from, only while that build runs\n" +
         "  crewhaus deploy list [--harness <hrn|dir>] [--json]   this harness's deployments\n" +
         "\n" +
         "  --require-approval  refuse to flip a PROTECTED env's pin (declared in\n" +
@@ -25810,6 +25811,15 @@ switch (subcommand) {
         if (err instanceof CrewhausError) die(err.message);
         throw err;
       }
+      break;
+    }
+    if (action === "_install") {
+      // Home's own step before it starts a build that never ran here (./deploy-install-cmd).
+      const { deployInstall } = await import("./deploy-install-cmd");
+      const out = await deployInstall(rest.slice(1));
+      const sink = out.exitCode === 0 ? process.stdout : process.stderr;
+      for (const line of out.lines) sink.write(`${line}\n`);
+      if (out.exitCode !== 0) process.exit(out.exitCode);
       break;
     }
     const rollback = await import("./deploy-rollback-cmd");

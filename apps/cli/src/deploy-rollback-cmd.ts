@@ -22,12 +22,13 @@ import {
 import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { fromHere } from "./from-here";
 
-const FLAGS = { to: "value", harness: "value", json: "boolean" } as const;
+const FLAGS = { to: "value", from: "value", harness: "value", json: "boolean" } as const;
 
 export const DEPLOY_ROLLBACK_USAGE: readonly string[] = [
   "usage:",
-  "  crewhaus deploy rollback --to previous|<dep> [--harness <hrn|dir>] [--json]",
-  "                                      run an earlier build of this harness again",
+  "  crewhaus deploy rollback --to previous|<dep> [--from <dep>] [--harness <hrn|dir>] [--json]",
+  "                                      run an earlier build of this harness again; with",
+  "                                      --from, only while that build is the one that runs",
   "  crewhaus deploy rollback <name> <env> <version>",
   "                                      re-pin a spec in the registry",
 ];
@@ -53,6 +54,10 @@ export async function deployRollback(
   if (to !== "previous" && !isId("dep", to)) {
     throw new Error("deploy rollback: --to is previous, or a deployment (crewhaus deploy list)");
   }
+  const from = args.values.get("from")?.[0];
+  if (from !== undefined && !isId("dep", from)) {
+    throw new Error("deploy rollback: --from is a deployment (crewhaus deploy list)");
+  }
   const byTool = agentToolRefusal("rollback", options.env ?? process.env, "deploy");
   if (byTool !== undefined) return byTool;
   const { dir, registryId } = resolveHarnessDir(args.values.get("harness")?.[0], options);
@@ -65,11 +70,12 @@ export async function deployRollback(
   const json = args.booleans.has("json");
   return runDeployCommand(
     options,
-    { dir, kind: "deployments.rollback", target, body: { to }, json },
+    { dir, kind: "deployments.rollback", target, body: { from, to }, json },
     async (receipt) => {
       const answer = await rollbackDeployment({
         harnessDir: dir,
         to,
+        ...(from !== undefined ? { from } : {}),
         actor: receipt.actor,
         actorIsOwner: localOwner(dir, options),
         cmd: receipt.id,

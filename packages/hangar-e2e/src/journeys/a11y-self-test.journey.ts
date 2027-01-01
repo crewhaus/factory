@@ -14,7 +14,7 @@ import {
   keyboardTrapFinding,
 } from "../a11y/keyboard";
 import { reducedMotionFindings } from "../a11y/reduced-motion";
-import { REFLOW_WIDTH, reflowFinding } from "../a11y/reflow";
+import { REFLOW_WIDTH, reflowFinding, spacedReflowFinding } from "../a11y/reflow";
 import { textSpacingFindings } from "../a11y/text-spacing";
 import { openSession } from "../session";
 import { focusSeen, keysOnly, pickByTyping, pressEnterOn, tabTo } from "./by-keyboard";
@@ -101,6 +101,13 @@ const PAGES = {
   },
   "wide-element": {
     html: plantedHtml(`<main><h1>Plant</h1><div class="too-wide">Wide</div></main>`, sheet),
+  },
+  // Sixty narrow letters: they fit 320 px in any font, and in none with a reader's spacing.
+  "tight-line": {
+    html: plantedHtml(
+      `<main><h1>Plant</h1><span class="tight">${"i".repeat(60)}</span></main>`,
+      sheet,
+    ),
   },
   "text-clip": {
     html: plantedHtml(`<main><h1>Plant</h1><div class="clip">Fits as set</div></main>`, sheet),
@@ -210,6 +217,7 @@ const ASSETS = {
     .decorative:focus, .decorative:focus-visible { outline: none; }
     .shadow-ring:focus, .shadow-ring:focus-visible { outline: none; box-shadow: 0 0 0 3px rgb(0, 0, 0); }
     .too-wide { width: 400px; }
+    .tight { white-space: nowrap; font-size: 16px; }
     .clip { width: 200px; height: 16px; line-height: 16px; overflow: hidden; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .spin { animation: spin 4s linear infinite; }
@@ -402,6 +410,15 @@ export const a11ySelfTest: Journey = {
     });
     expectNothing("reflowFinding", [reflowed.result.finding]);
     if (reflowed.result.width !== REFLOW_WIDTH) fail("reflowFinding", "left another width");
+    const tight = await onPage("tight-line", async (page) => ({
+      plain: await reflowFinding(page),
+      spaced: await spacedReflowFinding(page),
+      left: await page.locator("body [style]").count(),
+    }));
+    expectNothing("reflowFinding", [tight.result.plain]);
+    expectRule("spacedReflowFinding", [tight.result.spaced], "reflow");
+    if (tight.result.left > 0) fail("spacedReflowFinding", "left its own spacing on the page");
+    expectNothing("spacedReflowFinding", [(await clean(spacedReflowFinding)).result]);
 
     // text spacing
     expectRule(

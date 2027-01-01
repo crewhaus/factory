@@ -3,7 +3,8 @@
  * states — every overlay, the header's lists, a section's sub-view list, an
  * inbox verdict to confirm, an item put off, given to someone or discussed, a
  * filtered digest, an open disclosure, each panel of the memory fabric and of
- * the Thredz screen, the harness list under each Readability choice, and every
+ * the Thredz screen, New harness's build, rehearsal and activation, the harness list under
+ * each Readability choice, and every
  * Quality view empty, populated (a failing case's page included) and refused,
  * and the Quality index not comparable — with the same matrix and the same verdict as the first-paint
  * sweep: any violation fails.
@@ -17,13 +18,20 @@ import { AXE_TAGS, runAxe } from "../a11y/axe";
 import { rowKey, sortReport } from "../a11y/baseline";
 import { GATE_THEMES, GATE_WIDTHS, gateMessage, gateVerdict } from "../a11y/gate";
 import {
+  type ScreenState,
   a11yFleet,
   enterState,
   mockRefusals,
   qualityExpectedStatuses,
   screenStates,
 } from "./a11y-states";
+import { creationStates } from "./creation-states";
 import type { Journey } from "./journey";
+
+/** Every state swept, in the order one tab goes through them: the last ones sign it out. */
+export const sweptStates = (
+  harness: Parameters<typeof screenStates>[0],
+): readonly ScreenState[] => [...creationStates(harness), ...screenStates(harness)];
 
 export const axeStates: Journey = {
   id: "axe-states",
@@ -31,10 +39,10 @@ export const axeStates: Journey = {
   // Every state in two themes at two widths, the Quality views' mocked ones reloading.
   deadlineMs: 600_000,
   proves:
-    "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, each Readability choice, and every Quality view empty, populated and refused, and the Quality index not comparable — has no axe violation in either theme at either width.",
+    "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, New harness building, rehearsed and activated, each Readability choice, and every Quality view empty, populated and refused, and the Quality index not comparable — has no axe violation in either theme at either width.",
   run: async (scope) => {
     const world = await a11yFleet(scope, "axe-states");
-    const states = screenStates(world.harness);
+    const states = sweptStates(world.harness);
     const rows: Record<string, Record<string, number>> = {};
     const samples: Record<string, Readonly<Record<string, readonly string[]>>> = {};
     const notRun: string[] = [];

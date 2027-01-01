@@ -23,16 +23,20 @@ import { type ModelConnection, writeOwnerBlock } from "@crewhaus/access-control"
 import { CREATION_COMMAND_KINDS, type CommandReceipt, mintId } from "@crewhaus/control-contract";
 import {
   type HomeInstallationBinding,
+  type LedgerRecord,
   appendConnection,
+  casAppend,
   changeConnections,
   connectionBindingsFileOf,
   connectionLineFrom,
   connectionSubjectDigest,
   controlPaths,
+  deploymentsLedger,
   foldConnections,
   projectEventsLedger,
   projectUsageFileOf,
   readConnectionBindings,
+  readDeployments,
   readHomeInstallationBindings,
   readPage,
   readProjectUsage,
@@ -76,7 +80,16 @@ import {
   projectCommands,
 } from "./areas/creation";
 import { unfinishedLines } from "./areas/lease-effects";
-import { NOW, type Rig, removeTempDirs, rig, tempDir } from "./test-helpers";
+import {
+  NOW,
+  type Rig,
+  fakeProbe,
+  plantRehearsal,
+  readyBuild,
+  removeTempDirs,
+  rig,
+  tempDir,
+} from "./test-helpers";
 
 afterEach(removeTempDirs);
 
@@ -1070,11 +1083,18 @@ describe("the creation area's runtime", () => {
     expect(eventsOf(r)).toHaveLength(before + 2);
   });
 
-  test("every command that changes a session has its recovery, in Home's own ledger", () => {
+  test("every command that changes a session has its recovery, in Home's own ledger or in its harness's", () => {
     const kinds = CREATION_COMMAND_KINDS.map((row) => row.id).filter((kind) =>
       kind.startsWith("creation."),
     );
     expect(kinds.length).toBeGreaterThan(10);
+    // These act on the harness the setup made, so its own history holds their receipts.
+    const onHarness = [
+      "creation.build",
+      "creation.rehearse",
+      "creation.activate",
+      "creation.corrections.add",
+    ];
     for (const kind of kinds) {
       expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.executors ?? {}, kind)}`).toBe(
         `${kind} true`,
@@ -1082,8 +1102,60 @@ describe("the creation area's runtime", () => {
       expect(`${kind} ${Object.hasOwn(CREATION_RUNTIME.reconcilers ?? {}, kind)}`).toBe(
         `${kind} true`,
       );
-      expect(CREATION_RUNTIME.workspace ?? []).toContain(kind);
+      expect(`${kind} ${(CREATION_RUNTIME.workspace ?? []).includes(kind)}`).toBe(
+        `${kind} ${!onHarness.includes(kind)}`,
+      );
     }
+    expect(onHarness.filter((kind) => !kinds.includes(kind as never))).toEqual([]);
+  });
+
+  test("a build, a rehearsal and a correction are done when the harness's records name the command", async () => {
+    const r = rig();
+    const look = async (kind: string, id: string, alive = false) =>
+      CREATION_RUNTIME.reconcilers?.[kind]?.(
+        { id, kind } as CommandReceipt,
+        {
+          harnessDir: r.harness,
+          // The process of every planted rehearsal is the first one.
+          probe: fakeProbe({ 1: { alive } }),
+          now: () => NOW,
+        } as never,
+      );
+    const [built, asked, fixed, other] = [0, 1, 2, 3].map(() => mintId("cmd")) as string[];
+    expect(await look("creation.build", String(built))).toBe("not-done");
+    expect(await look("creation.rehearse", String(asked))).toBe("not-done");
+    expect(await look("creation.corrections.add", String(fixed))).toBe("not-done");
+    const { dep, digest } = await readyBuild(r.harness, {
+      rehearsal: null,
+      over: { preparedCmd: built },
+    });
+    const cmds = { completed: String(asked), running: mintId("cmd"), failed: mintId("cmd") };
+    for (const [state, cmd] of Object.entries(cmds)) {
+      plantRehearsal(r.harness, { deployment: dep, digest, state: state as never, over: { cmd } });
+    }
+    mkdirSync(join(r.harness, "eval"), { recursive: true });
+    const line = { id: "corrected_1", input: `"cmd":"${other}"`, metadata: { cmd: fixed } };
+    writeFileSync(join(r.harness, "eval", "dataset.jsonl"), `${JSON.stringify(line)}\n`);
+    expect(await look("creation.build", String(built))).toBe("done");
+    expect(await look("creation.rehearse", cmds.completed)).toBe("done");
+    expect(await look("rehearsals.create", cmds.running, true)).toBe("unknown");
+    // One whose process is gone did not complete, whatever its row says still.
+    expect(await look("rehearsals.create", cmds.running)).toBe("not-done");
+    expect(await look("rehearsals.create", cmds.failed)).toBe("not-done");
+    expect(await look("creation.corrections.add", String(fixed))).toBe("done");
+    // Words in an example are not the mark of the command that wrote it.
+    expect(await look("creation.corrections.add", String(other))).toBe("not-done");
+    // An installation is of the build that runs: with none, nobody can say.
+    expect(await look("deployments.install", mintId("cmd"))).toBe("unknown");
+    const ledger = deploymentsLedger(r.harness);
+    const read = readDeployments(r.harness);
+    const row = read.state === "present" ? read.records[0] : undefined;
+    const active = { ...row, state: "active" } as unknown as LedgerRecord;
+    expect(await casAppend(ledger, dep, "prepared", active)).toMatchObject({ applied: true });
+    expect(await look("deployments.install", mintId("cmd"))).toBe("done");
+    const pinned = { dependencies: { "left-pad": "1.3.0" } };
+    writeFileSync(join(r.harness, "dist", "package.json"), JSON.stringify(pinned));
+    expect(await look("deployments.install", mintId("cmd"))).toBe("not-done");
   });
 
   test("a session command is done when the session says it finished, and asks a person when it does not", async () => {

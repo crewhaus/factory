@@ -47,4 +47,10 @@ export const EXAMPLES = {
   delegationRevokeRequest: {},
   delegationRuleView: { ...VIEW, lastAction: { at: AT, decision: DEC } },
   delegationUpdateRequest: { expect: 1, consequencesDigest: DIGEST, confirm: "support" },
+  homeDelegationEnableRequest: {
+    terms: { scope: { operations: ["controls.pause"], harnesses: ["hrn_0123456789abcdef"] } },
+    consequencesDigest: DIGEST,
+    confirm: "Home",
+  },
+  homeDelegationPreviewRequest: { terms: {} },
 };

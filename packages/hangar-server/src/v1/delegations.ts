@@ -22,22 +22,22 @@ import {
   readDelegations,
   withMutatingLease,
 } from "@crewhaus/control-records";
-import {
-  type DecisionActor,
-  type DelegationHarness,
-  type DelegationRefusal,
-  type DelegationWrite,
-  type Settlement,
-  outcomeOf,
+import type {
+  DecisionActor,
+  DelegationHarness,
+  DelegationRefusal,
+  DelegationWrite,
 } from "@crewhaus/control-service";
 import { slugOf } from "@crewhaus/harness-registry";
 import type { Sweep } from "../scheduler-host";
 import type { HomePorts } from "../sweeps";
 import type { HomeAreaRuntime } from "./areas";
 import type { V1Context, V1Handler } from "./context";
+import { SETTLE, refusalError } from "./delegation-refusals";
 import { V1Error } from "./errors";
 import type { EnvelopeFields, StreamSourceDecl } from "./event-map";
 import { DECISION_FALLBACKS_SWEEP } from "./fallbacks";
+import { HOME_DELEGATION_HANDLERS } from "./home-delegations";
 import { fleetSnapshot } from "./lists";
 import { harnessOf, liveDirOr409 } from "./resolve";
 import { acceptedAnswer, submitCommand } from "./submit";
@@ -59,55 +59,6 @@ function actorOf(ctx: V1Context): DecisionActor {
 function harnessFor(ctx: V1Context): DelegationHarness {
   const entry = harnessOf(ctx);
   return { dir: liveDirOr409(entry), id: entry.id, name: entry.slug ?? slugOf(entry.specName) };
-}
-
-const STATUS: Readonly<Record<DelegationRefusal["code"], readonly [number, string]>> = {
-  forbidden: [403, "forbidden"],
-  invalid: [422, "invalid"],
-  unsupported: [501, "unsupported"],
-  "not-allowed": [409, "conflict"],
-  "precondition-failed": [412, "precondition_failed"],
-  "not-found": [404, "not_found"],
-  conflict: [409, "conflict"],
-  "already-decided": [409, "already_decided"],
-  unavailable: [503, "unavailable"],
-};
-
-const SETTLE: Readonly<Record<DelegationRefusal["code"], Settlement>> = {
-  forbidden: { state: "rejected", outcome: outcomeOf("forbidden") },
-  invalid: { state: "rejected", outcome: outcomeOf("invalid") },
-  unsupported: { state: "rejected", outcome: outcomeOf("unsupported") },
-  "not-allowed": { state: "rejected", outcome: outcomeOf("conflict") },
-  "precondition-failed": { state: "rejected", outcome: outcomeOf("precondition_failed") },
-  "not-found": { state: "rejected", outcome: outcomeOf("not_found") },
-  conflict: { state: "rejected", outcome: outcomeOf("conflict") },
-  "already-decided": { state: "rejected", outcome: outcomeOf("already_decided") },
-  unavailable: { state: "failed", outcome: outcomeOf("unavailable") },
-};
-
-function refusalError(refusal: DelegationRefusal, extra: Record<string, unknown> = {}): V1Error {
-  const [status, code] = STATUS[refusal.code];
-  return new V1Error({
-    status,
-    code,
-    reason:
-      refusal.code === "forbidden" && refusal.needs === "h.standing-rule.manage"
-        ? "owner_only"
-        : refusal.code.replace(/-/g, "_"),
-    message: refusal.reason,
-    ...(refusal.needs !== undefined ? { needs: refusal.needs } : {}),
-    details: {
-      ...extra,
-      ...(refusal.page !== undefined
-        ? {
-            page: refusal.page,
-            ...(refusal.page.consequencesDigest !== undefined
-              ? { consequencesDigest: refusal.page.consequencesDigest }
-              : {}),
-          }
-        : {}),
-    },
-  });
 }
 
 /** A chat surface's buttons never turn a rule on, change, resume or end one. */
@@ -446,6 +397,7 @@ export const DELEGATION_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "delegations.pause": pause,
   "delegations.apply": apply,
   "delegations.watches.keep": keep,
+  ...HOME_DELEGATION_HANDLERS,
 };
 
 /** A rule row's move as its event, by its new state (and a pause by its reason). */

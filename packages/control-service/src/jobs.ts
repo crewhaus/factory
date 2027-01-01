@@ -27,10 +27,11 @@
  *
  * Before that move the receipt is checked again (`actorVerdict`), whatever state it is in:
  * for its kind's permission and for every permission the command's submit needed (the
- * job's `needs`). A job that carries a class (`decider`: the `maintainer` or `owner` class
- * its submit required of the person who asked) starts only while the receipt's actor still
- * holds that class, decided by {@link mayDecideAtClass} over Home's approver reader as it
- * answers now. A receipt that names a credential or a session starts its job only when
+ * job's `needs`), and, when a member confirmed it for Home's assistant, for the owner's rule
+ * its receipt names, which has to stand still. A job that carries a class (`decider`: the
+ * `maintainer` or `owner` class its submit required of the person who asked) starts only while
+ * the receipt's actor still holds that class, decided by {@link mayDecideAtClass} over Home's
+ * approver reader as it answers now. A receipt that names a credential or a session starts its job only when
  * every check answers yes. Whoever wraps the store and the runner of one queue gets that
  * check when a job is submitted and when the queue's restore puts it back after a restart.
  * A refused job never reaches the inner runner, even when its receipt's move does not
@@ -151,11 +152,14 @@ export function createJobAdapter(core: ControlCore, commands: CommandsInternals)
   };
 
   /**
-   * Why a job's command is refused, or `null` while it may run: its kind's permission,
-   * every permission its submit needed (the job's `needs`, named when lost), and the class
-   * it carries (`decider`, named when lost) must still hold.
+   * Why a job's command is refused, or `null` while it may run: the rule for Home's
+   * assistant it runs under, when it names one, its kind's permission, every permission its
+   * submit needed (the job's `needs`, named when lost), and the class it carries (`decider`,
+   * named when lost) must still hold.
    */
   const refusedNow = (job: JobRecord, receipt: CommandReceipt): Refused | null => {
+    // No permission is what is missing, so none is named.
+    if (!core.ruleAllows(receipt)) return {};
     const credentialed = isCredentialed(receipt);
     const refused = (verdict: ActorVerdict): boolean =>
       verdict === "refused" || (verdict === "undecided" && credentialed);
