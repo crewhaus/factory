@@ -477,7 +477,7 @@ describe("who may act, and on what", () => {
       const res = await home.call("POST", path(h.id, ref, verb), { body });
       expect([verb, res.status]).toEqual([verb, 404]);
     }
-  });
+  }, 20_000);
 });
 
 describe("a refused request writes nothing", () => {

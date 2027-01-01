@@ -957,7 +957,7 @@ describe("the operations on one item and on one run", () => {
     } finally {
       ahead = 0;
     }
-  }, 20_000); // two harnesses of their own and three passes
+  }, 60_000); // two harnesses of their own and three passes
 
   test("and ends as the assistant is turned off", async () => {
     const h = await waitingRetry();

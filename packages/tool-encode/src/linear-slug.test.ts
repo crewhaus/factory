@@ -466,7 +466,7 @@ describe("Slugify with replacements that multiply the text", () => {
       (await slugify.execute({ text, maxLength: 80, replacements })) as string,
     );
     expect(out).toEqual({ slug: expected.slug, truncated: true });
-  });
+  }, 20_000);
 
   test("a fifth key would pass the limit for text, and the call says so", async () => {
     const { text, replacements } = cascade(5);

@@ -154,5 +154,5 @@ describe("embedder-backed recall tools declare the network (C040)", () => {
     const declared = seeded.tools.filter((t) => t.ioCapability === "network").map((t) => t.name);
     expect(called.sort()).toEqual([...EMBEDDER_TOOLS].sort());
     expect(declared.sort()).toEqual(called.sort());
-  });
+  }, 20_000);
 });

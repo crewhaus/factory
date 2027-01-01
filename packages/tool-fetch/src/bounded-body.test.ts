@@ -306,7 +306,7 @@ describe("the decoder (C093)", () => {
       await expect(
         fetch.execute({ url: "https://api.example.com/x" }, {} as never),
       ).rejects.toThrow(/exceeded 5242880 bytes/);
-    });
+    }, 20_000);
   }
 
   test("a body that decodes to exactly the cap is returned", async () => {

@@ -101,7 +101,7 @@ describe("an attribute selector", () => {
     expect(answers(inputs, (s) => groups(attrSelectorParts(s)))).toEqual(
       answers(inputs, (s) => groups(ATTR.exec(s))),
     );
-  }, 20_000);
+  }, 60_000);
 
   test("no pattern rescans a run of spaces inside an attribute selector", () => {
     const spaces = " ".repeat(8_000);

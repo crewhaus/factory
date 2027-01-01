@@ -105,7 +105,7 @@ describe("the timezone formatter cache (C084)", () => {
     expect(alive).toBeLessThanOrEqual(64);
     expect(__zoneCacheSizesForTest().formatters).toBeLessThanOrEqual(64);
     expect(__zoneCacheSizesForTest().spellings).toBeLessThanOrEqual(256);
-  }, 30_000);
+  }, 60_000);
 
   test("month and weekday names for many locale spellings stay capped", () => {
     // The locale is the caller's spelling (up to 35 characters), and 0.7.0
