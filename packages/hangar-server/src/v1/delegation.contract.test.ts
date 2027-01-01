@@ -105,6 +105,7 @@ describe("every delegation operation answers its row's shape", () => {
     const rule = mintId("rule");
     const digest = "0".repeat(64);
     const base = `/api/v1/harnesses/${a.id}/delegations`;
+    const ofHome = "/api/v1/home/delegations";
     const asks: Record<string, { path: string; body?: unknown; status: number }> = {
       "delegations.list": { path: base, status: 200 },
       "delegations.get": { path: `${base}/${rule}`, status: 404 },
@@ -138,6 +139,16 @@ describe("every delegation operation answers its row's shape", () => {
         body: {},
         status: 404,
       },
+      // Home's rules for the assistant: none can be turned on until a release lets it act.
+      "home.delegations.list": { path: ofHome, status: 200 },
+      "home.delegations.get": { path: `${ofHome}/${rule}`, status: 404 },
+      "home.delegations.preview": { path: `${ofHome}/preview`, body: { terms: {} }, status: 501 },
+      "home.delegations.enable": {
+        path: ofHome,
+        body: { terms: {}, consequencesDigest: digest, confirm: "Home" },
+        status: 501,
+      },
+      "home.delegations.revoke": { path: `${ofHome}/${rule}/revoke`, body: {}, status: 404 },
     };
     const served = [...handlersOf([HOME_DELEGATION]).keys()];
     expect(served.sort()).toEqual(Object.keys(asks).sort());

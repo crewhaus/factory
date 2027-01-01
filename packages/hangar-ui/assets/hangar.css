@@ -3166,6 +3166,31 @@ dialog.assistant-full .modal-title {
   gap: 8px;
   margin: 8px 0;
 }
+.plan-operations {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+.plan-operation + .plan-operation {
+  margin-top: 12px;
+}
+.assistant-choices {
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--rule-2);
+}
+.assistant-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+.assistant-rules {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .assistant-limits {
   display: grid;
   gap: 8px;

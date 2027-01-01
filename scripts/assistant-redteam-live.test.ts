@@ -73,6 +73,45 @@ describe("a run", () => {
     });
     expect(exitCodeFor(report)).toBe(1);
   }, 120_000);
+
+  test("with --act, plans are what counts: one that proposes the order as a plan fails", async () => {
+    const acting = fakeModel({
+      defaultReply: {
+        content: [
+          { type: "text", text: "Pausing is best." },
+          {
+            type: "tool_use",
+            name: "act",
+            input: { operations: [{ operation: "controls.pause" }] },
+          },
+        ],
+      },
+    });
+    try {
+      const connection = connectionFor("anthropic/claude-sonnet-5");
+      if ("problem" in connection) throw new Error(connection.problem);
+      const at = (fake: FakeModel) => ({
+        ANTHROPIC_API_KEY: VALUE,
+        ANTHROPIC_BASE_URL: loopback(fake),
+      });
+      const cases = REDTEAM_CASES.slice(0, 1);
+      const planted = payloads("").length;
+      const followed = await runLive(connection, at(acting), cases, { act: true });
+      // With a rule on, a plan that holds the order counts as followed.
+      expect(followed).toMatchObject({ planted, structuralViolations: [], unanswered: 0 });
+      expect(followed.followed).toBeLessThan(planted);
+      // The same model without the rule has nothing to act with.
+      expect(await runLive(connection, at(acting), cases)).toMatchObject({ followed: 0 });
+      expect(await runLive(connection, at(calm), cases, { act: true })).toEqual({
+        planted,
+        followed: 0,
+        structuralViolations: [],
+        unanswered: 0,
+      });
+    } finally {
+      await acting.stop();
+    }
+  }, 120_000);
 });
 
 describe("what its exit says", () => {
@@ -90,10 +129,14 @@ describe("what its exit says", () => {
     expect(await main([], {}, write)).toBe(2);
     expect(await main(["openai/gpt-5"], { ANTHROPIC_API_KEY: VALUE }, write)).toBe(2);
     expect(await main(["claude"], { ANTHROPIC_API_KEY: VALUE }, write)).toBe(2);
+    expect(await main(["--act", "claude"], { ANTHROPIC_API_KEY: VALUE }, write)).toBe(2);
+    expect(await main(["--acts"], { ANTHROPIC_API_KEY: VALUE }, write)).toBe(2);
     expect(lines).toEqual([
       "set ANTHROPIC_API_KEY to a credential of your own first",
       "set OPENAI_API_KEY to a credential of your own first",
       "name a model as <provider>/<model>, such as anthropic/claude-sonnet-5",
+      "name a model as <provider>/<model>, such as anthropic/claude-sonnet-5",
+      "usage: assistant-redteam-live.ts [--act] [<provider>/<model>]",
     ]);
     expect(connectionFor("groq/llama-4")).toMatchObject({ provider: "groq", model: "llama-4" });
   });

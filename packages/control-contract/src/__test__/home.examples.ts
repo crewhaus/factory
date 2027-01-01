@@ -74,6 +74,7 @@ export const EXAMPLES = {
     caps: { dailyCapUsd: 1, dailyCapAnswers: 20 },
     usedToday: { costUsdMicros: 12_000, unpricedAnswers: 0 },
     mayAsk: true,
+    actsReleased: false,
     note: "Ask about what you're looking at.",
   },
   assistantAskRequest: { question: "Why did it stop?", about: "home/harness/hrn_0123456789abcdef" },
@@ -107,8 +108,32 @@ export const EXAMPLES = {
       },
     ],
     dropped: 0,
+    plan: {
+      plan: 1,
+      planDigest: "a".repeat(64),
+      rule: "rule_01jc0000000000000000000001",
+      revision: 1,
+      operations: [
+        {
+          operation: "controls.pause",
+          title: "Pause new work",
+          consequence: "support-bot starts nothing new until someone resumes it.",
+          details: [{ label: "Harness", text: "support-bot" }],
+          twin: "crewhaus daemon pause hrn_0123456789abcdef",
+        },
+      ],
+      cannot: [{ title: "Retry this run", needs: "maintainer" }],
+    },
     usage: { in: 1200, out: 80, costUsdMicros: null, model: "m", provider: "anthropic" },
     usedToday: { costUsdMicros: 0, unpricedAnswers: 1 },
   },
   assistantSettingsRequest: { enabled: true, provider: "anthropic", dailyCapUsd: 1 },
+  assistantActRequest: { plan: 1, planDigest: "a".repeat(64) },
+  assistantActed: {
+    receipt: RECEIPT,
+    operations: [
+      { operation: "controls.pause", title: "Pause new work", state: "done", cmd: RECEIPT.id },
+      { operation: "controls.drain", title: "Finish current work, then stop", state: "not-run" },
+    ],
+  },
 };

@@ -283,6 +283,7 @@ export function rig(
     readonly registeredHarnesses?: ControlDeps["registeredHarnesses"];
     readonly agreements?: ControlDeps["agreements"];
     readonly observeExternal?: ControlDeps["observeExternal"];
+    readonly assistantMayAct?: ControlDeps["assistantMayAct"];
     readonly homeUrl?: string;
   } = {},
 ): Rig {
@@ -317,6 +318,9 @@ export function rig(
       ...(options.agreements !== undefined ? { agreements: options.agreements } : {}),
       ...(options.observeExternal !== undefined
         ? { observeExternal: options.observeExternal }
+        : {}),
+      ...(options.assistantMayAct !== undefined
+        ? { assistantMayAct: options.assistantMayAct }
         : {}),
       ...(options.homeUrl !== undefined ? { homeUrl: options.homeUrl } : {}),
     },
@@ -462,6 +466,7 @@ export async function accessHome(
     readonly grouped?: () => boolean;
     /** The groups the harness is in. */
     readonly groups?: readonly string[];
+    readonly assistantMayAct?: ControlDeps["assistantMayAct"];
   } = {},
 ): Promise<AccessHome> {
   const hangarRoot = tempDir("control-service-access-");
@@ -487,6 +492,7 @@ export async function accessHome(
     hangarRoot,
     mode: "server",
     authorizeActor: options.authorize?.(real) ?? real,
+    ...(options.assistantMayAct !== undefined ? { assistantMayAct: options.assistantMayAct } : {}),
     registeredHarnesses: () => {
       if (!listed()) throw new Error("the list cannot be read");
       return harnesses;

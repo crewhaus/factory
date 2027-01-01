@@ -1,4 +1,6 @@
 /** Home's assistant in a journey: released, asking a model on loopback, and turned on. */
+import { hostname, userInfo } from "node:os";
+import { ensureAccessSetUp, localActorOf } from "@crewhaus/access-control";
 import type { HangarServerOptions } from "@crewhaus/hangar-server";
 import type { Page } from "playwright";
 import { type FakeModel, type FakeModelReply, fakeModel } from "service-fakes";
@@ -115,6 +117,34 @@ export async function turnAssistantOn(home: Home): Promise<void> {
     body: JSON.stringify({ enabled: true, provider: "anthropic", dailyCapUsd: 100 }),
   });
   if (!answered.ok) throw new Error(`the assistant was not turned on: ${await answered.text()}`);
+}
+
+/**
+ * Let it carry out one operation on one harness, as the owner does, with Home's own key. A
+ * rule is its owner's, so who owns this Home is on record first, as it is once someone has
+ * signed in on this computer.
+ */
+export async function letAssistantAct(
+  home: Home,
+  harness: string,
+  operation: string,
+): Promise<void> {
+  const localActor = localActorOf({ username: userInfo().username, hostname: hostname() });
+  const setUp = await ensureAccessSetUp(home.hangarRoot, { localActor });
+  if (!setUp.ok) throw new Error(`this Home has no owner on record: ${setUp.reason}`);
+  const terms = { scope: { operations: [operation], harnesses: [harness], daily: 100 } };
+  const post = async (path: string, body: object): Promise<Record<string, unknown>> => {
+    const answered = await fetch(new URL(path, home.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${home.token}` },
+      body: JSON.stringify(body),
+    });
+    if (!answered.ok) throw new Error(`no rule was turned on: ${await answered.text()}`);
+    return (await answered.json()) as Record<string, unknown>;
+  };
+  const rules = "/api/v1/home/delegations";
+  const { consequencesDigest } = await post(`${rules}/preview`, { terms });
+  await post(rules, { terms, consequencesDigest, confirm: "Home" });
 }
 
 /** An answer longer than the panel is high. */

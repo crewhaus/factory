@@ -16,9 +16,14 @@
  * A part of Home that reads for a member asks through `invoke`: the same rows, the same
  * handlers and the same masker, in process, for reads only. It is decided on the access
  * records as they stand at that read, and nothing about a person is ever in its answer.
+ *
+ * What a member confirmed for Home's assistant to carry out runs through `carryOut`: the
+ * same rows, checks and handlers, as that member, for the few operations a rule can name
+ * (`ASSISTANT_ELIGIBLE`). Only the handler of `assistant.act` is handed it.
  */
 import { createHash } from "node:crypto";
 import {
+  type CommandReceipt,
   FILE_NAME_HEADER,
   IDEMPOTENCY_HEADER,
   IDEMPOTENCY_VALUE_RE,
@@ -29,7 +34,9 @@ import {
   parseRef,
 } from "@crewhaus/control-contract";
 import { EXECUTION_RUN_ID_RE } from "@crewhaus/control-contract";
+import { assistantEligible } from "@crewhaus/control-contract/delegation";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import type { LedgerChoice } from "@crewhaus/control-service";
 import {
   readRequestBodyCapped,
   readRequestBytesCapped,
@@ -47,6 +54,7 @@ import {
 import { HttpError, json } from "../http";
 import { versionedAnswer } from "../mask";
 import type { RequestMatch } from "../route-match";
+import { isReadOnlyRefused } from "../settings";
 import {
   HOME_AREAS,
   type HomeAreaRuntime,
@@ -59,6 +67,8 @@ import {
   streamSourcesOf,
 } from "./areas";
 import type {
+  CarriedOut,
+  CarryOut,
   DaemonState,
   InvokeAnswer,
   InvokeRead,
@@ -132,6 +142,19 @@ export type V1Router = {
    * First consumer: Home's assistant.
    */
   invoke(input: InvokeRead & { readonly caller: Caller }): Promise<InvokeAnswer>;
+  /**
+   * One operation a member confirmed, run as that member: matched, authorized on a fresh
+   * view of the access records, refused while Home is read-only, its body checked, and
+   * answered by its ordinary handler, whose receipt names the member as its actor and the rule as its authority. Any
+   * operation no rule can name, any other authority and any other harness is refused before
+   * a handler runs. It answers the status and the receipt that was written, as it stands
+   * then, also for one that was refused or failed; never the rest. Never throws.
+   *
+   * First consumer: `assistant.act`.
+   */
+  carryOut(
+    input: CarryOut & { readonly caller: Caller; readonly origin?: string },
+  ): Promise<CarriedOut>;
 };
 
 /** The operations that read although they are a POST: a query never stands in an address. */
@@ -509,7 +532,7 @@ export function createV1Router(
   /** What a handler is handed, for a request and for an in-process read alike. */
   const contextOf = (
     asked: Pick<V1Context, "req" | "url" | "op" | "params" | "query" | "body" | "access"> &
-      Partial<Pick<V1Context, "raw" | "idempotency">>,
+      Partial<Pick<V1Context, "raw" | "idempotency" | "authority" | "receipted">>,
   ): V1Context => {
     const { caller } = asked.access;
     return {
@@ -522,6 +545,9 @@ export function createV1Router(
       streamSources,
       invoke: (read) => invoke({ ...read, caller, origin: asked.url.origin }),
       actsOn: (operation, params) => harnessActedOn(operation, params, asked.url, caller),
+      ...(asked.op.id === "assistant.act"
+        ? { carryOut: (input) => carryOut({ ...input, caller, origin: asked.url.origin }) }
+        : {}),
       ...(caller.actor !== null && isId("prn", caller.principal)
         ? {
             actor: caller.principal,
@@ -656,6 +682,90 @@ export function createV1Router(
     }
   };
 
+  const carryOut: V1Router["carryOut"] = async (input) => {
+    const refused = (status: number, code: string, reason: string): CarriedOut => ({
+      status,
+      refused: { code, reason },
+    });
+    let written: { readonly receipt: CommandReceipt; readonly ledger: LedgerChoice } | undefined;
+    /** The receipt it wrote as it stands now, whatever its handler answered. */
+    const receiptNow = (): Pick<CarriedOut, "receipt"> => {
+      if (written === undefined) return {};
+      const { id, state, effects } =
+        deps.control.commands.get(written.ledger, written.receipt.id) ?? written.receipt;
+      return { receipt: { id, state, effects } };
+    };
+    try {
+      const { caller, authority, onlyHarness } = input;
+      const op = OPERATION_BY_ID.get(input.operation);
+      if (
+        op === undefined ||
+        assistantEligible(op.id) === undefined ||
+        authority.kind !== "assistant-rule"
+      ) {
+        return refused(403, "forbidden", "not_eligible");
+      }
+      const found = matchOf(op, input.params);
+      if (found === undefined) return refused(400, "invalid", "params");
+      const { matched, segments } = found;
+      const url = new URL(input.origin ?? "http://127.0.0.1");
+      url.pathname = `/${segments.map(encodeURIComponent).join("/")}`;
+      const view = deps.viewNow?.();
+      if (view === undefined) return refused(503, "unavailable", "no_view");
+      const access = requestAccessFor(caller, view);
+      return await withRequestAccess(access, async (): Promise<CarriedOut> => {
+        const target = targetOf(matched, url, caller);
+        const decided = authorizeRequest({
+          row: matched.row,
+          params: matched.params,
+          caller,
+          view,
+          ...target,
+        });
+        if (!decided.allow) {
+          const { status, code, reason } = decided.refusal;
+          return refused(status, code, reason);
+        }
+        // An operation on something of Home's own (an inbox item) names its harness in its body.
+        const named = input.body["harness"];
+        const acts =
+          target.targetHarness ??
+          (typeof named === "string" ? entryOf(deps, named)?.id : undefined);
+        if (acts !== onlyHarness) return refused(404, "not_found", "other_harness");
+        // As for the request itself: what writes a receipt is not done in read-only mode.
+        if (deps.readOnlyNow() && isReadOnlyRefused(matched.row)) {
+          return refused(403, "read_only", "read_only");
+        }
+        const answer = await handlerOf(
+          op,
+          matched.params,
+        )(
+          contextOf({
+            // Nothing of the caller's own request is carried over but who they are.
+            req: new Request(url.href, { method: op.method }),
+            url,
+            op,
+            params: matched.params,
+            query: {},
+            body: checkedBody(op, input.body),
+            access,
+            idempotency: input.idempotency,
+            authority,
+            receipted: (receipt, ledger) => {
+              // Its own, where the operation wrote another beside it.
+              if (written === undefined || receipt.kind === op.id) written = { receipt, ledger };
+            },
+          }),
+        );
+        if ("stream" in answer) return refused(403, "forbidden", "streams");
+        return { status: answer.status, ...receiptNow() };
+      });
+    } catch (err) {
+      const { status, code, reason } = errorOf(err).input;
+      return { ...refused(status, String(code), reason ?? String(code)), ...receiptNow() };
+    }
+  };
+
   const targetOf: V1Router["targetOf"] = (matched, url, caller) => {
     const op = OPERATION_BY_ID.get(matched.row.key);
     if (op === undefined) return {};
@@ -720,7 +830,7 @@ export function createV1Router(
   const discoverAnonymous = (): Response =>
     exit(200, { protocol: PROTOCOL_ID, signIn: { methods: ["browser", "device"] } });
 
-  return { handle, targetOf, discoverAnonymous, invoke };
+  return { handle, targetOf, discoverAnonymous, invoke, carryOut };
 }
 
 function codeForStatus(status: number): string {

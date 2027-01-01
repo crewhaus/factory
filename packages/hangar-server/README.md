@@ -520,8 +520,8 @@ that harness's own records, read as that member. **It ships turned off**
 not available and a question answers 501. After that it stays off until an owner turns it
 on, naming the model provider questions are sent to.
 
-- **It only reads.** The model has a closed list of reads (`src/assistant/tools.ts`) and
-  no tool that changes anything. Each read goes through `V1Router.invoke`: the same rows,
+- **Answering only reads.** The model has a closed list of reads (`src/assistant/tools.ts`)
+  and no tool that changes anything. Each read goes through `V1Router.invoke`: the same rows,
   handlers and masker as a request, decided on the access records as they stand at that
   read, with nothing about people in any answer, whoever asks.
 - **An owner agrees to one connection.** Before each model call the assistant has to be on
@@ -538,12 +538,33 @@ on, naming the model provider questions are sent to.
   send before the member confirms. Some are never suggested, whatever a model says:
   access, standing rules, delegations, specs, checks, secrets, budgets, deployments and
   Home's settings (`NEVER_PROPOSE` in `src/assistant/suggest.ts`).
-- **Little is kept.** A conversation stays in memory. `assistant/usage/` under Home's
+- **Under an owner's rule it proposes a plan, and Home carries it out once the member
+  confirms it.** The rule (`home.delegations.*`, for who manages Home's settings) names
+  harnesses, a few operations from a closed list (`ASSISTANT_ELIGIBLE` in
+  `@crewhaus/control-contract/delegation`: pause, resume or drain new work, cancel, retry or
+  resume a run, run the checks, snooze an item), an end and a daily limit for each member. The
+  model's one more tool, `act` (`src/assistant/act.ts`), runs nothing: Home checks each
+  operation as it does a suggestion, words it, and holds the plan. `assistant.act`
+  (`src/v1/assistant-act.ts`) takes exactly that plan, by its digest, once, and runs each
+  operation through `V1Router.carryOut`: the ordinary checks and handler, as the member, with a
+  receipt that names the member and the rule. Before each operation the rule, the owner's
+  switch, read-only mode and the member's own credential or session are asked again, and the
+  first operation that does not go through ends the plan. A run of the checks started this way
+  never sets or replaces a baseline. What was interrupted is never run again. What waits starts
+  only while its rule stands and the assistant is on: a job is asked about at its turn, and a
+  retry that waits for its daemon is cancelled as either is turned off, or within about a minute
+  of whatever else ends the rule. While Home is not running, or the harness is not on Home's list,
+  such a retry goes by the rule's end date, and Home asks again as soon as it can.
+  Where anything in the conversation read as instructions there is no such tool. This has a
+  release switch of its own, `ASSISTANT_ACT_RELEASED`, which ships off; while it is off no rule
+  can be turned on, and one on record can be read and turned off.
+- **Little is kept.** A conversation, and a plan that waits, stay in memory. `assistant/usage/` under Home's
   folder holds who asked, about what, the model, tokens, the cost and counts, and never a
   question, an answer or a record's text. Each member has a daily limit.
 
 `src/assistant/redteam.test.ts` runs on every change. `scripts/assistant-redteam-live.ts`
-runs the same cases against a real model, by hand, before a release.
+runs the same cases against a real model, by hand, before a release; with `--act`, with a rule
+on, for the second switch.
 
 ## Library use
 

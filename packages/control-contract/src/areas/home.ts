@@ -17,11 +17,14 @@
  * The assistant (#523; `crewhaus/docs` `module-briefs/301-hangar-server.md`): a member asks about
  * the object they are viewing, and Home answers from what that member may read there. It
  * reads and suggests; a suggestion is an ordinary operation the member then takes with its
- * own button. A conversation is kept in memory only, under a `cnv_` id.
+ * own button. Under an owner's rule it may also propose a plan: a short list of operations
+ * Home keeps and shows, run as the member once they confirm it (`assistant.act`). A
+ * conversation is kept in memory only, under a `cnv_` id.
  *
  * The core declares the `harness`, `evalrun` and `session` ref kinds and every permission
  * used here but one: `home.assistant.use`, who may ask, is this module's own.
  */
+import type { CommandReceipt } from "../commands.js";
 import { READ, TWINS, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
 import type { AreaModule } from "./types.js";
@@ -215,6 +218,8 @@ export type AssistantStatus = {
   readonly usedToday?: AssistantUsedToday;
   /** Whether the caller may ask about at least one harness they can see. */
   readonly mayAsk: boolean;
+  /** Whether this release lets an owner turn on a rule for what the assistant may carry out. */
+  readonly actsReleased: boolean;
   readonly note: string;
 };
 
@@ -277,6 +282,35 @@ export type AssistantSuggestion = {
   readonly reason: string;
 };
 
+/** One operation of a plan, in Home's words: all a member confirms. */
+export type AssistantPlanOperation = {
+  readonly operation: string;
+  readonly title: string;
+  readonly consequence: string;
+  /** All it would act on and send, what it acts on first. */
+  readonly details: readonly AssistantSuggestionDetail[];
+  /** The command that does exactly the same, when there is one. */
+  readonly twin: string | null;
+};
+
+/**
+ * What the assistant proposes to carry out, and Home holds until the member confirms it. It
+ * runs nothing by itself.
+ */
+export type AssistantPlan = {
+  /** Which question of the conversation it answers. */
+  readonly plan: number;
+  /** Over everything the plan holds: a confirmation names exactly this plan. */
+  readonly planDigest: string;
+  /** The owner's rule that allows it. */
+  readonly rule: string;
+  readonly revision: number;
+  /** In the order they would run. None: nothing is held, and there is nothing to confirm. */
+  readonly operations: readonly AssistantPlanOperation[];
+  /** What was left out because the member may not do it, and the role that may. */
+  readonly cannot: readonly { readonly title: string; readonly needs: string }[];
+};
+
 /** `assistant.ask`: the answer, what it was made from, and what it cost. */
 export type AssistantAnswer = {
   readonly conversation: string;
@@ -291,6 +325,9 @@ export type AssistantAnswer = {
   readonly suggestions: readonly AssistantSuggestion[];
   /** Suggestions the model made that Home does not offer. */
   readonly dropped: number;
+  readonly plan?: AssistantPlan;
+  /** Something that was read looked like instructions, so no plan can be proposed here. */
+  readonly actWithheld?: true;
   readonly usage: {
     readonly in: number;
     readonly out: number;
@@ -300,6 +337,41 @@ export type AssistantAnswer = {
     readonly provider: string;
   };
   readonly usedToday: AssistantUsedToday;
+};
+
+/** `assistant.act`: the plan a member confirms, by its number and its digest. */
+export type AssistantActRequest = {
+  readonly plan: number;
+  readonly planDigest: string;
+};
+
+/**
+ * How one operation of a confirmed plan ended. `recorded`: it is on record, and the harness's
+ * build does not enforce it. `started`: it goes on after the answer. `not-run`: one before it
+ * ended the plan.
+ */
+export const ASSISTANT_ACT_STATES = deepFreeze([
+  "done",
+  "recorded",
+  "started",
+  "refused",
+  "failed",
+  "unknown",
+  "not-run",
+] as const);
+
+export type AssistantActState = (typeof ASSISTANT_ACT_STATES)[number];
+
+/** `assistant.act`: the plan's own receipt, and how each of its operations ended. */
+export type AssistantActed = {
+  readonly receipt: CommandReceipt;
+  readonly operations: readonly {
+    readonly operation: string;
+    readonly title: string;
+    readonly state: AssistantActState;
+    /** The operation's own receipt, by its id. */
+    readonly cmd?: string;
+  }[];
 };
 
 /** `assistant.settings.set`: the owner's switch, who it sends questions to, and the caps. */
@@ -439,6 +511,18 @@ export const HOME_MODULE = {
     },
     {
       ...WORKSPACE_COMMAND,
+      id: "assistant.act",
+      method: "POST",
+      path: "/api/v1/assistant/turns/{cnv}/act",
+      permission: "home.assistant.use",
+      request: "assistantActRequest",
+      response: "assistantActed",
+      cliTwin: null,
+      noTwinReason: "`crewhaus api assistant.act --body-file <file>` sends the same request.",
+      qualifiers: ["human-only"],
+    },
+    {
+      ...WORKSPACE_COMMAND,
       id: "assistant.settings.set",
       method: "PUT",
       path: "/api/v1/assistant/settings",
@@ -470,6 +554,13 @@ export const HOME_MODULE = {
       id: "assistant.settings.set",
       permission: "home.settings.manage",
       idempotent: true,
+      effect: "local",
+      cliTwin: null,
+    },
+    {
+      id: "assistant.act",
+      permission: "home.assistant.use",
+      idempotent: false,
       effect: "local",
       cliTwin: null,
     },

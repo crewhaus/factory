@@ -1,11 +1,12 @@
 /**
  * The assistant through the API (#523): whether it answers (`assistant.status`), one
- * question about one object (`assistant.ask`), and the owner's switch
- * (`assistant.settings.set`). A member's question is answered from what that member may read
- * on the one harness it is about; the assistant may suggest an action, and does none.
+ * question about one object (`assistant.ask`), the plan a member confirms (`assistant.act`,
+ * `./assistant-act.ts`), and the owner's switch (`assistant.settings.set`). A member's
+ * question is answered from what that member may read on the one harness it is about. The
+ * assistant may suggest an action, and under an owner's rule propose a plan; asking runs none.
  *
  * It ships turned off (`../assistant/release.ts`): until a release turns it on, the status
- * says so, and a question or a setting answers 501.
+ * says so, and a question or a setting answers 501. Carrying out a plan is a switch of its own.
  *
  * An answer comes whole, so the masker reads all of it before any of it is sent.
  */
@@ -22,6 +23,7 @@ import { STATE_NOTES, notOn, notReleased } from "../assistant/states";
 import { checkedQuestion, limitReached, runTurn, usageUnrecorded } from "../assistant/turn";
 import { DEFAULT_CAPS, capReached, usagePrincipal } from "../assistant/usage";
 import type { AssistantSettings } from "../settings";
+import { act, conversationGone } from "./assistant-act";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { visibleHarnesses } from "./resolve";
@@ -59,18 +61,11 @@ const status: V1Handler = async (ctx) => {
       : {}),
     ...(used !== undefined ? { usedToday: used } : {}),
     mayAsk,
+    actsReleased: assistant?.actsReleased ?? false,
     note: STATE_NOTES[now.state],
   };
   return { status: 200, body };
 };
-
-const conversationGone = (): V1Error =>
-  new V1Error({
-    status: 404,
-    code: "not_found",
-    reason: "conversation_gone",
-    message: "This conversation has ended. Ask again to start a new one.",
-  });
 
 /** The assistant and what it asks, or the refusal that says why it answers no one now. */
 function readyFor(assistant: Assistant | undefined) {
@@ -245,11 +240,14 @@ const setSettings: V1Handler = async (ctx) => {
   if (submitted.receipt.state === "failed") {
     throw notWritten("Home could not write its settings.", submitted.receipt);
   }
+  // What a member confirmed and still waits ends with it: a daemon that starts it asks nothing.
+  if (change.to === "off") await ctx.deps.endRefusedRuns?.();
   return acceptedAnswer(submitted);
 };
 
 export const ASSISTANT_HANDLERS: Readonly<Record<string, V1Handler>> = {
   "assistant.status": status,
   "assistant.ask": ask,
+  "assistant.act": act,
   "assistant.settings.set": setSettings,
 };

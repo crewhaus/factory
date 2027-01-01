@@ -309,6 +309,7 @@ describe("what the package exports", () => {
         "standingRuleOf",
         "standingRulesLedger",
         "storedLocalActor",
+        "storedLocalActorNow",
         "subjectRefOf",
         "touchedUndetermined",
         "touchedAnswerOf",

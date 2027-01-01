@@ -4,9 +4,20 @@
  * handler answers a body and a status; the router masks every answer at its one exit.
  */
 import type { DeviceRequests } from "@crewhaus/access-control";
-import type { CreationCatalogAnswer, OperationRow, ReceiptVia } from "@crewhaus/control-contract";
+import type {
+  CommandReceipt,
+  CreationCatalogAnswer,
+  OperationRow,
+  ReceiptAuthority,
+  ReceiptVia,
+} from "@crewhaus/control-contract";
 import type { LeaseProbe } from "@crewhaus/control-records";
-import type { ApiRunCapacity, ControlService, Projection } from "@crewhaus/control-service";
+import type {
+  ApiRunCapacity,
+  ControlService,
+  LedgerChoice,
+  Projection,
+} from "@crewhaus/control-service";
 import type { ControlClient, ControlTarget } from "@crewhaus/gateway-protocol/control-client";
 import type { HangarHarnessEntry, HangarRegistry } from "@crewhaus/harness-registry";
 import type { ApiRunInput, JobRecord, StartResult } from "@crewhaus/harness-supervisor";
@@ -150,6 +161,11 @@ export type V1Deps = {
       readonly reason: string | null;
     }>;
   };
+  /**
+   * End now, instead of within a minute, each queued run that may no longer start: for what
+   * takes that away at once. It never fails. Absent: Home's own pass ends them.
+   */
+  readonly endRefusedRuns?: () => Promise<void>;
   /** Stop the job a run Home started is running in; `false` when Home holds none for it. */
   readonly stopRunJob?: (entry: HangarHarnessEntry, runId: string) => Promise<boolean>;
   /** Whether Home has room for one more API job run on a harness. Absent: no cap is asked. */
@@ -214,6 +230,18 @@ export type V1Deps = {
     readonly id: string;
     readonly dir: string;
   }) => ThredzSource | undefined;
+  /** Whether Home is in read-only mode now: then nothing that writes a receipt is done. */
+  readonly readOnlyNow: () => boolean;
+  /**
+   * Whether the way a request came in still holds, for work that goes on after its answer
+   * could be read: `false` once its session was signed out, ran out or ended with its device,
+   * or the caller may no longer make it. A client that goes away changes nothing. Whoever asks
+   * calls `dispose` when the work is over.
+   */
+  readonly requestStands: (req: Request) => {
+    readonly stands: () => boolean;
+    readonly dispose: () => void;
+  };
   /** Home's assistant. Absent: the `assistant.*` operations answer that Home has none. */
   readonly assistant?: Assistant;
 };
@@ -244,6 +272,26 @@ export type InvokeAnswer =
       readonly message: string;
     };
 
+/** One operation a member confirmed, for {@link V1Context.carryOut} to run as them. */
+export type CarryOut = {
+  readonly operation: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: Readonly<Record<string, unknown>>;
+  /** The owner's rule it runs under, which its receipt names beside the member. */
+  readonly authority: ReceiptAuthority;
+  /** The one harness it may act on. */
+  readonly onlyHarness: string;
+  /** Its own idempotency value: the plan's receipt, and its place in the plan. */
+  readonly idempotency: string;
+};
+
+/** How it went: its receipt when one was written, and why it was refused when it was. */
+export type CarriedOut = {
+  readonly status: number;
+  readonly receipt?: Pick<CommandReceipt, "id" | "state" | "effects">;
+  readonly refused?: { readonly code: string; readonly reason: string };
+};
+
 export type V1Context = {
   readonly req: Request;
   readonly url: URL;
@@ -260,6 +308,19 @@ export type V1Context = {
   readonly idempotency?: string;
   /** Which door this came through, for the receipts it writes. */
   readonly via: ReceiptVia;
+  /**
+   * The owner's rule this operation runs under, for every receipt it writes. Set only where
+   * the router carries out what a member confirmed ({@link V1Context.carryOut}).
+   */
+  readonly authority?: ReceiptAuthority;
+  /**
+   * Told each receipt this operation wrote, or was answered from, and the ledger it is in,
+   * whatever the operation answers then. Set only where the router carries out what a member
+   * confirmed.
+   */
+  readonly receipted?: (receipt: CommandReceipt, ledger: LedgerChoice) => void;
+  /** Run one operation of a confirmed plan as this request's caller. `assistant.act` alone has it. */
+  readonly carryOut?: (input: CarryOut) => Promise<CarriedOut>;
   /** The caller as a receipt's actor: a `prn_`, or absent for Home's own OS user. */
   readonly actor?: string;
   /** The credential (`crd_…`) the caller authenticated with, when it used one. */

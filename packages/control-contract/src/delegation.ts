@@ -25,6 +25,8 @@ import {
   SUSPEND_REASONS,
   type SuspendReason,
 } from "./areas/delegation.js";
+import { HARNESS_ID_RE } from "./ids.js";
+import type { Permission } from "./permissions.js";
 import { deepFreeze } from "./util.js";
 
 // ---------------------------------------------------------------------------
@@ -528,6 +530,149 @@ export function normalizeRuleTerms(
 }
 
 // ---------------------------------------------------------------------------
+// The assistant's rules
+// ---------------------------------------------------------------------------
+
+/** What an operation the assistant may carry out asks of the member who confirms it. */
+export type AssistantEligible = {
+  /** The permission of the operation's row. */
+  readonly permission: Permission;
+  /** What its handler asks beside that. */
+  readonly also?: readonly Permission[];
+};
+
+/**
+ * Every operation an owner's rule may let Home's assistant carry out once a member confirms
+ * it: everyday control of new work and of one run, a run of the checks, and putting an inbox
+ * item off for oneself. Closed, and keyed by operation id. What decides something, deploys,
+ * or changes a spec, a check, access, a setting, a secret, a file, a rule or a person is not
+ * here, and no rule can name it.
+ */
+export const ASSISTANT_ELIGIBLE = deepFreeze({
+  "controls.pause": { permission: "h.control" },
+  "controls.resume": { permission: "h.control" },
+  "controls.drain": { permission: "h.control" },
+  "runs.cancel": { permission: "h.control" },
+  "runs.retry": { permission: "h.run.submit", also: ["h.read.content"] },
+  "runs.resume": { permission: "h.run.submit" },
+  "quality.evals.run": { permission: "h.eval.run" },
+  "attention.snooze": { permission: "self.preferences" },
+} as const satisfies Readonly<Record<string, AssistantEligible>>);
+
+export type AssistantOperation = keyof typeof ASSISTANT_ELIGIBLE;
+
+/** What an operation asks when a rule may name it, or `undefined`. */
+export function assistantEligible(operation: unknown): AssistantEligible | undefined {
+  return typeof operation === "string" && Object.hasOwn(ASSISTANT_ELIGIBLE, operation)
+    ? ASSISTANT_ELIGIBLE[operation as AssistantOperation]
+    : undefined;
+}
+
+/** The most operations one plan of the assistant's holds. */
+export const ASSISTANT_PLAN_OPERATIONS_MAX = 5;
+/** The most harnesses one rule covers. */
+export const ASSISTANT_RULE_HARNESSES_MAX = 20;
+/** The most operations a day a rule may allow one member, and what it allows by default. */
+export const ASSISTANT_DAILY_MAX = 100;
+export const ASSISTANT_DAILY_DEFAULT = 20;
+
+/**
+ * What every rule for the assistant is bound to: the closed list and the limits it was turned
+ * on under. A rule made under another ceiling allows nothing.
+ */
+export const ASSISTANT_CEILING = deepFreeze({
+  v: 1,
+  eligible: ASSISTANT_ELIGIBLE,
+  maxDays: DELEGATION_MAX_DAYS,
+  operationsMax: ASSISTANT_PLAN_OPERATIONS_MAX,
+} as const);
+
+/** The terms of a rule for the assistant, whole. */
+export type AssistantTerms = {
+  readonly days: number;
+  readonly scope: {
+    readonly operations: readonly string[];
+    readonly harnesses: readonly string[];
+    /** The most operations one member may have carried out in a day (UTC). */
+    readonly daily: number;
+  };
+};
+
+/** A sentence when `value` is not a list of 1 to `max` different entries that `holds` takes. */
+function listProblem(
+  value: DelegationScopeValue,
+  max: number,
+  what: string,
+  holds: (item: string) => boolean,
+): string | undefined {
+  if (!Array.isArray(value) || value.length < 1 || value.length > max) {
+    return `Name 1 to ${max} ${what}.`;
+  }
+  if (new Set(value).size !== value.length) return `Name each of the ${what} once.`;
+  return value.every(holds) ? undefined : `One of the ${what} is not one a rule can name.`;
+}
+
+const ASSISTANT_SCOPE_FIELDS: Readonly<Record<string, ScopeFieldCheck>> = {
+  operations: (value) =>
+    listProblem(
+      value,
+      Object.keys(ASSISTANT_ELIGIBLE).length,
+      "actions",
+      (item) => assistantEligible(item) !== undefined,
+    ),
+  harnesses: (value) =>
+    listProblem(value, ASSISTANT_RULE_HARNESSES_MAX, "harnesses", (item) =>
+      HARNESS_ID_RE.test(item),
+    ),
+  daily: (value) =>
+    Number.isSafeInteger(value) &&
+    (value as number) >= 1 &&
+    (value as number) <= ASSISTANT_DAILY_MAX
+      ? undefined
+      : `The daily limit is a whole number from 1 to ${ASSISTANT_DAILY_MAX}.`,
+};
+
+const ASSISTANT_RULE_CEILING: DelegationCeiling = { maxDays: ASSISTANT_CEILING.maxDays };
+
+/**
+ * Why these are not the terms of a rule for the assistant, or `undefined`. Beside what
+ * {@link ruleTermsProblem} refuses: terms that name no operation or no harness, and a use
+ * cap, whose place the daily limit takes. Whether each harness is one Home has is the
+ * service's to say. Pure.
+ */
+export function assistantTermsProblem(terms: unknown): string | undefined {
+  const problem = ruleTermsProblem({
+    action: "assistant",
+    terms,
+    ceiling: ASSISTANT_RULE_CEILING,
+    scopeFields: ASSISTANT_SCOPE_FIELDS,
+  });
+  if (problem !== undefined) return problem;
+  const { maxUses, scope } = (terms ?? {}) as DelegationTermsRequest;
+  if (maxUses !== undefined) return "A rule for the assistant has a daily limit, not a use cap.";
+  if (scope?.["operations"] === undefined) return "Name the actions the assistant may carry out.";
+  if (scope["harnesses"] === undefined) return "Name the harnesses this rule covers.";
+  return undefined;
+}
+
+/**
+ * Terms with their defaults: 14 days, and 20 operations a day for each member. Assumes
+ * {@link assistantTermsProblem} found none.
+ */
+export function normalizeAssistantTerms(terms: DelegationTermsRequest): AssistantTerms {
+  const { days } = normalizeRuleTerms(terms, ASSISTANT_RULE_CEILING);
+  const scope = terms.scope ?? {};
+  return {
+    days,
+    scope: {
+      operations: scope["operations"] as readonly string[],
+      harnesses: scope["harnesses"] as readonly string[],
+      daily: (scope["daily"] as number | undefined) ?? ASSISTANT_DAILY_DEFAULT,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The consequences page
 // ---------------------------------------------------------------------------
 
@@ -559,6 +704,8 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
 
   "heading.does": { text: "What it will do on its own" },
   "heading.only-when": { text: "Only when all of these pass, for the exact revision it acts on" },
+  "heading.does.assistant": { text: "What it may carry out" },
+  "heading.only-when.assistant": { text: "Only when" },
   "heading.if-wrong": { text: "If something goes wrong" },
   "heading.never-covered": { text: "Never covered" },
   "heading.good-to-know": { text: "Good to know" },
@@ -578,7 +725,34 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
     text: "Adopt improvements its checks show are better and routine, then roll them out.",
   },
   "does.assistant": {
-    text: "Carry out the actions you confirm in a conversation, within your own access.",
+    text: "What a member confirms in a conversation, within that member's own access:",
+  },
+  "does.assistant.op.controls.pause": { text: "Pause new work." },
+  "does.assistant.op.controls.resume": { text: "Resume new work." },
+  "does.assistant.op.controls.drain": { text: "Finish current work, then stop." },
+  "does.assistant.op.runs.cancel": { text: "Cancel a run." },
+  "does.assistant.op.runs.retry": { text: "Retry a run that failed or was interrupted." },
+  "does.assistant.op.runs.resume": { text: "Resume a run that waits." },
+  "does.assistant.op.quality.evals.run": {
+    text: "Run the checks. What later checks are compared with stays as it is.",
+  },
+  "does.assistant.op.attention.snooze": {
+    text: "Snooze an inbox item, for the member who asks.",
+  },
+  "does.assistant.harnesses": {
+    text: "Only on these harnesses: {harnesses}.",
+    params: { harnesses: "names" },
+  },
+  "does.assistant.daily": {
+    text: "At most {count} actions a day (UTC) for each member.",
+    params: { count: "int" },
+  },
+
+  "only-when.assistant.confirmed": {
+    text: "the member who asked confirms that exact list, on a card Home draws",
+  },
+  "only-when.assistant.own-access": {
+    text: "that member could do each one without the assistant",
   },
 
   "gate.scope": {
@@ -605,7 +779,7 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
     text: "After each change, Home watches for failures and worse results. If it sees them, it rolls the change back, turns this rule off until you look, and tells you.",
   },
   "if-wrong.assistant": {
-    text: "Each action can be undone from Home. Nothing it does decides anything for you.",
+    text: "Paused work can be resumed, and a harness that finished and stopped can be started again, from Home. A cancelled run stays cancelled. Retries and checks can cost money.",
   },
 
   "never.merge": {
@@ -630,7 +804,7 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
     text: "Changes that edit a check, changes to its tools, and anything that is not routine. Those still ask.",
   },
   "never.assistant": {
-    text: "Decisions, access, settings, secrets and retiring a harness. Those still ask.",
+    text: "Decisions, deployments, the spec, what the checks are, access, settings, secrets, files, rules, people and retiring a harness. A person still does those.",
   },
 
   "good.none": { text: "Nothing more to know before turning it on." },
@@ -656,6 +830,9 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
   },
 
   "evidence.none": { text: "No history yet." },
+  "evidence.assistant": {
+    text: "Home's settings show each earlier rule for the assistant, and how often it was used.",
+  },
   "evidence.approved": {
     text: "In the last {days} days a person approved {count} like these.",
     params: { days: "int", count: "int" },
@@ -678,6 +855,9 @@ export const CONSEQUENCE_TEMPLATES: Readonly<Record<string, Template>> = deepFre
     params: { date: "date", days: "int", uses: "int" },
   },
   stop: { text: "Any maintainer can pause it. Only an owner can resume it or change it." },
+  "stop.assistant": {
+    text: "Anyone who manages Home's settings can turn it off, at once. To change it, turn it off and on again.",
+  },
   cli: { text: "CLI: crewhaus {argv}", params: { argv: "argv" } },
 
   "label.merge": { text: "Merges its own pull requests" },
@@ -892,6 +1072,10 @@ function flagOf(name: string): string {
 
 /** The command a person types for this page, from closed parts only. */
 function commandArgv(input: ConsequencesInput): string[] {
+  // Its terms, its digest and the name go in the file: no verb is about Home's own rules.
+  if (input.action === "assistant") {
+    return ["api", "home.delegations.enable", "--body-file", "rule.json"];
+  }
   const command = input.command ?? { kind: "enable" };
   const terms: string[] = ["--days", String(input.terms.days)];
   if (input.terms.maxUses !== undefined) terms.push("--uses", String(input.terms.maxUses));
@@ -953,6 +1137,14 @@ function commandArgv(input: ConsequencesInput): string[] {
   }
 }
 
+/** What holds for every rule of the assistant's: it has no gates of its own. */
+const ONLY_WHEN_ASSISTANT = [
+  "only-when.assistant.confirmed",
+  "only-when.assistant.own-access",
+] as const;
+
+const asGate = (template: string): string => `· ${renderLine({ template })}`;
+
 /**
  * The consequences page for a rule, from closed templates and typed parameters only: no
  * clock and no model, so the same input gives the same bytes on every surface. `material`
@@ -969,15 +1161,17 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
     throw new TypeError("control-contract: the harness id is not a valid name");
   }
   const harnessName = paramText("title", "harness", "harness", input.harness.name);
-  const title =
-    action === "assistant"
-      ? renderLine({ template: "title.assistant" })
-      : renderLine({ template: `title.${action}`, params: { harness: harnessName } });
+  const assistant = action === "assistant";
+  // Its own words where the shared ones speak of a harness acting on its own.
+  const own = assistant ? ".assistant" : "";
+  const title = assistant
+    ? renderLine({ template: "title.assistant" })
+    : renderLine({ template: `title.${action}`, params: { harness: harnessName } });
   const gates = (Array.isArray(input.requiredGates) ? input.requiredGates : []).map((gate) => {
     if (!(GATE_IDS as readonly string[]).includes(gate)) {
       throw new TypeError(`control-contract: unknown gate ${String(gate)}`);
     }
-    return `· ${renderLine({ template: `gate.${gate}` })}`;
+    return asGate(`gate.${gate}`);
   });
   const host = input.host ?? [];
   const said = host.map((line) => ({ text: renderLine(line), template: line.template }));
@@ -989,7 +1183,7 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
   const evidence = input.evidence;
   const evidenceLines =
     evidence === undefined || evidence === null
-      ? [renderLine({ template: "evidence.none" })]
+      ? [renderLine({ template: assistant ? "evidence.assistant" : "evidence.none" })]
       : [
           renderLine({
             template: "evidence.approved",
@@ -1013,7 +1207,7 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
         });
   const bare: { id: ConsequenceSection; lines: string[] }[] = [
     { id: "does", lines: [renderLine({ template: `does.${action}` }), ...saidIn("does.")] },
-    { id: "only-when", lines: gates },
+    { id: "only-when", lines: assistant ? ONLY_WHEN_ASSISTANT.map(asGate) : gates },
     { id: "if-wrong", lines: [renderLine({ template: `if-wrong.${action}` })] },
     {
       id: "never-covered",
@@ -1025,13 +1219,13 @@ export function renderConsequences(input: ConsequencesInput): ConsequencesPage {
     },
     { id: "evidence", lines: evidenceLines },
     { id: "ends", lines: [ends] },
-    { id: "stop", lines: [renderLine({ template: "stop" })] },
+    { id: "stop", lines: [renderLine({ template: `stop${own}` })] },
   ];
   const argv = commandArgv(input);
   const cli = renderLine({ template: "cli", params: { argv } });
   const headings: Record<ConsequenceSection, string> = {
-    does: renderLine({ template: "heading.does" }),
-    "only-when": renderLine({ template: "heading.only-when" }),
+    does: renderLine({ template: `heading.does${own}` }),
+    "only-when": renderLine({ template: `heading.only-when${own}` }),
     "if-wrong": renderLine({ template: "heading.if-wrong" }),
     "never-covered": renderLine({ template: "heading.never-covered" }),
     "good-to-know": renderLine({ template: "heading.good-to-know" }),

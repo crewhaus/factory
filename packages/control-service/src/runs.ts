@@ -1554,8 +1554,9 @@ async function cancelParked(
 
 /**
  * Until when a managed run may wait: the limit asked for, and never past the last moment the
- * access it is queued with holds by its own date. The daemon that starts it can ask nothing,
- * and both the daemon and Home cancel a run that waited past this.
+ * access it is queued with, and the rule for Home's assistant it is queued under, hold by their
+ * own dates. The daemon that starts it can ask nothing, and both the daemon and Home cancel a
+ * run that waited past this.
  */
 function managedQueueLimit(asked: string | undefined, check: SubmitterCheck): string | undefined {
   const ends = check.until?.(START_PERMISSION);

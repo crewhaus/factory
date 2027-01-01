@@ -163,6 +163,7 @@ for the fixed text.
 | `ensureDigestKey(harnessDir, {file?})` | For writers. Publishes exclusively; a racing creator reads the winner's key. An unreadable key is refused, never replaced. | the decision log; access-control's subject key |
 | `keyedDigest(key, label, parts)` | HMAC-SHA256, lowercase hex, over the UTF-8 of `JSON.stringify([label, ...parts])`. | the decision log |
 | `storedLocalActor(key, localActor)`, `LOCAL_ACTOR_LABEL` | `local:#<keyedDigest(key, "local-actor", [actor])>`: what a record holds for an unlinked local OS user, under the key of the root the record lives in. One definition, so records join. | the command receipts; the decision log |
+| `storedLocalActorNow(root, localActor, { file? })` | the same, read at once under the root's own key, for a check that can't wait; `undefined` when there is no key or it can't be read | control-service's rules for the assistant |
 | `CHANNEL_CONVERSATION_LABEL`, `CHANNEL_MESSAGE_LABEL`, `CHANNEL_SENDER_LABEL` | The labels of a channel message's keyed refs on its run rows: the conversation, the message and an unlinked sender. | channel-adapter-base's `acceptInbound` |
 
 Stored digests join forever, so this format is a pin. The label keeps two purposes from joining.

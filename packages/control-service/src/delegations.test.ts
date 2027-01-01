@@ -2789,7 +2789,7 @@ describe("the scheduler's pass settles its own receipt", () => {
 });
 
 describe("a receipt's authority", () => {
-  test("only a system actor carries one, of a closed kind, and it is fingerprinted", async () => {
+  test("a delegation rule's is a system actor's, of a closed kind, and it is fingerprinted", async () => {
     const t = await setup();
     const rule = mintId("rule");
     const submit = (actor: string | undefined, authority: unknown) =>
@@ -2818,6 +2818,51 @@ describe("a receipt's authority", () => {
     if (!a.ok || !b.ok) throw new Error("refused");
     expect(a.receipt.authority).toEqual({ kind: "delegation", rule, revision: 1 });
     expect(a.receipt.fingerprint).not.toBe(b.receipt.fingerprint);
+  });
+
+  test("an assistant rule's is a person's: a member, or this computer's own user", async () => {
+    const t = await setup();
+    const rule = mintId("rule");
+    const member = mintId("prn");
+    const submit = (actor: string | undefined, authority: unknown) =>
+      t.r.service.commands.submit(
+        {
+          kind: "controls.pause",
+          ...(actor !== undefined ? { actor } : {}),
+          target: `home/harness/${HRN}`,
+          ledger: { harness: t.r.harness },
+          via: "home",
+          authority: authority as never,
+        },
+        async () => ({ value: undefined, settle: { state: "succeeded" } }),
+      );
+    const under = (revision: number) => ({ kind: "assistant-rule", rule, revision });
+    for (const [actor, authority] of [
+      ["sys:executor", under(1)],
+      ["sys:scheduler", under(1)],
+      ["sys:ingress", under(1)],
+      [member, { ...under(1), clause: "rollback" }],
+      [undefined, { ...under(1), clause: "rollback" }],
+      [member, under(0)],
+      [member, { ...under(1), rule: "rule_x" }],
+    ] as const) {
+      const answer = await submit(actor, authority);
+      expect(answer).toMatchObject({ ok: false, refusal: { code: "invalid" } });
+    }
+    const [first, next, own, plain] = [
+      await submit(member, under(1)),
+      await submit(member, under(2)),
+      await submit(undefined, under(1)),
+      await submit(member, undefined),
+    ];
+    if (!first.ok || !next.ok || !own.ok || !plain.ok) throw new Error("refused");
+    expect([first.receipt.actor, first.receipt.authority]).toEqual([
+      member,
+      { kind: "assistant-rule", rule, revision: 1 },
+    ]);
+    expect(own.receipt.actor).toStartWith("local:#");
+    expect(own.receipt.authority).toEqual(first.receipt.authority);
+    expect(new Set([first, next, plain].map((answer) => answer.receipt.fingerprint)).size).toBe(3);
   });
 });
 

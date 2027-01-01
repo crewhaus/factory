@@ -53,6 +53,7 @@ const REVIEWED: Readonly<Record<string, readonly [calls: number, why: string]>> 
     1,
     "whether a line names a command; what is only claimed is asked for beside it",
   ],
+  "readPage packages/control-service/src/assistant-rules.ts": [1, "a rule's history"],
   "readPage packages/control-service/src/budget.ts": [1, "the budget ledger"],
   "readPage packages/control-service/src/delegations.ts": [1, "a rule's history"],
   "readPage packages/control-service/src/pages.ts": [
