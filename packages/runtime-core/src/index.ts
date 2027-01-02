@@ -115,10 +115,12 @@ import {
 import {
   BUILTIN_DEFAULT_RULES,
   type DecisionPolicyLiteral,
+  type EvaluateOptions,
   type JustificationJudge,
   type PermissionMode,
   type PermissionRule,
   type RuleSet,
+  type ToolCallContext,
   emptyRuleSet,
   escapeDisplayControls,
   evaluateJustification,
@@ -281,13 +283,16 @@ import {
 } from "./observability";
 import { ANYWHERE_PLACE, placeRecordingCanonicalizer, textReadingOptions } from "./path-canonical";
 import {
+  PEOPLE_PROGRAM_REFUSED,
   PEOPLE_TOOL_REFUSED,
+  PROGRAM_REFUSAL_REASON,
   type PeopleGuardPlaces,
   mayNeedPeopleGuard,
   peopleGuardCovers,
   peopleGuardFor,
   peopleGuardOf,
   recordCarriedOn,
+  startsProgramHere,
   underPeopleGuard,
 } from "./people-guard";
 import { type PeopleSeam, createPeopleTurns } from "./people-seam";
@@ -375,6 +380,7 @@ import {
   runSpecFileScope,
   runtimeRecordRoots,
   runtimeStateRoots,
+  stateDirectoriesOf,
   storeFileRoots,
 } from "./state-roots";
 export { runSpecDirScope, runSpecFileScope, runtimeStateRoots } from "./state-roots";
@@ -860,7 +866,7 @@ export {
   type SealedAuditText,
   fenceOnlyPeopleSeam,
 } from "./people-seam";
-export { PEOPLE_TOOL_REFUSED } from "./people-guard";
+export { PEOPLE_PROGRAM_REFUSED, PEOPLE_TOOL_REFUSED } from "./people-guard";
 
 // Loop contract 0.4 (Batch C, item 4) — agent identity generation. Lives in
 // its own module (`./identity`) but is re-exported here because emitted
@@ -4628,6 +4634,20 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
   const protectedFiles = storeFileRoots(opts.continuity?.storeFiles ?? []);
   const credentialRoots =
     credentialFloorScope.getStore() === true ? credentialFileRoots() : undefined;
+  // What the file tools of a conversation that used profile notes write nothing in, whatever its
+  // mode: a copy of the harness keeps it. Asked at each call, since the first use comes in the
+  // middle of a loop.
+  const stateDirectories = stateDirectoriesOf(peoplePlaces(opts).harnessDir);
+  const usedNotes = (): boolean => currentPeopleRule()?.touched() === true;
+  /** What each evaluation of a call is held to, as it is made. */
+  const floorOptions = (): EvaluateOptions => ({
+    sandboxAvailable: opts.sandboxAvailable === true,
+    protectedRoots,
+    ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
+    ...(credentialRoots !== undefined ? { credentialRoots } : {}),
+    ...(usedNotes() ? { notesKeptOut: stateDirectories.spellings } : {}),
+    ...textReadingOptions(),
+  });
   const recordRoots = runtimeRecordRoots(sessionRootDir, currentTenantContext()?.tenant);
   /**
    * The floor's reading of a call: where it WRITES. Two kinds of field are
@@ -7472,9 +7492,13 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // (`./people-guard`): the call is refused before any hook, rule, prompt, judge or
     // run, and leaves an approval it was granted unspent. The rule is the ambient one,
     // so it binds a sub-agent's calls too.
+    // `kept` is the reason of a call refused for what it would write here, not for what it
+    // would send: no question of egress.
     const refusedForNotes = async (
       content: string = PEOPLE_TOOL_REFUSED,
+      kept?: string,
     ): Promise<Anthropic.ToolResultBlockParam> => {
+      const reason = kept ?? PEOPLE_REFUSAL_REASON;
       // Nothing ran, an approved input included.
       replayedFrom = undefined;
       bus.publish({
@@ -7483,16 +7507,17 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
         toolName: tu.name,
         decision: "deny",
         mode: permissionMode,
-        outcome: "egress-blocked",
-        reason: PEOPLE_REFUSAL_REASON,
+        ...(kept === undefined ? { outcome: "egress-blocked" as const } : {}),
+        reason,
         ...callAttribution,
         toolUseId: tu.id,
       });
       await spans.verdict(toolSpan.id, {
-        gate: "egress",
-        outcome: "block",
+        ...(kept === undefined
+          ? { gate: "egress", outcome: "block" }
+          : { gate: "permission", outcome: "deny" }),
         mode: permissionMode,
-        reason: PEOPLE_REFUSAL_REASON,
+        reason,
       });
       return finish({
         type: "tool_result",
@@ -7503,6 +7528,15 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     };
     if (tool.scope === "external" && currentPeopleRule()?.externalTool(tu.name) === "refuse") {
       return refusedForNotes();
+    }
+    // The tools of such a conversation start programs of the project only in the sandbox
+    // (`./people-guard`). Refused as early, and a grant that names the tool gives leave to send,
+    // not to write here.
+    const refusesProgram = (): boolean =>
+      usedNotes() &&
+      startsProgramHere(tool, permissionMode === "bypass" && opts.sandboxAvailable !== true);
+    if (refusesProgram()) {
+      return refusedForNotes(PEOPLE_PROGRAM_REFUSED, PROGRAM_REFUSAL_REASON);
     }
 
     // Section 11 — pre-tool hook: short-circuit with the hook's reason
@@ -7576,30 +7610,31 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
     // by the profile's `permissions.deny` / `.ask` through `narrowRuleSet`
     // (a decision-level meet — a profile can only tighten). The primary plan
     // carries the run's rules by reference, so a single-model run is unchanged.
-    const floorValues = gateFloorValues(tool, subject.input);
-    const decisionDetails = evaluateWithReason(
-      {
+    /** A call as the engine reads it, from what its input says once it is parsed. */
+    const evaluatedCall = (
+      read: Extract<ReturnType<typeof preparePermissionSubject>, { readonly ok: true }>,
+    ): ToolCallContext => {
+      const floorValues = gateFloorValues(tool, read.input);
+      return {
         toolName: tu.name,
-        input: subject.input,
-        ...(subject.operativeValues !== undefined
-          ? { operativeValues: subject.operativeValues }
-          : {}),
+        input: read.input,
+        ...(read.operativeValues !== undefined ? { operativeValues: read.operativeValues } : {}),
         ...(floorValues !== undefined ? { floorValues } : {}),
         readOnly: tool.readOnly,
         destructive: tool.destructive,
         requiresSandbox: tool.requiresSandbox,
         ...(tool.checksOwnTargets === true ? { checksOwnTargets: true } : {}),
-      },
-      permissionMode,
-      servingPlan.permissionRules,
-      {
-        sandboxAvailable: opts.sandboxAvailable === true,
-        protectedRoots,
-        ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
-        ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-        ...textReadingOptions(),
-      },
-    );
+      };
+    };
+    /** What the engine says of such a call now: each time it is asked goes through here. */
+    const judged = (read: Parameters<typeof evaluatedCall>[0]) =>
+      evaluateWithReason(
+        evaluatedCall(read),
+        permissionMode,
+        servingPlan.permissionRules,
+        floorOptions(),
+      );
+    const decisionDetails = judged(subject);
     const decision = decisionDetails.decision;
     bus.publish({
       ...checkEnvelope(),
@@ -7866,33 +7901,8 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
                 readProgramPath: approvedView.readProgramPath,
                 ...(gateToolConfig !== undefined ? { toolConfig: gateToolConfig } : {}),
               });
-            const approvedFloor = approvedSubject.ok
-              ? gateFloorValues(tool, approvedSubject.input)
-              : undefined;
             const recheck = approvedSubject.ok
-              ? evaluateWithReason(
-                  {
-                    toolName: tu.name,
-                    input: approvedSubject.input,
-                    ...(approvedSubject.operativeValues !== undefined
-                      ? { operativeValues: approvedSubject.operativeValues }
-                      : {}),
-                    ...(approvedFloor !== undefined ? { floorValues: approvedFloor } : {}),
-                    readOnly: tool.readOnly,
-                    destructive: tool.destructive,
-                    requiresSandbox: tool.requiresSandbox,
-                    ...(tool.checksOwnTargets === true ? { checksOwnTargets: true } : {}),
-                  },
-                  permissionMode,
-                  servingPlan.permissionRules,
-                  {
-                    sandboxAvailable: opts.sandboxAvailable === true,
-                    protectedRoots,
-                    ...(protectedFiles.length > 0 ? { protectedFiles } : {}),
-                    ...(credentialRoots !== undefined ? { credentialRoots } : {}),
-                    ...textReadingOptions(),
-                  },
-                )
+              ? judged(approvedSubject)
               : { decision: "deny" as const, reason: approvedSubject.reason };
             if (recheck.decision === "deny") {
               approved = false;
@@ -8512,6 +8522,28 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       }
     }
 
+    if (refusesProgram()) {
+      heldGrant?.release();
+      return refusedForNotes(PEOPLE_PROGRAM_REFUSED, PROGRAM_REFUSAL_REASON);
+    }
+    // And the rules, in a conversation that used notes: the call may have waited, so what will
+    // run is read once more, as it lies now. Only a `deny` counts, since anything else was
+    // decided above.
+    if (!tool.readOnly && usedNotes()) {
+      const lastView = placeRecordingCanonicalizer();
+      const last = preparePermissionSubject(tool, operativeInput, {
+        canonicalizePath: lastView.canonicalizePath,
+        readProgramPath: lastView.readProgramPath,
+        ...(gateToolConfig !== undefined ? { toolConfig: gateToolConfig } : {}),
+      });
+      const verdict = last.ok ? judged(last) : { decision: "deny" as const, reason: last.reason };
+      if (verdict.decision === "deny") {
+        heldGrant?.release();
+        const reason = verdict.reason ?? "tool denied by permission policy";
+        return refusedForNotes(reason, reason);
+      }
+    }
+
     // The turn may have been stopped while the call waited at a gate.
     if (turnSignal.aborted) {
       heldGrant?.release();
@@ -8650,6 +8682,9 @@ export async function runChatLoop(opts: RunChatLoopOptions): Promise<string> {
       ...(protectedRoots.length + protectedFiles.length > 0
         ? { protectedRoots: [...protectedRoots, ...protectedFiles] }
         : {}),
+      // And the state directories, once the conversation used notes: a field of their own, as
+      // they don't hold their worktrees.
+      ...(usedNotes() ? { notesKeptOut: stateDirectories.dirs } : {}),
       // The files a `channel` or `managed` run keeps from its tools, for the tools
       // RuntimeBridge names.
       ...(credentialRoots !== undefined ? { credentialRoots } : {}),

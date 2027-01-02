@@ -19,6 +19,7 @@ export type TextReadingOptions = {
   readonly protectedRoots?: ReadonlyArray<string>;
   readonly protectedFiles?: ReadonlyArray<string>;
   readonly credentialRoots?: ReadonlyArray<string>;
+  readonly notesKeptOut?: ReadonlyArray<string>;
 };
 
 /**
@@ -263,6 +264,7 @@ function directoriesNamed(
     ...(opts.protectedRoots ?? []),
     ...(opts.protectedFiles ?? []),
     ...(opts.credentialRoots ?? []),
+    ...(opts.notesKeptOut ?? []),
   ]);
   // By the names as the system has them, as the checks tell whether a root lies in the workspace.
   const keysOf = (roots: ReadonlyArray<string>) => roots.map((root) => placeKey(root, true));

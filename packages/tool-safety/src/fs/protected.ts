@@ -36,12 +36,18 @@
  * A repository's git directory is held by name, not by root: it may lie
  * anywhere in the workspace. {@link namesGitDirectory} reads a path's names,
  * and {@link landsInGitDirectory} also reads where its links lead.
+ *
+ * Once a conversation used a person's profile notes, the harness's state directories come last
+ * among the roots ({@link ProtectedRoots}). One does not hold what lies in its worktrees
+ * ({@link inWorktreeOf}), and its refusal gives a reason of its own. Which roots those are goes by
+ * where they come from: a root of the run that happens to have that name holds all in it.
  */
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, normalize, parse, relative, resolve, sep } from "node:path";
 import { unresolvedReason } from "./failure";
 import { foldedName, isWithin } from "./names";
 import { type PhysicalOptions, placeOnDisk, resolveContained } from "./resolve";
+import { inWorktreeOf, notesKeptOutRefusal } from "./state-directory";
 
 export { foldedName } from "./names";
 
@@ -51,8 +57,26 @@ export function foldedPath(path: string): string {
   return `${root.toLowerCase()}${path.slice(root.length).split(sep).map(foldedName).join(sep)}`;
 }
 
+/**
+ * The roots a call's own look asks about. `notesKeptOut` are those among them that are there only
+ * because the conversation used a person's profile notes: the harness's state directories. A list
+ * taken from this one some other way than {@link rootsBesideStore} says nothing of them, and then
+ * holds their worktrees too.
+ */
+export interface ProtectedRoots extends ReadonlyArray<string> {
+  readonly notesKeptOut?: readonly string[];
+}
+
+/** `roots`, saying which of them are there for the notes alone. */
+function withNotesKeptOut(roots: readonly string[], notes: readonly string[]): ProtectedRoots {
+  return notes.length === 0 ? roots : Object.assign([...roots], { notesKeptOut: notes });
+}
+
 /** One list of roots on a tool call's bridge, or none when the run declares none. */
-function bridgeRoots(ctx: unknown, field: "protectedRoots" | "credentialRoots"): readonly string[] {
+function bridgeRoots(
+  ctx: unknown,
+  field: "protectedRoots" | "notesKeptOut" | "credentialRoots",
+): readonly string[] {
   if (typeof ctx !== "object" || ctx === null) return [];
   const bridge = (ctx as { readonly bridge?: unknown }).bridge;
   if (typeof bridge !== "object" || bridge === null) return [];
@@ -62,9 +86,15 @@ function bridgeRoots(ctx: unknown, field: "protectedRoots" | "credentialRoots"):
     : [];
 }
 
-/** The roots on a tool call's bridge, or none when the run declares none. */
-export function protectedRootsOf(ctx: unknown): readonly string[] {
-  return bridgeRoots(ctx, "protectedRoots");
+/**
+ * The roots on a tool call's bridge, or none when the run declares none. The state directories a
+ * conversation that used notes keeps out of come last, so a place another root holds keeps that
+ * one's answer; one that is a root of the run as well stays that.
+ */
+export function protectedRootsOf(ctx: unknown): ProtectedRoots {
+  const roots = bridgeRoots(ctx, "protectedRoots");
+  const notes = bridgeRoots(ctx, "notesKeptOut").filter((dir) => !roots.includes(dir));
+  return withNotesKeptOut([...roots, ...notes], notes);
 }
 
 /** The credential roots on a tool call's bridge, or none when the run declares none. */
@@ -102,6 +132,15 @@ const spelling = (text: string): Spelling => ({ text, folded: foldedPath(text) }
 /** Is `inner` `outer` or inside it, each name compared by {@link foldedName}? */
 const within = (inner: Spelling, outer: Spelling): boolean => isWithin(outer.folded, inner.folded);
 
+/**
+ * Does `root` hold `inner`, by this spelling of it? A state directory that is one only for the
+ * notes does not hold what lies in its worktrees ({@link inWorktreeOf}).
+ */
+function holdsWithin(root: PlacedRoot, by: Spelling, inner: Spelling): boolean {
+  if (!within(inner, by)) return false;
+  return !root.forNotes || !inWorktreeOf(relative(by.folded, inner.folded).split(sep));
+}
+
 /** A path as {@link KeptPlaces} compares it, looked up once for all its questions. */
 export type PlacedPath = {
   /** The absolute path asked about. */
@@ -113,6 +152,9 @@ export type PlacedPath = {
   /** As resolved, where it lands, and the system's own name for that place. */
   readonly spelled: readonly Spelling[];
 };
+
+/** A root as compared, and whether it is one of {@link ProtectedRoots}' `notesKeptOut`. */
+type PlacedRoot = PlacedPath & { readonly forNotes: boolean };
 
 /** Answers about one set of roots, each root looked up once, when first asked about. */
 export type KeptPlaces = {
@@ -140,7 +182,7 @@ export type KeptPlaces = {
  * and the paths, not one times the other. Make one for a call and let it go: a
  * link made on the way to a root later is not seen.
  */
-export function keptPlaces(roots: readonly string[], cwd: string = process.cwd()): KeptPlaces {
+export function keptPlaces(roots: ProtectedRoots, cwd: string = process.cwd()): KeptPlaces {
   const here = resolve(cwd);
   let physical: string | undefined | null = null;
   /** A walk below the working directory starts there, not at the top. */
@@ -177,28 +219,35 @@ export function keptPlaces(roots: readonly string[], cwd: string = process.cwd()
   const asked = (path: string | PlacedPath): PlacedPath =>
     typeof path === "string" ? placed(path) : path;
 
-  const found = new Map<string, PlacedPath>();
+  const found = new Map<string, PlacedRoot>();
   /** A root as compared: by the name written alone when nothing can look it up. */
-  const rootAt = (root: string): PlacedPath => {
+  const rootAt = (root: string): PlacedRoot => {
     const before = found.get(root);
     if (before !== undefined) return before;
-    const now = placed(root);
+    const now = { ...placed(root), forNotes: roots.notesKeptOut?.includes(root) === true };
     found.set(root, now);
     return now;
   };
-  const first = (at: PlacedPath, holds: (root: PlacedPath) => boolean): string | undefined =>
+  const first = (at: PlacedPath, holds: (root: PlacedRoot) => boolean): string | undefined =>
     at.known ? roots.find((root) => holds(rootAt(root))) : roots[0];
   let ownPlace: PlacedPath | undefined;
 
-  const holding: KeptPlaces["holding"] = (path) => {
+  const holding = (
+    path: string | PlacedPath,
+    among: (root: PlacedRoot) => boolean = () => true,
+  ): string | undefined => {
     if (roots.length === 0) return undefined;
     const at = asked(path);
-    return first(at, ({ spelled }) => at.spelled.some((p) => spelled.some((r) => within(p, r))));
+    return first(
+      at,
+      (root) =>
+        among(root) && at.spelled.some((p) => root.spelled.some((r) => holdsWithin(root, r, p))),
+    );
   };
 
   return {
     placed,
-    holding,
+    holding: (path) => holding(path),
     beneath: (dir) => {
       if (roots.length === 0) return undefined;
       const at = asked(dir);
@@ -226,13 +275,22 @@ export function keptPlaces(roots: readonly string[], cwd: string = process.cwd()
       const lands = asked(landsAt);
       if (!lands.known) return roots[0];
       const named = spelling(resolve(here, path));
-      const stays = roots.some((root) => {
-        const { abs, place } = rootAt(root);
-        if (place === undefined || !within(named, spelling(abs))) return false;
-        const at = spelling(place.at);
-        return lands.spelled.some((p) => within(p, at));
-      });
-      return stays ? undefined : holding(lands);
+      const carried = (among: (root: PlacedRoot) => boolean) => {
+        const stays = roots.some((root) => {
+          const at = rootAt(root);
+          const { abs, place } = at;
+          if (place === undefined || !among(at)) return false;
+          if (!holdsWithin(at, spelling(abs), named)) return false;
+          const real = spelling(place.at);
+          return lands.spelled.some((p) => within(p, real));
+        });
+        return { stays, into: stays ? undefined : holding(lands, among) };
+      };
+      // A state directory holds other roots: a link from one of them into the next stays in it
+      // and is no less a link out of the first.
+      const beside = carried((root) => !root.forNotes);
+      if (beside.stays || beside.into !== undefined) return beside.into;
+      return carried((root) => root.forNotes).into;
     },
     holdsFile: (path) => {
       const at = asked(path);
@@ -263,7 +321,7 @@ export function keptPlaces(roots: readonly string[], cwd: string = process.cwd()
  */
 export function protectedRootHolding(
   path: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
   cwd: string = process.cwd(),
 ): string | undefined {
   return keptPlaces(roots, cwd).holding(path);
@@ -318,7 +376,7 @@ export function heldInTree(
 export function protectedRootLinkedInto(
   path: string,
   landsAt: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
   cwd: string = process.cwd(),
 ): string | undefined {
   return keptPlaces(roots, cwd).linkedInto(path, landsAt);
@@ -331,7 +389,7 @@ export function protectedRootLinkedInto(
  */
 export function protectedRootBeneath(
   dir: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
   cwd: string = process.cwd(),
 ): string | undefined {
   return keptPlaces(roots, cwd).beneath(dir);
@@ -346,7 +404,7 @@ export function protectedRootBeneath(
  */
 export function protectedRootsBeneath(
   dir: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
   cwd: string = process.cwd(),
 ): Array<{ readonly root: string; readonly rel: string }> {
   return keptPlaces(roots, cwd).allBeneath(dir);
@@ -363,17 +421,19 @@ export function protectedRootsBeneath(
  */
 export function rootsBesideStore(
   store: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
   cwd: string = process.cwd(),
-): string[] {
+): ProtectedRoots {
   const { placed } = keptPlaces([], cwd);
   const named = resolve(cwd, store);
   const dir = placed(dirname(named)).place?.at;
   const landsAt = dir === undefined ? named : join(dir, basename(named));
-  return roots.filter((root) => {
+  const beside = roots.filter((root) => {
     const { abs, place } = placed(root);
     return abs !== named && abs !== landsAt && place?.at !== landsAt;
   });
+  const notes = (roots.notesKeptOut ?? []).filter((root) => beside.includes(root));
+  return withNotesKeptOut(beside, notes);
 }
 
 /**
@@ -404,8 +464,18 @@ export function gitDirectoryWriteRefusal(tool: string, what: string): string {
   return `${tool}: refused — ${what} would write inside a repository's git directory, which belongs to git and to the person running it. Nothing was written.`;
 }
 
-/** The refusal a tool returns for a write into a protected root. */
-export function protectedWriteRefusal(tool: string, what: string): string {
+/**
+ * The refusal a tool returns for a write into a protected root. Given the `root` it reaches and
+ * the `roots` it asked about, one that is there for the conversation's notes alone answers with
+ * that reason ({@link notesKeptOutRefusal}).
+ */
+export function protectedWriteRefusal(
+  tool: string,
+  what: string,
+  root?: string,
+  roots?: ProtectedRoots,
+): string {
+  if (root !== undefined && roots?.notesKeptOut?.includes(root)) return notesKeptOutRefusal(tool);
   return `${tool}: refused — ${what} would write where the runtime keeps its own record of the run (session logs, spilled tool results, proof bundles) or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory), which no tool may change. Nothing was written.`;
 }
 

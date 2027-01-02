@@ -772,3 +772,116 @@ describe("credential files", () => {
     expect(protectedRootsOf({ bridge: { credentialRoots: ["a"] } })).toEqual([]);
   });
 });
+
+describe("a harness's state directory, once a conversation used private notes", () => {
+  const TREE = ".crewhaus/workspaces/app/wt/x";
+  /** The roots of a call whose bridge keeps it out of `dirs` for the notes, beside `roots`. */
+  const rootsOf = (dirs: readonly string[], roots: readonly string[] = []) =>
+    protectedRootsOf({ bridge: { protectedRoots: roots, notesKeptOut: dirs } });
+
+  test("comes last among the roots, and one that is a root of the run stays that", () => {
+    expect([...rootsOf([".crewhaus"], ["a", "b"])]).toEqual(["a", "b", ".crewhaus"]);
+    const both = rootsOf([".crewhaus"], [".crewhaus", "a"]);
+    expect([[...both], both.notesKeptOut]).toEqual([[".crewhaus", "a"], undefined]);
+    expect(protectedRootsOf({ bridge: { notesKeptOut: [] } })).toEqual([]);
+    // By where it comes from, not by its name: a run that keeps its logs in it holds all of it.
+    for (const roots of [both, [".crewhaus"]]) {
+      expect(protectedRootHolding(`${TREE}/a`, roots, ws)).toBe(".crewhaus");
+      expect(protectedRootLinkedInto(`${TREE}/a`, join(ws, TREE, "b"), roots, ws)).toBeUndefined();
+      expect(protectedWriteRefusal("CopyPath", "x", ".crewhaus", roots)).toBe(
+        protectedWriteRefusal("CopyPath", "x"),
+      );
+    }
+    // A tool that leaves its own store out is told the same of the rest.
+    const beside = rootsBesideStore("kv", rootsOf([".crewhaus"], ["kv"]), ws);
+    expect([[...beside], beside.notesKeptOut]).toEqual([[".crewhaus"], [".crewhaus"]]);
+    expect(protectedRootHolding(`${TREE}/a`, beside, ws)).toBeUndefined();
+  });
+
+  test("does not hold its worktrees, and holds all else in it", () => {
+    for (const root of [".crewhaus", join(ws, ".crewhaus")]) {
+      const held = (path: string) => protectedRootHolding(join(ws, path), rootsOf([root]), ws);
+      for (const path of [TREE, `${TREE}/src/a.ts`, ".CREWHAUS/Workspaces/app/WT/x/a.ts"]) {
+        expect([path, held(path)]).toEqual([path, undefined]);
+      }
+      for (const path of [
+        ".crewhaus",
+        ".crewhaus/skills/a.md",
+        ".crewhaus/workspaces",
+        ".crewhaus/workspaces/app",
+        ".crewhaus/workspaces/app/wt",
+        ".crewhaus/workspaces/app/wt-notes/x/a.md",
+        ".crewhaus/workspaces/app/repo/x/a.md",
+        `${TREE}/../../../../skills/a.md`,
+        `${TREE}/.crewhaus/skills/a.md`,
+      ]) {
+        expect([path, held(path)]).toEqual([path, root]);
+      }
+    }
+    // Any other root holds what has those names.
+    expect(protectedRootHolding(join(ws, "kept/workspaces/app/wt/x"), ["kept"], ws)).toBe("kept");
+  });
+
+  test("each spelling is read: one that is a link, and a link in a worktree that leads out of it", () => {
+    mkdirSync(join(ws, "data", "workspaces", "app", "wt", "x"), { recursive: true });
+    mkdirSync(join(ws, "data", "skills"));
+    rmSync(join(ws, ".crewhaus"), { recursive: true });
+    symlinkSync("data", join(ws, ".crewhaus"));
+    symlinkSync(join("..", "..", "..", "..", "skills"), join(ws, TREE, "link"));
+    const kept = keptPlaces(rootsOf([".crewhaus"]), ws);
+    for (const path of [`${TREE}/a.ts`, "data/workspaces/app/wt/x/a.ts"]) {
+      expect([path, kept.holding(path)]).toEqual([path, undefined]);
+    }
+    for (const path of ["data/skills/a.md", ".crewhaus/skills/a.md", `${TREE}/link/a.md`]) {
+      expect([path, kept.holding(path)]).toEqual([path, ".crewhaus"]);
+    }
+  });
+
+  test("a link is told by the roots in it first", () => {
+    for (const dir of ["run", "skills", "workspaces/app/wt/x"]) {
+      mkdirSync(join(ws, ".crewhaus", dir), { recursive: true });
+    }
+    const roots = rootsOf([".crewhaus"], [".crewhaus/sessions", ".crewhaus/run"]);
+    const into = (path: string, landsAt: string) =>
+      protectedRootLinkedInto(path, join(ws, landsAt), roots, ws);
+    const log = ".crewhaus/sessions/a.jsonl";
+    expect(into(log, log)).toBeUndefined();
+    expect(into(log, ".crewhaus/run/token")).toBe(".crewhaus/run");
+    expect(into("notes.md", ".crewhaus/skills/a.md")).toBe(".crewhaus");
+    expect(into("notes.md", `${TREE}/a.ts`)).toBeUndefined();
+    // Named in it, and in no other root, it stays in it.
+    expect(into(".crewhaus/a", ".crewhaus/skills/a.md")).toBeUndefined();
+    // Named in a worktree it is not in it, so a link there that leads into it carries it in.
+    expect(into(`${TREE}/link`, ".crewhaus/skills/a.md")).toBe(".crewhaus");
+    expect(into(`${TREE}/link`, `${TREE}/.crewhaus/a.md`)).toBe(".crewhaus");
+    expect(into(`${TREE}/link`, ".crewhaus/run/token")).toBe(".crewhaus/run");
+    expect(into(`${TREE}/link`, `${TREE}/src/a.ts`)).toBeUndefined();
+    expect(into(".crewhaus/a", `${TREE}/src/a.ts`)).toBeUndefined();
+  });
+
+  test("what removes or replaces it still counts, and so does a directory above it", () => {
+    expect(protectedRootBeneath(ws, rootsOf([".crewhaus"]), ws)).toBe(".crewhaus");
+    expect(protectedRootBeneath(join(ws, TREE), rootsOf([".crewhaus"]), ws)).toBeUndefined();
+    expect(protectedRootsBeneath(ws, rootsOf([".crewhaus"]), ws)).toEqual([
+      { root: ".crewhaus", rel: ".crewhaus" },
+    ]);
+  });
+
+  test("its refusal says why, and where to save instead; any other root's is the general one", () => {
+    const general = protectedWriteRefusal("CopyPath", "copying a onto b");
+    expect(general).toContain("which no tool may change. Nothing was written.");
+    expect(
+      protectedWriteRefusal(
+        "CopyPath",
+        "copying a onto b",
+        ".crewhaus/run",
+        rootsOf([".crewhaus"]),
+      ),
+    ).toBe(general);
+    for (const root of [".crewhaus", join(ws, ".crewhaus")]) {
+      expect(protectedWriteRefusal("CopyPath", "copying a onto b", root, rootsOf([root]))).toBe(
+        "`CopyPath` was not run: this conversation used private notes, and what it writes into the harness's own folder (.crewhaus) would end up in its backups. Save it somewhere else in the working folder. No rule can allow that.",
+      );
+    }
+  });
+});

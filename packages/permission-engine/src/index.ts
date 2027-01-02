@@ -10,7 +10,7 @@
  *   auto    — read-only auto-allow; destructive auto-ask; rules can override
  *   bypass  — allow everything (CLI flag only — see security note)
  *
- * Floors (no rule can lift them; bypass consults nothing)
+ * Floors (no rule can lift them; bypass consults only the one for private notes)
  *   sandbox       — a `requiresSandbox` tool needs a real sandbox backend and,
  *                   outside plan mode, an explicit alwaysAllow
  *   runtime state — a call that is not read-only never writes inside
@@ -26,6 +26,9 @@
  *                   that names one of those files, or a file
  *                   `isCredentialFileName` matches, is denied, read-only or
  *                   not; `Bash` and `RunCommand` stay outside it
+ *   private notes — on a run that sets `EvaluateOptions.notesKeptOut`, a call that
+ *                   is not read-only writes nothing in a harness's state directory
+ *                   but for its worktrees, in `bypass` too
  *
  * Rule sources (priority high → low)
  *   flag → settings → yaml → hooks → builtin
@@ -72,8 +75,12 @@ import {
 import {
   appendRefusal,
   foldedName,
+  inStateDirectory,
+  inWorktreeOf,
   isCredentialFileName,
   namesGitDirectory,
+  namesStateDirectory,
+  notesKeptOutRefusal,
   writeFileSafe,
 } from "@crewhaus/tool-safety/fs";
 import { RECORD_MAX_BYTES, readRegularText } from "@crewhaus/tool-safety/regular-file";
@@ -189,8 +196,9 @@ export type EvaluateOptions = {
    * that is not read-only and names a path inside one is DENIED whatever a
    * rule says — the runtime-state floor, beside the sandbox floor: a
    * hand-written log line holding a fetch that never ran would otherwise
-   * ground any text under any URL. Only `bypass` mode, which consults
-   * nothing, lets such a call through. Absent ⇒ no floor.
+   * ground any text under any URL. Only `bypass` mode, which consults the
+   * floor for private notes alone ({@link notesKeptOut}), lets such a call
+   * through. Absent ⇒ no floor.
    *
    * The floor reads the call's operative values, so it covers every tool that
    * names where it writes (Write, Edit, MultiEdit, the fsx writers' paths).
@@ -266,6 +274,21 @@ export type EvaluateOptions = {
    * Absent ⇒ no check.
    */
   readonly credentialRoots?: ReadonlyArray<string>;
+  /**
+   * Every spelling of the state directories (`.crewhaus`) a run's file tools write nothing in,
+   * given while its conversation has used a person's profile notes: a copy of such a directory
+   * keeps what lies there. A call that is not read-only and names a path in one, or acts beneath
+   * a directory that holds one, is denied in every mode, `bypass` included, read as
+   * {@link protectedRoots} is and after it and {@link protectedFiles}.
+   *
+   * With them, a path inside the workspace with the name of a state directory anywhere in it
+   * counts as in one, and so does a text of a tool that declares no paths in which that name
+   * stands by itself or with a separator after it. What lies strictly inside
+   * `workspaces/<name>/wt/` of a state directory, its worktrees, is not in it
+   * ({@link inWorktreeOf}).
+   * Absent ⇒ no check.
+   */
+  readonly notesKeptOut?: ReadonlyArray<string>;
   /**
    * The workspace root's absolute spellings (as the run names it, and with its links
    * followed). A directory outside the workspace that a call acts beneath (`..`, an
@@ -534,6 +557,9 @@ function refusal(hit: RootHit, toolName: string, writes: boolean, does: string):
 /** What {@link protectedRootHit} reports for a path with a name git treats as its own directory. */
 const GIT_DIRECTORY = ".git";
 
+/** What {@link notesHit} reports for a path, or a text, with the name of a state directory. */
+const STATE_DIRECTORY = ".crewhaus";
+
 /** A string from a tool with no declared paths that reads as a URL, a sentence or a pattern, not a path. */
 const NOT_A_PATH = /:\/\/|\s|[*?[\]{}]/;
 
@@ -678,6 +704,28 @@ function credentialHit(
   );
 }
 
+/**
+ * The state directory a call reaches where its conversation keeps out of them (see
+ * `EvaluateOptions.notesKeptOut`), or `undefined`. Read as {@link protectedRootHit} reads a root.
+ */
+function notesHit(
+  call: ToolCallContext,
+  opts: EvaluateOptions,
+  text: TextReading,
+): RootHit | undefined {
+  if (call.readOnly || opts.notesKeptOut === undefined) return undefined;
+  return rootHit(
+    call.floorValues ?? call.operativeValues,
+    text,
+    opts.notesKeptOut,
+    undefined,
+    false,
+    opts.workspaceRoots,
+    true,
+    true,
+  );
+}
+
 /** Punctuation a sentence or clause ends on, and a file name rarely does. */
 const ENDS_A_CLAUSE = /[.,:;!?)\]'"`]$/;
 
@@ -701,7 +749,7 @@ function readsAsText(written: string): boolean {
 }
 
 /**
- * The walk both checks share: `values` (or the `text` of the input, when there are
+ * The walk the checks share: `values` (or the `text` of the input, when there are
  * none) against `roots`, and, when `names` is given, each spelling's last name
  * against it. A name is read as the spelling folds, so a folding volume's other
  * spellings of it are caught. When `names` is given, a string that reads as text
@@ -721,6 +769,10 @@ function readsAsText(written: string): boolean {
  * names, or holds in a directory it names, the first in the caller's order is reported, and
  * before either of those two.
  *
+ * `stateDirectories`: the roots are state directories. What lies in a worktree of one is not in
+ * it, one of another harness in the workspace is found by its name, and a text that names one is
+ * a hit. The git-directory name check is then the floor's to answer.
+ *
  * Each spelling is read once and each key kept once, and a key is looked up among the
  * roots with its parents, so the work grows with the call and not with the call times the
  * roots. A declared path and a root are each compared by both of their {@link pathKeys}: on
@@ -734,6 +786,7 @@ function rootHit(
   insideOnly = false,
   workspaceRoots?: ReadonlyArray<string>,
   readsPatterns = true,
+  stateDirectories = false,
 ): RootHit | undefined {
   // The workspace root's absolute keys, both ways a name may compare.
   const workspaces = (workspaceRoots ?? []).filter((root) => root.trim() !== "");
@@ -764,12 +817,16 @@ function rootHit(
     if (!again(`walk ${fold} ${opensHidden} ${key}`)) walked.push({ key, fold, opensHidden });
   };
   let inGitDirectory = false;
+  let inAnyState = false;
   let anywhere = false;
   let unread = false;
   if (values !== undefined) {
     const readPath = (path: string, fold: boolean, relocates: boolean): void => {
       for (const key of pathKeys(path, fold)) {
         if (!relocates && insideWorkspace(key) && holdsGitDirectory(key)) inGitDirectory = true;
+        if (stateDirectories && insideWorkspace(key)) {
+          inAnyState ||= inStateDirectory(key.split("/"));
+        }
         nameKey(key, fold, true);
       }
       // A drive path is also read as written, relative: on POSIX `C:/../.crewhaus/sessions/x`
@@ -833,6 +890,7 @@ function rootHit(
     const { texts, whole } = text.input();
     unread = !whole;
     for (const entry of texts) {
+      if (stateDirectories) inAnyState ||= namesStateDirectory(entry.text);
       const isPath = entry.from === "url";
       if (names !== undefined && !isPath && readsAsText(entry.text)) {
         nameKey(floorKey(entry.text, false).toLowerCase(), true, false);
@@ -854,7 +912,8 @@ function rootHit(
       }
     }
   }
-  if (names === undefined && inGitDirectory) return { root: GIT_DIRECTORY };
+  if (inAnyState) return { root: STATE_DIRECTORY };
+  if (names === undefined && !stateDirectories && inGitDirectory) return { root: GIT_DIRECTORY };
   if (names !== undefined) {
     for (const { key, named } of keys) {
       if (named && names(key.slice(key.lastIndexOf("/") + 1))) return { root: key };
@@ -866,7 +925,7 @@ function rootHit(
     if (values === undefined && exact.some((key) => NAMES_IN_TEXT.has(key))) return [];
     return [{ root, exact, folded: pathKeys(root, true) }];
   });
-  const first = firstNamed(keys, compared);
+  const first = firstNamed(keys, compared, stateDirectories);
   // Past the first root the call names, no walk is the first.
   const walks = insideOnly ? undefined : walksOf(walked);
   // Whether a root lies in the workspace is read from the names as the system has them.
@@ -906,11 +965,13 @@ type ComparedRoot = {
 /**
  * The first of `roots`, by its place among them, that one of `keys` is or lies under. Each key
  * is looked up with its parents, and only with those no longer than the longest root: a long
- * path has as many parents as names.
+ * path has as many parents as names. Where the roots are state directories, a key does not lie
+ * under one whose worktree it is in.
  */
 function firstNamed(
   keys: ReadonlyArray<NamedKey>,
   roots: ReadonlyArray<ComparedRoot>,
+  stateDirectories: boolean,
 ): number | undefined {
   const exact = new Map<string, number>();
   const folding = new Map<string, number>();
@@ -931,7 +992,9 @@ function firstNamed(
     const among = fold ? folding : exact;
     const look = (path: string): void => {
       const at = among.get(path);
-      if (at !== undefined && (first === undefined || at < first)) first = at;
+      if (at === undefined || (first !== undefined && at >= first)) return;
+      if (stateDirectories && inWorktreeOf(key.slice(path.length + 1).split("/"))) return;
+      first = at;
     };
     if (key.length <= longest) look(key);
     if (key.startsWith("/")) look("/");
@@ -989,6 +1052,26 @@ function walksOf(
 }
 
 /**
+ * The denial of a call that writes in a state directory its conversation keeps out of
+ * (`EvaluateOptions.notesKeptOut`), in every mode: what a copy of the directory holds does not
+ * depend on the mode the call ran in.
+ */
+function notesKeptOutDenial(
+  call: ToolCallContext,
+  opts: EvaluateOptions,
+  text: TextReading,
+): DecisionDetails | undefined {
+  const hit = notesHit(call, opts, text);
+  if (hit === undefined) return undefined;
+  if (hit.anywhere !== undefined || hit.unread === true) {
+    const does =
+      "writes into the harness's own folder (.crewhaus), which a conversation that used private notes does not do";
+    return refusal(hit, call.toolName, true, does);
+  }
+  return { decision: "deny", reason: notesKeptOutRefusal(call.toolName) };
+}
+
+/**
  * Decide allow/deny/ask for one tool call. Pure.
  */
 export function evaluate(
@@ -1010,14 +1093,16 @@ export function evaluateWithReason(
   rules: RuleSet,
   opts: EvaluateOptions = {},
 ): DecisionDetails {
-  if (mode === "bypass") return { decision: "allow" };
+  if (mode === "bypass") {
+    return notesKeptOutDenial(call, opts, textReading(call.input, opts)) ?? { decision: "allow" };
+  }
   // 0.8.0 — the runtime-state floor (`EvaluateOptions.protectedRoots`): no
   // rule, in any source, lets the agent's own tools write the record the
   // gates read as evidence, or the files that decide what the agent may do
   // next. The reason says what the floor saw — a path inside a root, or a
   // directory the call acts beneath that holds one — and that the tool is
   // not read-only; it does not guess whether the call reads or writes there.
-  // What a tool that declares no paths carries, read once for the three checks below.
+  // What a tool that declares no paths carries, read once for the checks below.
   const text = textReading(call.input, opts);
   const floorHit = protectedRootHit(call, opts, text);
   if (floorHit?.root === GIT_DIRECTORY) {
@@ -1053,6 +1138,8 @@ export function evaluateWithReason(
         : `names ${KEPT}`,
     );
   }
+  const notes = notesKeptOutDenial(call, opts, text);
+  if (notes !== undefined) return notes;
   // A run that answers people other than its operator keeps these files from
   // its tools (`EvaluateOptions.credentialRoots`), read-only calls included.
   const credential = credentialHit(call, opts, text);

@@ -272,7 +272,7 @@ function toolbox() {
       inputSchema: z.object({ text: z.string() }).passthrough(),
       readOnly: false,
       scope: "external",
-      ioCapability: "process",
+      ioCapability: "network",
       execute: async (input: { text: string }) => {
         ran.push(name);
         return `${name} ran`;
@@ -281,7 +281,7 @@ function toolbox() {
     });
   const tools = [
     tool("Bash"),
-    tool(MCP, { ioCapability: "network" }),
+    tool(MCP),
     tool("Post", { requireJustification: true }),
     tool("Local", { scope: "internal", ioCapability: undefined, readOnly: true }),
   ];

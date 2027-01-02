@@ -48,6 +48,7 @@ import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import {
   type CopyResult,
   type KeptPlaces,
+  type ProtectedRoots,
   RELOCATE_DEFAULTS,
   type SafeFsFailure,
   beginAtomicWrite,
@@ -256,7 +257,7 @@ type Existing = { kind: "file" | "dir" | "symlink" | "other"; size: number; mtim
 function copyReachesProtected(
   source: string,
   destination: string,
-  roots: readonly string[],
+  roots: ProtectedRoots,
 ): string | undefined {
   if (roots.length === 0) return undefined;
   const kept = keptPlaces(roots);
@@ -1025,10 +1026,13 @@ export const touchFile: RegisteredTool = buildTool({
   },
 });
 
-/** Would removing or replacing what is at `path` change a place the run keeps: one it lies in, is, or holds? */
-function changesKept(kept: KeptPlaces, path: string): boolean {
+/**
+ * The place the run keeps that removing or replacing what is at `path` would change: one it lies
+ * in, is, or holds.
+ */
+function changesKept(kept: KeptPlaces, path: string): string | undefined {
   const at = kept.placed(path);
-  return kept.holding(at) !== undefined || kept.beneath(at) !== undefined;
+  return kept.holding(at) ?? kept.beneath(at);
 }
 
 const TEMP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -1077,8 +1081,10 @@ export const tempDir: RegisteredTool = buildTool({
     }
     let cleared = false;
     if (existing !== undefined && input.clear === true) {
-      if (changesKept(keptPlaces(protectedRootsOf(ctx)), target.abs)) {
-        return protectedWriteRefusal("TempDir", `clearing ${target.rel}`);
+      const roots = protectedRootsOf(ctx);
+      const held = changesKept(keptPlaces(roots), target.abs);
+      if (held !== undefined) {
+        return protectedWriteRefusal("TempDir", `clearing ${target.rel}`, held, roots);
       }
       rmSync(target.real, { recursive: true, force: true });
       cleared = true;
@@ -1194,12 +1200,14 @@ export const copyPath: RegisteredTool = buildTool({
     }
     if (source.abs === destination.abs) return "source and destination are the same path";
     if (peek(entryOf(source)) === undefined) return `no such path: ${source.rel}`;
-    if (
-      copyReachesProtected(entryOf(source), destination.abs, protectedRootsOf(ctx)) !== undefined
-    ) {
+    const roots = protectedRootsOf(ctx);
+    const reached = copyReachesProtected(entryOf(source), destination.abs, roots);
+    if (reached !== undefined) {
       return protectedWriteRefusal(
         "CopyPath",
         `copying ${source.rel} onto ${destination.rel === "" ? "." : destination.rel}`,
+        reached,
+        roots,
       );
     }
     const maxEntries = input.maxEntries ?? 50_000;
@@ -1387,14 +1395,21 @@ export const movePath: RegisteredTool = buildTool({
     // A move takes the source away whole and puts it at the destination
     // whole (replacing what is there): a runtime-state root under either is
     // removed or written.
-    const kept = keptPlaces(protectedRootsOf(ctx));
-    const keptRefusal = (...changed: string[]): string | undefined =>
-      changed.some((at) => changesKept(kept, at))
-        ? protectedWriteRefusal(
-            "MovePath",
-            `moving ${source.rel === "" ? "." : source.rel} to ${destination.rel === "" ? "." : destination.rel}`,
-          )
-        : undefined;
+    const roots = protectedRootsOf(ctx);
+    const kept = keptPlaces(roots);
+    const keptRefusal = (...changed: string[]): string | undefined => {
+      for (const at of changed) {
+        const held = changesKept(kept, at);
+        if (held === undefined) continue;
+        return protectedWriteRefusal(
+          "MovePath",
+          `moving ${source.rel === "" ? "." : source.rel} to ${destination.rel === "" ? "." : destination.rel}`,
+          held,
+          roots,
+        );
+      }
+      return undefined;
+    };
     const refused = keptRefusal(source.abs, destination.abs);
     if (refused !== undefined) return refused;
     if (source.abs === destination.abs) return "source and destination are the same path";
@@ -1606,9 +1621,11 @@ export const removePath: RegisteredTool = buildTool({
     const target = resolveSafe("RemovePath", input.path);
     if (target.abs === workspaceRoot()) return "refusing to delete the workspace root";
     // Deleting a directory deletes a runtime-state root beneath it.
-    const kept = keptPlaces(protectedRootsOf(ctx));
-    if (changesKept(kept, target.abs)) {
-      return protectedWriteRefusal("RemovePath", `removing ${target.rel}`);
+    const roots = protectedRootsOf(ctx);
+    const kept = keptPlaces(roots);
+    const held = changesKept(kept, target.abs);
+    if (held !== undefined) {
+      return protectedWriteRefusal("RemovePath", `removing ${target.rel}`, held, roots);
     }
     // What is deleted is the name, in the directory it is really in.
     const name = resolveContained(workspaceRoot(), relArg(target), { followLeaf: false });
@@ -1616,8 +1633,9 @@ export const removePath: RegisteredTool = buildTool({
     const entry = name.real;
     if (entry === realpathSync(workspaceRoot())) return "refusing to delete the workspace root";
     // Asked about as itself too: a link there is what goes, not where it leads.
-    if (changesKept(kept, entry)) {
-      return protectedWriteRefusal("RemovePath", `removing ${target.rel}`);
+    const heldEntry = changesKept(kept, entry);
+    if (heldEntry !== undefined) {
+      return protectedWriteRefusal("RemovePath", `removing ${target.rel}`, heldEntry, roots);
     }
     const existing = peek(entry);
     if (existing === undefined) {
@@ -2331,14 +2349,21 @@ export const archiveExtract: RegisteredTool = buildTool({
         const what = `extracting ${archive.rel} (its ${lost.name}) into ${into}`;
         return unplacedRefusal("ArchiveExtract", what, lost.at.abs);
       }
+      const heldWhole = kept.holding(destination.abs);
+      const reached = members.flatMap(({ name, at }) => {
+        const root = kept.beneath(at);
+        return root === undefined ? [] : [{ name, root }];
+      });
       const reaching = [
-        ...(kept.holding(destination.abs) !== undefined ? ["."] : []),
-        ...members.filter(({ at }) => kept.beneath(at) !== undefined).map(({ name }) => name),
+        ...(heldWhole !== undefined ? ["."] : []),
+        ...reached.map(({ name }) => name),
       ];
       if (reaching.length > 0) {
         return protectedWriteRefusal(
           "ArchiveExtract",
           `extracting ${archive.rel} (its ${reaching.join(", ")}) into ${destination.rel === "" ? "." : destination.rel}`,
+          heldWhole ?? reached[0]?.root,
+          roots,
         );
       }
       // A repository's git directory may lie at any depth, so every member is

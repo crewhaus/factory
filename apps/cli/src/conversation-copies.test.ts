@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import type { ProviderAdapter } from "@crewhaus/adapter-anthropic";
 import {
   createContinuityStore,
   moveToTrash,
@@ -38,16 +39,21 @@ import {
 } from "@crewhaus/control-records";
 import { wireMemory } from "@crewhaus/memory-service";
 import { createMemoryStore } from "@crewhaus/memory-store";
+import { type RuleSet, emptyRuleSet } from "@crewhaus/permission-engine";
+import { createRunContext } from "@crewhaus/run-context";
+import { type RunChatLoopOptions, runChatLoop } from "@crewhaus/runtime-core";
 import type { RegisteredTool } from "@crewhaus/tool-catalog";
 import { DATASET_TOOLS } from "@crewhaus/tool-dataset";
 import { specPin } from "@crewhaus/tool-deploy";
 import { hooksManage } from "@crewhaus/tool-fleet";
+import { write } from "@crewhaus/tool-fs";
 import { createMemoryTools } from "@crewhaus/tool-memory";
 import { experimentLedger, routeControl } from "@crewhaus/tool-routing";
 import { STATE_TOOLS } from "@crewhaus/tool-state";
 import { createWorkTools } from "@crewhaus/tool-work";
 import { openWorkStore } from "@crewhaus/tool-work/work-items";
 import { createWikiStore } from "@crewhaus/wiki-store";
+import { COPY_WORDLESS_PLACES } from "../../../packages/harness-lifecycle/src/copy-places";
 import { createWorkspaceTools } from "../../../packages/tool-work/src/workspace-tools";
 import { PERSON, bench } from "../../../packages/tool-work/src/workspace/test-helpers";
 import { touchedForCopyOf } from "./people-touched";
@@ -1531,6 +1537,86 @@ describe("who used a profile, by an archive that is merged in", () => {
       expect(hashes(other.state)).toEqual(before);
     }
   }, 20_000); // two archives
+});
+
+describe("what a file tool of a conversation writes into a place that a copy keeps whole", () => {
+  const WORD = ["CANARY", "written", "5563"].join("-");
+  const fileIn = (place: string): string =>
+    `.crewhaus/${/\.(?:json|sqlite)/.test(place) ? place : `${place}/note.md`}`;
+  const allowed: RuleSet = {
+    ...emptyRuleSet,
+    flag: [{ type: "alwaysAllow", pattern: "Write", source: "flag" }],
+  };
+  /** One loop in the harness, whose model writes the word into each such place at once. */
+  async function writesAll(dir: string, used: boolean) {
+    // The first loop only answers; the second, which carries the conversation on, writes.
+    const calls = COPY_WORDLESS_PLACES.map((place) => ({ path: fileIn(place), content: WORD }));
+    const turns = [[], calls, []];
+    const adapter = {
+      providerId: "anthropic",
+      features: { caching: "explicit", tool_use: true, vision: true, thinking: true },
+      estimateTokens: () => 0,
+      stream: () => {
+        const calls = turns.shift() ?? [];
+        return (async function* () {
+          yield { kind: "message_start" };
+          for (const [index, input] of calls.entries()) {
+            const block = { type: "tool_use", id: `tu_${index}`, name: "Write", input: {} };
+            yield { kind: "content_block_start", index, block };
+            const delta = { type: "input_json_delta", partial_json: JSON.stringify(input) };
+            yield { kind: "content_block_delta", index, delta };
+            yield { kind: "content_block_stop", index };
+          }
+          const stopReason = calls.length > 0 ? "tool_use" : "end_turn";
+          yield { kind: "message_delta", stopReason, usage: { input: 1, output: 1 } };
+          yield { kind: "message_stop" };
+        })();
+      },
+    } as unknown as ProviderAdapter;
+    const loop = (over: Partial<RunChatLoopOptions>) =>
+      runChatLoop({
+        model: "test-model",
+        instructions: "Keep the diary of the office.",
+        sessionRootDir: join(dir, ".crewhaus", "sessions"),
+        singleTurn: true,
+        seedMessages: [{ role: "user", content: "go" }],
+        permissionMode: "auto",
+        permissionRules: allowed,
+        tools: [write],
+        stdout: () => {},
+        _adapter: adapter,
+        ...over,
+      });
+    const first = createRunContext();
+    await loop({ runContext: first });
+    if (used) await touch(dir, "sessions", first.sessionId);
+    await loop({
+      runContext: createRunContext({ sessionId: first.sessionId }),
+      resume: { sessionId: first.sessionId },
+    });
+  }
+
+  test("is in no default copy once it used a profile, and in one where only another did", async () => {
+    const cwd = process.cwd();
+    const copied = async (used: boolean) => {
+      const { dir, state } = await harness();
+      await touch(dir);
+      process.chdir(dir);
+      try {
+        await writesAll(dir, used);
+      } finally {
+        process.chdir(cwd);
+      }
+      const { result, restored } = await backedUp(state);
+      return { held: holding(restored, WORD), places: result.placesLeftOut };
+    };
+    const other = await copied(false);
+    for (const place of ["skills", "commands", "prompts", "sub-agents", "lessons", "hooks.json"]) {
+      expect(other.held).toContain(fileIn(place).slice(".crewhaus/".length));
+    }
+    expect(other.held.length).toBeGreaterThan(20);
+    expect(await copied(true)).toEqual({ held: [], places: other.places });
+  }, 20_000); // two harnesses, each with a call for every place and a real archive
 });
 
 describe("a place that a copy keeps whole", () => {

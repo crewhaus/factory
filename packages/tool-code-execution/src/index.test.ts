@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runWithScope } from "@crewhaus/run-context";
 import {
   type Sandbox,
   type SandboxExecOptions,
@@ -340,6 +341,48 @@ describe("CREWHAUS_SANDBOX=noop turns code execution off", () => {
       const out = String(await shell.execute({ code: `touch ${marker}` }));
       expect(out).toContain("[exit] 0");
       expect(existsSync(marker)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a conversation that used private profile notes", () => {
+  const touched = (used: boolean) => ({
+    touched: () => used,
+    externalTool: () => undefined,
+    childStarts: async () => true,
+  });
+
+  test("runs no code without a sandbox, whoever picked that, and runs it in one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "code-exec-notes-"));
+    const run = (used: boolean) =>
+      runWithScope({ peopleRule: touched(used) }, () =>
+        shell.execute({ code: `touch ${join(dir, "ran")}` }),
+      );
+    try {
+      for (const config of [
+        { backend: "noop" as const },
+        { sandbox: createSandbox({ backend: "noop" }) },
+      ]) {
+        registerCodeExecutionConfig(config);
+        await expect(run(true)).rejects.toThrow(
+          "Shell refused: this conversation used private profile notes, so its code runs in a sandbox only",
+        );
+        expect(existsSync(join(dir, "ran"))).toBe(false);
+        // Before the first notes it runs as it does anywhere.
+        expect(String(await run(false))).toContain("[exit] 0");
+        expect(existsSync(join(dir, "ran"))).toBe(true);
+        rmSync(join(dir, "ran"));
+      }
+      const stub = new StubSandbox({});
+      const sandbox: Sandbox = { backend: "docker", exec: (opts) => stub.exec(opts) };
+      registerCodeExecutionConfig({ sandbox, mounts: { [dir]: "/work" } });
+      await run(true);
+      // Every folder it is handed is for reading only.
+      expect(stub.calls.map((call) => call.mounts)).toEqual([
+        [{ src: dir, dst: "/work", readonly: true }],
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
