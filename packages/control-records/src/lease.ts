@@ -47,6 +47,8 @@ export type LeaseJob = {
   readonly cmd?: string;
   /** The class Home decided for the person who asked. */
   readonly decider?: "maintainer" | "owner";
+  /** Home decided the owner's part of this job before it queued it. */
+  readonly owner?: true;
 };
 
 /**
@@ -120,7 +122,7 @@ export function _setLeaseSeamsForTest(next: LeaseSeams | undefined): void {
 }
 
 function parseLease(body: Record<string, unknown>): LeaseRecord | undefined {
-  const { pid, startedAt, host, head, kind, acquiredAt, leaseRef, cmd, decider } = body;
+  const { pid, startedAt, host, head, kind, acquiredAt, leaseRef, cmd, decider, owner } = body;
   if (body["v"] !== 1) return undefined;
   if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return undefined;
   if (startedAt !== undefined && typeof startedAt !== "number") return undefined;
@@ -141,6 +143,7 @@ function parseLease(body: Record<string, unknown>): LeaseRecord | undefined {
     // A value that is not one of these says nothing; the lease is held all the same.
     ...(typeof cmd === "string" && cmd !== "" ? { cmd } : {}),
     ...(decider === "maintainer" || decider === "owner" ? { decider } : {}),
+    ...(owner === true ? { owner } : {}),
   };
 }
 
@@ -284,6 +287,7 @@ export async function acquireMutatingLease(
     leaseRef: randomBytes(16).toString("hex"),
     ...(who.cmd !== undefined ? { cmd: who.cmd } : {}),
     ...(who.decider !== undefined ? { decider: who.decider } : {}),
+    ...(who.owner === true ? { owner: true } : {}),
   };
   const text = `${JSON.stringify(lease)}\n`;
   const held: HeldLease = {

@@ -53,6 +53,7 @@ import { resolveInside } from "./safety";
 import { searchGate } from "./search-gate";
 import { registerHomeSearchProviders } from "./search-providers";
 import { reachableSessionRoot } from "./sessions";
+import { runEntryOf } from "./v1/quality-fields";
 
 /** What an omnibox row IS — the kind drives its icon and its deep link. */
 export const OMNI_KINDS = [
@@ -495,8 +496,8 @@ export function buildHarnessEntries(
   if (evalIndex !== undefined && existsSync(evalIndex)) {
     const { objects } = readJsonlCapped(evalIndex, MAX_JSONL_LINES);
     for (const row of objects) {
-      const runId = (row as { runId?: unknown }).runId;
-      if (typeof runId !== "string" || runId === "") continue;
+      const runId = runEntryOf(row)?.runId;
+      if (runId === undefined) continue;
       push({
         kind: "eval-run",
         id: runId,

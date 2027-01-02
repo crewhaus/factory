@@ -14,6 +14,7 @@ import { api } from "../api.js";
 import { clear, collapsible, dot, el, jsonPre, toast } from "../dom.js";
 import { hrefHarness } from "../router.js";
 import { procRow, procWriteOutcome, refusalModel } from "../supervision.js";
+import { hiddenWords } from "../util.js";
 import { actionTwin, cliTwin, gatedBtn, refusalModal, runAction } from "./control.js";
 
 /**
@@ -229,13 +230,19 @@ export function procCard(payload, ctx, reload) {
   }
   if (row.forensics !== null) {
     const tail = Array.isArray(row.forensics.tail) ? row.forensics.tail : [];
+    const event = row.forensics.lastRunFailed;
+    // What was left out is said as left out, beside what is shown, never as nothing captured.
+    const kept = hiddenWords(row.forensics);
     children.push(
       collapsible(
         [el("span", { class: "muted", text: "forensics from the last failure" })],
         [
-          row.forensics.lastRunFailed
-            ? jsonPre(row.forensics.lastRunFailed)
-            : el("pre", { class: "prose-pre", text: tail.join("\n") || "no captured tail" }),
+          event
+            ? jsonPre(event)
+            : tail.length > 0 || kept === null
+              ? el("pre", { class: "prose-pre", text: tail.join("\n") || "no captured tail" })
+              : null,
+          kept !== null ? el("p", { class: "muted", text: kept }) : null,
         ],
       ),
     );

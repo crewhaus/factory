@@ -6,11 +6,12 @@
  *
  * Every cron tick a schedule expected over the last {@link MISSED_TICKS_WINDOW_MS} is
  * matched to one run of its lane started within {@link ON_TIME_MS} plus the declared jitter
- * of it. An interval lane is judged by the gaps between its runs, since its phase is where
- * its runs fall: a gap longer than the period and that slack leaves out the ticks in it.
- * One that ran on time is not listed. One that ran later is `late`. One with no run
- * is `paused` when an operator pause covered it, else `asleep` when the computer was
- * asleep then (a resume gap), else `not-running`. A run that caught up on missed ticks is
+ * of it. An interval lane is judged from the end of one run to the start of the next, as the
+ * daemon waits out the period from there: a wait longer than the period and that slack leaves
+ * out the ticks in it. One that ran on time is not listed. One that ran later is `late`. One
+ * with no run is `paused` when an operator pause covered it, else `busy` when the previous
+ * run was still going (a cron lane), else `asleep` when the computer was asleep then (a
+ * resume gap), else `not-running`. A run that caught up on missed ticks is
  * listed apart (`caughtUp`), with how many it covered, and the ticks it covered (the ones
  * just before it) are not listed again. At most {@link MISSED_TICKS_MAX}
  * rows are kept, newest first, and `truncated` says when more were found.
@@ -23,6 +24,8 @@ export const MISSED_TICKS_MAX = 50;
 export const ON_TIME_MS = 60_000;
 /** The most ticks one schedule is expanded to over the window. */
 const TICKS_PER_SCHEDULE_MAX = 2_000;
+/** A run started this soon after another of its lane ended is the next one of the same wake. */
+const NEXT_RUN_MS = 5_000;
 
 export type MissedTickSchedule =
   | {
@@ -40,10 +43,16 @@ export type MissedTickSchedule =
       readonly jitterMs?: number;
     };
 
-/** A run a schedule lane started: when, and how many ticks it caught up on. */
+/** A run a schedule lane started: when, until when, and how many ticks it caught up on. */
 export type LaneRun = {
   readonly lane: string;
   readonly at: number;
+  /**
+   * When the wake that started it was done with it: the run had ended, or had parked to
+   * wait for someone. Absent while it is still going, or when that time is not on record.
+   * An end later than the fold's `now` counts as not on record: nothing has ended then.
+   */
+  readonly endedAt?: number;
   readonly catchUp?: { readonly missed: number };
 };
 
@@ -53,7 +62,7 @@ export type PauseWindow = { readonly from: number; readonly to?: number };
 /** The computer woke at `at` after `gapMs` asleep. */
 export type ResumeEvent = { readonly at: number; readonly gapMs: number };
 
-export type MissedTickLabel = "not-running" | "asleep" | "paused" | "late";
+export type MissedTickLabel = "not-running" | "asleep" | "paused" | "busy" | "late";
 
 export type MissedTick = {
   readonly lane: string;
@@ -121,80 +130,143 @@ const within = (at: number, from: number, to: number | undefined): boolean =>
 
 type Found = { lane: string; at: number; label: MissedTickLabel };
 
-/** Why a tick with no run did not run. */
-function missedLabel(input: MissedTickInput, tick: number): MissedTickLabel {
+/** When a run was over, as far as is known: its end, or its start when no end is on record. */
+const doneAt = (run: LaneRun): number => Math.max(run.at, run.endedAt ?? run.at);
+
+/**
+ * The run with its end left out when that is later than `now`: a clock that was ahead wrote
+ * it, and no lane was busy, or waiting its period out, until a time still to come.
+ */
+function endKnownBy(run: LaneRun, now: number): LaneRun {
+  if (run.endedAt === undefined || run.endedAt <= now) return run;
+  const { endedAt: _ahead, ...open } = run;
+  return open;
+}
+
+/** Why a tick with no run did not run; `busy` says an earlier run of its lane was still going. */
+function missedLabel(input: MissedTickInput, tick: number, busy = false): MissedTickLabel {
   if ((input.pauses ?? []).some((p) => within(tick, p.from, p.to))) return "paused";
+  if (busy) return "busy";
   if ((input.resumes ?? []).some((r) => within(tick, r.at - r.gapMs, r.at))) return "asleep";
   return "not-running";
 }
 
 /**
+ * The runs of a lane that a wake already under way started: one wake may start several, one
+ * after the other (a run per tenant), so each but the first starts as the one before it
+ * ends. `runs` are the lane's, oldest first.
+ */
+function laterRunsOfAWake(runs: readonly LaneRun[]): ReadonlySet<LaneRun> {
+  const later = new Set<LaneRun>();
+  let ended = Number.NEGATIVE_INFINITY;
+  for (const run of runs) {
+    if (run.at >= ended && run.at - ended <= NEXT_RUN_MS) later.add(run);
+    if (run.endedAt !== undefined) ended = Math.max(ended, run.endedAt);
+  }
+  return later;
+}
+
+/**
  * A cron lane: each tick is matched to at most one run started within its slack of it
  * ({@link ON_TIME_MS} plus the schedule's jitter) either side, or later but before the
- * next tick's earliest on-time run (`late`).
+ * next tick's earliest on-time run (`late`). The daemon looks for the next tick once a wake
+ * is done, and starts that wake no earlier than the jitter allows. So a tick that falls
+ * after the start of an earlier run in `all` (the lane's every run, oldest first) and not
+ * after its end is `busy`, whatever run starts after it; and a run in `later` (the next one
+ * of a wake under way) that started before the tick's own could have is not the tick's.
  */
 function cronFound(
   input: MissedTickInput,
   schedule: Extract<MissedTickSchedule, { kind: "cron" }>,
   ticks: readonly number[],
-  runs: readonly number[],
+  runs: readonly LaneRun[],
   covered: ReadonlySet<number>,
+  all: readonly LaneRun[],
+  later: ReadonlySet<LaneRun>,
 ): Found[] {
-  const slack = ON_TIME_MS + (schedule.jitterMs ?? 0);
+  const jitter = schedule.jitterMs ?? 0;
+  const slack = ON_TIME_MS + jitter;
   const used = new Set<number>();
   const out: Found[] = [];
+  // The latest end of the runs started before the tick looked at; both only move forward.
+  let started = 0;
+  let busyUntil = Number.NEGATIVE_INFINITY;
   ticks.forEach((tick, i) => {
+    for (; started < all.length && (all[started] as LaneRun).at < tick; started++) {
+      const run = all[started] as LaneRun;
+      if (run.endedAt !== undefined) busyUntil = Math.max(busyUntil, run.endedAt);
+    }
     const next = ticks[i + 1];
     const until = next !== undefined ? Math.max(next - slack, tick + slack + 1) : input.now + 1;
-    const index = runs.findIndex((at, j) => !used.has(j) && at >= tick - slack && at < until);
-    if (index >= 0) used.add(index);
+    const index = runs.findIndex(
+      (run, j) =>
+        !used.has(j) &&
+        run.at >= tick - slack &&
+        run.at < until &&
+        !(run.at < tick - jitter && later.has(run)),
+    );
+    const match = index >= 0 ? (runs[index] as LaneRun).at : undefined;
+    const busy = tick <= busyUntil && !(match !== undefined && match <= tick);
+    const ran = busy ? undefined : match;
+    if (ran !== undefined) used.add(index);
     if (covered.has(tick)) return;
-    const ran = index >= 0 ? (runs[index] as number) : undefined;
     if (ran !== undefined) {
       if (ran - tick > slack) out.push({ lane: schedule.lane, at: tick, label: "late" });
       return;
     }
     // A tick inside its slack of now may still be starting.
     if (tick > input.now - slack) return;
-    out.push({ lane: schedule.lane, at: tick, label: missedLabel(input, tick) });
+    out.push({
+      lane: schedule.lane,
+      at: tick,
+      label: missedLabel(input, tick, busy),
+    });
   });
   return out;
 }
 
 /**
- * An interval lane: its phase is where its runs fall, never a grid of the window's own. A
- * gap between two runs (or from the window's start to the first run, or from the last run
- * to now) longer than the period plus its slack leaves out the ticks the period would have
+ * An interval lane: its phase is where its runs fall, never a grid of the window's own. The
+ * daemon waits out the period from the end of each wake, so a gap runs from the latest end
+ * of the runs before it ({@link doneAt}; one wake may start several) to the next start, from
+ * the window's start to the first run when none ran before it, and from the last run to now.
+ * One longer than the period plus its slack leaves out the ticks the period would have
  * started in it; the last of them is `late` when the run that ended the gap came before
- * the tick after it.
+ * the tick after it. `runs` are the lane's, oldest first.
  */
 function intervalFound(
   input: MissedTickInput,
   schedule: Extract<MissedTickSchedule, { kind: "interval" }>,
   windowStart: number,
-  runs: readonly number[],
+  runs: readonly LaneRun[],
 ): { found: Found[]; capped: boolean } {
   const every = schedule.everyMs;
   const out: Found[] = [];
   if (!(every > 0)) return { found: out, capped: false };
   const slack = ON_TIME_MS + (schedule.jitterMs ?? 0);
-  const before = runs.filter((at) => at <= windowStart);
-  const inWindow = runs.filter((at) => at > windowStart && at <= input.now);
-  // With no run before the window, the window's start stands for the last run.
-  const anchors = [before.length > 0 ? (before[before.length - 1] as number) : windowStart];
-  anchors.push(...inWindow);
+  // Each gap: from when the period runs, and the run that ended it (none for the last).
+  const gaps: { from: number; end?: number }[] = [];
+  let done = Number.NEGATIVE_INFINITY;
+  for (const run of runs) {
+    if (run.at > input.now) break;
+    // With no run before the window, the window's start stands for the last run's end.
+    if (run.at > windowStart) {
+      gaps.push({ from: done === Number.NEGATIVE_INFINITY ? windowStart : done, end: run.at });
+    }
+    done = Math.max(done, doneAt(run));
+  }
+  gaps.push({ from: done === Number.NEGATIVE_INFINITY ? windowStart : done });
   let capped = false;
   // From the newest tick back, so that none past the cap is visited.
-  gaps: for (let i = anchors.length - 1; i >= 0; i--) {
-    const from = anchors[i] as number;
-    const end = anchors[i + 1];
+  back: for (let i = gaps.length - 1; i >= 0; i--) {
+    const { from, end } = gaps[i] as { from: number; end?: number };
     const limit = end !== undefined ? end - slack : input.now - slack;
     for (let n = Math.ceil((limit - from) / every) - 1; n > 0; n--) {
       const tick = from + n * every;
       if (tick < windowStart) break;
       if (out.length >= TICKS_PER_SCHEDULE_MAX) {
         capped = true;
-        break gaps;
+        break back;
       }
       const late = end !== undefined && end < tick + every;
       out.push({
@@ -223,17 +295,14 @@ export function foldMissedTicks(input: MissedTickInput): MissedTickFold {
     }
   }
   for (const schedule of input.schedules) {
-    const laneRuns = input.runs.filter((run) => run.lane === schedule.lane);
-    const runs = laneRuns
-      .filter((run) => run.catchUp === undefined)
-      .map((run) => run.at)
-      .sort((a, b) => a - b);
-    const catchUps = laneRuns.filter((run) => run.catchUp !== undefined);
+    const laneRuns = input.runs
+      .filter((run) => run.lane === schedule.lane)
+      .map((run) => endKnownBy(run, input.now))
+      .sort((a, b) => a.at - b.at);
     let lane: Found[];
     if (schedule.kind === "interval") {
       // A wake that caught up is a run too: the daemon was up then.
-      const all = laneRuns.map((run) => run.at).sort((a, b) => a - b);
-      const got = intervalFound(input, schedule, windowStart, all);
+      const got = intervalFound(input, schedule, windowStart, laneRuns);
       capped ||= got.capped;
       lane = got.found;
     } else {
@@ -241,20 +310,31 @@ export function foldMissedTicks(input: MissedTickInput): MissedTickFold {
       capped ||= expanded.capped;
       // A wake that caught up stands for the ticks it covered: the ones just before it.
       const covered = new Set<number>();
-      for (const run of catchUps) {
+      const later = laterRunsOfAWake(laneRuns);
+      for (const [i, run] of laneRuns.entries()) {
+        if (run.catchUp === undefined) continue;
+        // The wake's first run stands for it: a tick that came after that one was not caught up on.
+        if (later.has(run) && laneRuns[i - 1]?.catchUp !== undefined) continue;
         const prior = expanded.ticks.filter((tick) => tick < run.at);
-        for (const tick of prior.slice(Math.max(0, prior.length - (run.catchUp?.missed ?? 0)))) {
+        for (const tick of prior.slice(Math.max(0, prior.length - run.catchUp.missed))) {
           covered.add(tick);
         }
       }
-      lane = cronFound(input, schedule, expanded.ticks, runs, covered);
+      const runs = laneRuns.filter((run) => run.catchUp === undefined);
+      lane = cronFound(input, schedule, expanded.ticks, runs, covered, laneRuns, later);
     }
     if (schedule.kind === "interval") {
-      // The ticks a catch-up wake covered are the missed ones just before it.
-      for (const run of catchUps) {
-        const prior = lane.filter((tick) => tick.at < run.at);
-        const drop = new Set(prior.slice(Math.max(0, prior.length - (run.catchUp?.missed ?? 0))));
-        lane = lane.filter((tick) => !drop.has(tick));
+      // The ticks a catch-up wake covered are the missed ones just before it, back to the
+      // run before it: an earlier gap stays, however many ticks the wake counted.
+      let before = Number.NEGATIVE_INFINITY;
+      for (const run of laneRuns) {
+        if (run.catchUp !== undefined) {
+          const after = before;
+          const prior = lane.filter((tick) => tick.at > after && tick.at < run.at);
+          const drop = new Set(prior.slice(Math.max(0, prior.length - run.catchUp.missed)));
+          lane = lane.filter((tick) => !drop.has(tick));
+        }
+        before = run.at;
       }
     }
     found.push(...lane);
@@ -343,6 +423,7 @@ const REASON_WORDS: Readonly<Record<Exclude<MissedTickLabel, "late">, string>> =
   "not-running": "the harness wasn't running.",
   asleep: "this computer was asleep.",
   paused: "it was paused.",
+  busy: "the previous run was still going.",
 };
 
 /** One feed row per lane and reason: what did not run, why, and the verb that runs it now. */

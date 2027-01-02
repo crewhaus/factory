@@ -4,7 +4,7 @@
  * an empty one.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type RunIndexEntry, appendRunIndex, pinRun, readBaselines } from "@crewhaus/eval-report";
@@ -132,16 +132,51 @@ describe("evalHealth", () => {
       "Couldn't read the eval history: .crewhaus/evals/index.jsonl is not readable.",
     );
     expect(health.note).not.toContain(dir);
+    expect(health.unreadable).toBe(true);
+  });
+
+  test("an index whose text holds no run was not read; a torn last line beside a run is passed over and told of", () => {
+    const dir = evalsDirOf(harness());
+    appendRunIndex(row("run_a", 0.5, NEXT), dir);
+    const index = join(dir, "index.jsonl");
+    const whole = readFileSync(index, "utf8");
+    const seen = { state: "not_measured", note: "no baseline pinned" } as const;
+    for (const cut of [`${whole}{"runId":"ru`, whole + whole.slice(0, -2), `${whole}[]\n\n`]) {
+      writeFileSync(index, cut);
+      expect(evalHealth(dir, SPEC)).toEqual({ ...seen, unreadable: true });
+    }
+    // One that a whole row follows hides no newest run.
+    writeFileSync(index, `{"runId":"ru\n${whole}`);
+    expect(evalHealth(dir, SPEC)).toEqual(seen);
+    writeFileSync(index, whole.slice(0, whole.length / 2));
+    expect(evalHealth(dir, SPEC)).toMatchObject({ state: "not_measured", unreadable: true });
+    writeFileSync(index, "");
+    expect(evalHealth(dir, SPEC)).toEqual({ state: "not_measured", note: "no eval runs recorded" });
+  });
+
+  test("the verdict is drawn from lines that are runs; a run's last good line stands for it", () => {
+    const dir = pinned(row("run_a", 0.9, NEXT));
+    const verdict = { state: "healthy", note: "latest 90.0% holds baseline 80.0%" } as const;
+    expect(evalHealth(dir, SPEC)).toEqual(verdict);
+    for (const datasetName of ["two\nlines", "x".repeat(201)]) {
+      appendRunIndex(row("run_a", 0.1, NEXT, { datasetName }), dir);
+      appendRunIndex(row("run_b", 0.1, "2026-01-03T00:00:00Z", { datasetName }), dir);
+      expect(evalHealth(dir, SPEC)).toEqual(verdict);
+    }
+    expect(readFileSync(join(dir, "index.jsonl"), "utf8").trim().split("\n")).toHaveLength(6);
   });
 
   test("an unreadable pin file names itself, with no parser text", () => {
     const dir = evalsDirOf(harness());
     appendRunIndex(row("run_a", 0.5, NEXT), dir);
-    writeFileSync(join(dir, "baselines.json"), "{ not json");
-    expect(evalHealth(dir, SPEC)).toEqual({
-      state: "not_measured",
-      note: "Couldn't read the eval history: .crewhaus/evals/baselines.json is not readable.",
-    });
+    for (const text of ["{ not json", ""]) {
+      writeFileSync(join(dir, "baselines.json"), text);
+      expect(evalHealth(dir, SPEC)).toEqual({
+        state: "not_measured",
+        note: "Couldn't read the eval history: .crewhaus/evals/baselines.json is not readable.",
+        unreadable: true,
+      });
+    }
   });
 });
 
@@ -274,7 +309,7 @@ describe("a sample's page and its run's table say the same thing", () => {
       { good: "pass", bad: "fail", broken: "error", unsure: "abstain" },
       { runId: RUN, canaries: { planted: "pass" } },
     );
-    const rows = evalRunView(dir, RUN)?.rows ?? [];
+    const rows = evalRunView(dir, RUN, { content: true })?.rows ?? [];
     expect(rows.map((r) => [r.sampleId, r.verdict]).sort()).toEqual([
       ["bad", "fail"],
       ["broken", "error"],
@@ -287,6 +322,12 @@ describe("a sample's page and its run's table say the same thing", () => {
       expect(view?.verdict).toBe(row.verdict);
       expect(view?.note).toBe(row.note);
     }
+    expect(rows.filter((r) => r.note !== "").length).toBeGreaterThan(0);
+    expect(evalRunView(dir, RUN, { content: true })?.withheld).toBeNull();
+    // Without content access the run says the same of each case, and that its notes are left out.
+    const figures = evalRunView(dir, RUN);
+    expect(figures?.rows).toEqual(rows.map((r) => ({ ...r, note: "" })));
+    expect(figures?.withheld?.needs).toBe("h.read.content");
   }, 20_000); // loads the whole eval runner
 
   test("a crash says so, though its grades.json reads as a plain failure", async () => {

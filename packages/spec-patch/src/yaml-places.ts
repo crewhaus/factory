@@ -58,12 +58,13 @@ export type PlacedNode = Place &
   );
 
 /**
- * The values at the top of a text, one for each of its documents, an empty one too, and its comments in
- * the order they are written.
+ * The values at the top of a text, one for each of its documents, an empty one too, its comments in
+ * the order they are written, and what else stands beside its values: tags, anchors and directives.
  */
 export type PlacedYaml = {
   readonly roots: readonly PlacedNode[];
   readonly comments: readonly Place[];
+  readonly beside: readonly Place[];
 };
 
 /** A text is read only this deep. */
@@ -240,7 +241,7 @@ export function placedYaml(text: string): PlacedYaml | undefined {
       if (root !== undefined) roots.push(root);
     }
     if (!holdsAll(text, roots, [...comments, ...others])) return undefined;
-    return { roots, comments };
+    return { roots, comments, beside: others };
   } catch {
     return undefined;
   }

@@ -164,7 +164,15 @@ describe("buildHarnessEntries", () => {
         wikiArticles: { "how-to-deploy": "# How to deploy\n" },
         memories: { indexed: [{ id: "m1", text: "a fact" }] },
         evalIndex: [
-          { runId: "run_00000000000000aa", datasetName: "smoke", passRate: 1, ts: "2026-08-01" },
+          {
+            runId: "run_00000000000000aa",
+            specName: "indexed",
+            datasetName: "smoke",
+            passRate: 1,
+            ts: "2026-08-01T00:00:00.000Z",
+          },
+          // No run, so no row of its own.
+          { runId: "a run\nof two lines", datasetName: "smoke", passRate: 1, ts: "2026-08-01" },
         ],
       });
       const harness: IndexHarness = {
@@ -184,6 +192,9 @@ describe("buildHarnessEntries", () => {
       // Deep links are console routes, and the harness id is in them.
       const session = entries.find((e) => e.kind === "session");
       expect(session?.href).toBe("#/h/hrn_00000000000000a1/work/sessions/sess_00000000000000aa");
+      expect(entries.filter((e) => e.kind === "eval-run").map((e) => e.title)).toEqual([
+        "run_00000000000000aa",
+      ]);
       expect(entries.find((e) => e.kind === "eval-run")?.href).toBe(
         "#/h/hrn_00000000000000a1/quality/results/run_00000000000000aa",
       );

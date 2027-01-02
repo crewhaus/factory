@@ -183,6 +183,29 @@ export function sortRows(rows, getter, dir = "asc") {
 }
 
 /**
+ * The 7-day spend of one feed row, in micros, with its call counts and whether a session
+ * log behind it was too long to read whole. Each figure is null when the row does not
+ * carry it; a flat dollar figure comes without counts.
+ */
+function spend7dParts(src, rollup) {
+  if (typeof src.spend7dUsd === "number") {
+    return {
+      spend7dMicros: Math.round(src.spend7dUsd * 1_000_000),
+      calls7d: null,
+      unpricedCalls7d: null,
+      spend7dPartlyRead: false,
+    };
+  }
+  const count = (v) => (typeof v === "number" ? v : null);
+  return {
+    spend7dMicros: count(rollup?.spend7d),
+    calls7d: count(rollup?.calls7d),
+    unpricedCalls7d: count(rollup?.unpricedCalls7d),
+    spend7dPartlyRead: (count(rollup?.costBreakdown?.truncatedFiles) ?? 0) > 0,
+  };
+}
+
+/**
  * Normalize one `/api/harnesses` feed into flat row objects the Library can
  * render. The server's row shape is registry fields + flattened
  * `capabilities`/`evalHealthy`/`cachedAt` + a NESTED `rollup`
@@ -253,6 +276,9 @@ export function normalizeRows(feed) {
           : rollup
             ? usdFromMicros(rollup.spend7d)
             : null,
+      // The same spend in micros beside the calls it adds up and how many of them
+      // had no price, so a view can say "unknown" where it is.
+      ...spend7dParts(src, rollup),
       lastEval,
       // M2 fleet-feed additions: the supervision state (a cheap runfile
       // read, null when the dir is missing) and the parked-approval count —

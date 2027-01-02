@@ -35,10 +35,11 @@ import { isSecretField, isSecretFlag } from "@crewhaus/infra-utils/unseen";
 import { type Spec, parseSpec } from "@crewhaus/spec";
 import { isCollection, isSeq, parseDocument, parse as parseYaml, stringify } from "yaml";
 import { z } from "zod";
+import { maskText } from "./mask-text";
 import { renderMinimal } from "./minimal-diff";
 import { DELTA_090_KEYS } from "./owner-keys";
 import { protectedBarChange } from "./protected";
-import { REDACTED_VALUE, isCredentialKey, maskCredentialTokens } from "./redact";
+import { REDACTED_VALUE, isCredentialKey } from "./redact";
 import {
   admitBlockPatch,
   canonicalPath,
@@ -58,10 +59,9 @@ export {
   credentialFormIn,
   type Stretch,
   isCredentialKey,
-  maskCredentialTokens,
   maskStretches,
 } from "./redact";
-export { credentialStretches, maskText } from "./mask-text";
+export { credentialStretches, maskText, maskTokens as maskCredentialTokens } from "./mask-text";
 export {
   type PlacedNode,
   type PlacedYaml,
@@ -2140,9 +2140,17 @@ export function formatDiffValue(value: unknown, maxLength: number = DIFF_VALUE_M
  * by index, everything else is a leaf compared by value. Comments and
  * formatting are invisible here BY DESIGN — two texts that parse to the
  * same values produce an empty diff. Throws `SpecPatchError` when either
- * text is unparseable.
+ * text is unparseable. `scrub` is for a caller that knows values to hide which
+ * have no shape: it reads each text and number of a value whole, before that is
+ * masked and cut short. The name of a setting is masked by its shape alone, so
+ * one that is called like such a value keeps its name here; a name `scrub` would
+ * change is never cut, so that caller's own mask finds it whole.
  */
-export function diffSpecYaml(beforeYaml: string, afterYaml: string): ReadonlyArray<SpecDiffEntry> {
+export function diffSpecYaml(
+  beforeYaml: string,
+  afterYaml: string,
+  opts: { readonly scrub?: (text: string) => string } = {},
+): ReadonlyArray<SpecDiffEntry> {
   let before: unknown;
   let after: unknown;
   try {
@@ -2156,7 +2164,7 @@ export function diffSpecYaml(beforeYaml: string, afterYaml: string): ReadonlyArr
     throw new SpecPatchError(`diff: new YAML is not parseable: ${yamlFaultWords(err)}`);
   }
   const out: SpecDiffEntry[] = [];
-  walkDiff(before, after, "", out, false);
+  walkDiff(before, after, "", out, false, opts.scrub ?? ((text) => text));
   return out;
 }
 
@@ -2179,14 +2187,25 @@ function leafEqual(a: unknown, b: unknown): boolean {
  *     (`agent.api_key`, `mcp_servers.*.env.TOKEN`, sse `headers.*`) — or in
  *     the element after a credential flag of a list (`args: [--api-key, …]`)
  *     renders as `[redacted]`, never the value;
- *   - every other value has nested credential keys redacted and
- *     credential-shaped tokens masked out of its strings (an `sk-…` pasted
- *     into `instructions` prose) BEFORE `formatDiffValue` truncates.
+ *   - every other value has nested credential keys redacted and the
+ *     credentials `maskText` finds masked out of its strings and keys (an
+ *     `sk-…` pasted into `instructions` prose, a URL's password) BEFORE
+ *     `formatDiffValue` truncates.
  *
  * `hidden` says that the path down to the value names it so.
  */
-function renderDiffValue(value: unknown, hidden: boolean): string {
-  return hidden ? REDACTED_VALUE : formatDiffValue(redactTree(value));
+function renderDiffValue(value: unknown, hidden: boolean, scrub: (text: string) => string): string {
+  if (hidden) return REDACTED_VALUE;
+  const names = new Set<string>();
+  const whole = formatDiffValue(redactTree(value, scrub, names), Number.POSITIVE_INFINITY);
+  if (whole.length <= DIFF_VALUE_MAX_LENGTH) return whole;
+  let end = DIFF_VALUE_MAX_LENGTH - 1;
+  for (const name of names) {
+    const written = JSON.stringify(name);
+    const at = whole.lastIndexOf(written, end - 1);
+    if (at !== -1 && at + written.length > end) end = at;
+  }
+  return `${whole.slice(0, end)}…`;
 }
 
 /** Whether what stands under `key` is a credential. */
@@ -2195,22 +2214,48 @@ const namesItsValue = (key: string): boolean => isSecretField(key, isCredentialK
 const namesNextElement = (element: unknown): boolean => isSecretFlag(element, isCredentialKey);
 
 /** Deep-copy `value` with credential-keyed leaves replaced by `[redacted]`
- *  and credential-shaped tokens masked inside the remaining strings, so an
+ *  and the credentials in the remaining strings and keys masked, so an
  *  added/removed SUBTREE (a whole MCP server map with an `env` block) can't
- *  smuggle secrets through its compact-JSON rendering. */
-function redactTree(value: unknown, underCredentialKey = false): unknown {
+ *  smuggle secrets through its compact-JSON rendering. A number stays one
+ *  unless `scrub` hides it. `names` collects the keys, as they are written
+ *  here, that `scrub` would change. */
+function redactTree(
+  value: unknown,
+  scrub: (text: string) => string,
+  names: Set<string>,
+  underCredentialKey = false,
+): unknown {
   if (Array.isArray(value)) {
-    return value.map((v, i) => redactTree(v, underCredentialKey || namesNextElement(value[i - 1])));
+    return value.map((v, i) =>
+      redactTree(v, scrub, names, underCredentialKey || namesNextElement(value[i - 1])),
+    );
   }
   if (isPlainObject(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = redactTree(v, underCredentialKey || namesItsValue(k));
-    }
-    return out;
+    const taken = new Set<string>();
+    // The last number given behind each name, so that the next key of that name goes on from it.
+    const given = new Map<string, number>();
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => {
+        const shown = maskText(k);
+        // Two keys that are masked to the same words stay two.
+        let n = given.get(shown) ?? 1;
+        let name = n === 1 ? shown : `${shown} (${n})`;
+        while ((name !== k && Object.hasOwn(value, name)) || taken.has(name)) {
+          n += 1;
+          name = `${shown} (${n})`;
+        }
+        given.set(shown, n);
+        taken.add(name);
+        if (scrub(k) !== k) names.add(name);
+        return [name, redactTree(v, scrub, names, underCredentialKey || namesItsValue(k))];
+      }),
+    );
   }
   if (underCredentialKey) return REDACTED_VALUE;
-  return typeof value === "string" ? maskCredentialTokens(value) : value;
+  if (typeof value === "string") return maskText(scrub(value));
+  if (typeof value !== "number" && typeof value !== "bigint") return value;
+  const scrubbed = scrub(String(value));
+  return scrubbed === String(value) ? value : scrubbed;
 }
 
 function walkDiff(
@@ -2219,6 +2264,7 @@ function walkDiff(
   path: string,
   out: SpecDiffEntry[],
   hidden: boolean,
+  scrub: (text: string) => string,
 ): void {
   if (isPlainObject(a) && isPlainObject(b)) {
     // Union of keys, a's ordering first — deterministic output.
@@ -2227,15 +2273,19 @@ function walkDiff(
       const childPath = path === "" ? key : `${path}.${key}`;
       const childHidden = hidden || namesItsValue(key);
       if (!(key in a)) {
-        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[key], childHidden) });
+        out.push({
+          kind: "added",
+          path: childPath,
+          after: renderDiffValue(b[key], childHidden, scrub),
+        });
       } else if (!(key in b)) {
         out.push({
           kind: "removed",
           path: childPath,
-          before: renderDiffValue(a[key], childHidden),
+          before: renderDiffValue(a[key], childHidden, scrub),
         });
       } else {
-        walkDiff(a[key], b[key], childPath, out, childHidden);
+        walkDiff(a[key], b[key], childPath, out, childHidden, scrub);
       }
     }
     return;
@@ -2246,11 +2296,19 @@ function walkDiff(
       const childPath = `${path}[${i}]`;
       const childHidden = hidden || namesNextElement(a[i - 1]) || namesNextElement(b[i - 1]);
       if (i >= a.length) {
-        out.push({ kind: "added", path: childPath, after: renderDiffValue(b[i], childHidden) });
+        out.push({
+          kind: "added",
+          path: childPath,
+          after: renderDiffValue(b[i], childHidden, scrub),
+        });
       } else if (i >= b.length) {
-        out.push({ kind: "removed", path: childPath, before: renderDiffValue(a[i], childHidden) });
+        out.push({
+          kind: "removed",
+          path: childPath,
+          before: renderDiffValue(a[i], childHidden, scrub),
+        });
       } else {
-        walkDiff(a[i], b[i], childPath, out, childHidden);
+        walkDiff(a[i], b[i], childPath, out, childHidden, scrub);
       }
     }
     return;
@@ -2260,8 +2318,8 @@ function walkDiff(
     out.push({
       kind: "changed",
       path: path === "" ? "(root)" : path,
-      before: renderDiffValue(a, hidden),
-      after: renderDiffValue(b, hidden),
+      before: renderDiffValue(a, hidden, scrub),
+      after: renderDiffValue(b, hidden, scrub),
     });
   }
 }

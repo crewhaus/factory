@@ -33,16 +33,8 @@
  * pure-module convention. The CLI entry file wires the real seams.
  */
 
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
   type TouchedAnswer,
   ownFilesLeaveOut,
@@ -97,6 +89,7 @@ import {
   readOwnFile,
 } from "./feedback";
 import { harvestFewShot } from "./fewshot";
+import { HarnessFileError, harnessFile, keepHarnessFile, makeHarnessFolder } from "./harness-file";
 import type { IntentDigest, OrderedTurn, TurnSignal } from "./intents";
 
 /** Thrown on unusable inputs; the CLI routes it through `die()`. */
@@ -211,12 +204,13 @@ export type WatchmeReportFs = {
   mkdirp(dir: string): void;
   /** Whole-file write, mode 0600. */
   writeFile(path: string, text: string): void;
-  /** O_APPEND write, mode 0600. */
-  appendFile(path: string, text: string): void;
 };
 
-/** The default node:fs-backed seam. */
-export const nodeReportFs: WatchmeReportFs = {
+/**
+ * The default node:fs-backed seam, for the harness in `harnessDir`. What it writes is a
+ * regular file inside that harness, or in the folder a person named with `--out`.
+ */
+export const nodeReportFs = (harnessDir: string): WatchmeReportFs => ({
   exists: (path) => existsSync(path),
   readFile: (path) => {
     try {
@@ -242,15 +236,13 @@ export const nodeReportFs: WatchmeReportFs = {
     }
   },
   mkdirp: (dir) => {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const refused = makeHarnessFolder(harnessFile(harnessDir, "report", { folder: dir }), 0o700);
+    if (refused !== undefined) throw new HarnessFileError(refused);
   },
   writeFile: (path, text) => {
-    writeFileSync(path, text, { mode: 0o600 });
+    keepHarnessFile(harnessFile(harnessDir, basename(path), path), text);
   },
-  appendFile: (path, text) => {
-    appendFileSync(path, text, { mode: 0o600 });
-  },
-};
+});
 
 /** Structural view of `@crewhaus/grader-registry`'s GraderRegistry. */
 export type WatchmeGraderRegistry = {

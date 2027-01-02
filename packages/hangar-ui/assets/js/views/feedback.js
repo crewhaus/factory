@@ -155,22 +155,25 @@ async function call(fn, params, body) {
 }
 
 function refusalText(res) {
-  const raw = typeof payload(res).error === "string" ? payload(res).error : "";
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
-      return `${parsed.error}${parsed.route ? ` — use ${parsed.route}` : ""}`;
-    }
-  } catch {
-    // not a structured refusal — fall through to the raw message
-  }
-  return raw || `HTTP ${String(res.status)}`;
+  const { error, route } = payload(res);
+  if (typeof error !== "string" || error === "") return `HTTP ${String(res.status)}`;
+  return `${error}${typeof route === "string" && route !== "" ? ` — use ${route}` : ""}`;
 }
+
+/** What an answer that applied nothing says about it. */
+function unappliedText(res) {
+  const data = payload(res);
+  return String(data.reason ?? data.note ?? "Nothing was written.");
+}
+
+/** Whether a confirm was refused because the suggestion is another one than was previewed. */
+const proposalChanged = (res) => res?.status === 412 && payload(res).code === "proposal_changed";
 
 /**
  * One write, reported. A 412 that carries the server's current state opens
  * the same conflict view the spec editor uses (`conflict` adds the opener and
- * how to re-apply), so a refused spec write is never just a toast.
+ * how to re-apply), so a refused spec write is never just a toast. An answer
+ * that says it applied nothing is reported in its own words, never as done.
  */
 async function fire(fn, params, body, okMessage, reload, conflict = null) {
   const res = await call(fn, params, body);
@@ -180,6 +183,10 @@ async function fire(fn, params, body, okMessage, reload, conflict = null) {
   }
   if (!res.ok) {
     toast(refusalText(res), "error");
+    return res;
+  }
+  if (payload(res).applied === false) {
+    toast(unappliedText(res), "info");
     return res;
   }
   toast(okMessage, "info");
@@ -474,20 +481,14 @@ function proposalRow(ctx, proposal, reload) {
     if (!res.ok) {
       // A human-owned refusal is a FIRST-CLASS state: show the diff it would
       // have made and name the route that can carry it.
-      const raw = typeof payload(res).error === "string" ? payload(res).error : "";
-      let parsed = null;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        parsed = null;
-      }
-      if (parsed && typeof parsed === "object") {
-        holder.appendChild(el("p", { class: "gated-why", text: String(parsed.error) }));
-        holder.appendChild(diffList(parsed.diff ?? []));
+      const refused = payload(res);
+      if (refused.code === "human_owned") {
+        holder.appendChild(el("p", { class: "gated-why", text: String(refused.error) }));
+        holder.appendChild(diffList(refused.diff ?? []));
         holder.appendChild(
           el("p", { class: "muted" }, [
             el("span", { text: "This path is human-owned — route it through " }),
-            el("code", { text: String(parsed.route ?? "crewhaus propose") }),
+            el("code", { text: String(refused.route ?? "crewhaus propose") }),
           ]),
         );
         return;
@@ -500,7 +501,13 @@ function proposalRow(ctx, proposal, reload) {
       holder.appendChild(emptyState(String(data.note), data.verb ?? null));
       return;
     }
+    if (data.change === undefined) {
+      // The preview of a change the server refuses: there is nothing to confirm.
+      holder.appendChild(el("p", { class: "gated-why", text: unappliedText(res) }));
+      return;
+    }
     holder.appendChild(diffList(data.diff ?? []));
+    for (const node of changeView(data.change)) holder.appendChild(node);
     const apply = el("button", {
       class: "btn btn-danger",
       type: "button",
@@ -513,20 +520,49 @@ function proposalRow(ctx, proposal, reload) {
       if (apply.getAttribute("aria-disabled") === "true") return;
       apply.setAttribute("aria-disabled", "true");
       const params = { id: ctx.id, adviceId: String(proposal.adviceId) };
+      // The change this preview showed. It goes with every confirm made from here: the
+      // spec may have moved since, the suggestion may not.
+      const proposalRev = String(data.proposalRev ?? "");
+      const showChanged = () => {
+        clear(holder).appendChild(
+          el("p", {
+            class: "gated-why",
+            text: "This suggestion changed after you previewed it. Nothing was written. Preview it again.",
+          }),
+        );
+        previewBtn.focus();
+      };
+      const retry = async (rev) => {
+        const again = await call(api.adviceApply, params, {
+          confirm: true,
+          expectedRev: rev,
+          proposalRev,
+        });
+        if (proposalChanged(again)) showChanged();
+        const body = payload(again);
+        // The conflict view reports by `ok`: an answer that applied nothing is no success.
+        return again.ok && body.applied === false && body.ok !== false
+          ? {
+              ...again,
+              body: { ...body, ok: false, code: "not applied", reason: unappliedText(again) },
+            }
+          : again;
+      };
       // The revision the preview read: the write is checked against it.
-      await fire(
+      const res = await fire(
         api.adviceApply,
         params,
-        { confirm: true, expectedRev: String(data.rev ?? "") },
+        { confirm: true, expectedRev: String(data.rev ?? ""), proposalRev },
         "Applied to crewhaus.yaml",
         reload,
         {
           // The draft the server kept is what "Download my draft" saves.
           id: ctx.id,
           opener: apply,
-          retry: (rev) => call(api.adviceApply, params, { confirm: true, expectedRev: rev }),
+          retry,
         },
       );
+      if (proposalChanged(res)) showChanged();
       apply.removeAttribute("aria-disabled");
     });
     holder.appendChild(el("div", { class: "editor-actions" }, [apply]));
@@ -545,6 +581,48 @@ function proposalRow(ctx, proposal, reload) {
     holder,
     writeTwin("adviceApply", ctx, "Apply"),
   ]);
+}
+
+/** What a reader may not see in a text: controls, format characters and their like. */
+const UNSEEN_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\p{Default_Ignorable_Code_Point}/gu;
+
+/**
+ * Whether the variation selector at `at` is part of what is drawn: the one that says how an emoji
+ * is drawn (as text or as a picture), or the one of a keycap.
+ */
+function isDrawn(text, at) {
+  const before = text.slice(Math.max(0, at - 2), at);
+  if (/\p{Extended_Pictographic}$/u.test(before)) return /[\uFE0E\uFE0F]/.test(text[at]);
+  return text[at] === "\uFE0F" && text[at + 1] === "\u20E3" && /[0-9#*]$/.test(before);
+}
+
+/** A text with each character nobody would see written out (`\u{200b}`). */
+function asSeen(text) {
+  // A line break and a tab lay the text out, and a variation selector may belong to an emoji.
+  return text.replace(UNSEEN_RE, (char, at) =>
+    /[\n\t]/.test(char) || (char >= "\uFE00" && char <= "\uFE0F" && isDrawn(text, at))
+      ? char
+      : `\\u{${char.codePointAt(0).toString(16)}}`,
+  );
+}
+
+/**
+ * The whole change a confirm writes, which the diff above it cuts short: a person agrees to
+ * the last word of a new instruction as to its first.
+ */
+function changeView({ path, value }) {
+  const at = asSeen((path ?? []).join("."));
+  if (value === undefined) {
+    return [el("p", {}, ["Applying takes ", el("code", { text: at }), " out of the spec."])];
+  }
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return [
+    el("p", {}, ["Applying sets ", el("code", { text: at }), " to this, in full:"]),
+    scrollRegion(
+      `The whole new value of ${at}`,
+      el("pre", { class: "proposal-value", text: asSeen(text) }),
+    ),
+  ];
 }
 
 function diffList(entries) {

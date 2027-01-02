@@ -26,10 +26,11 @@ import { extractFeedbackRecords, mergeFeedback } from "@crewhaus/feedback-distil
 import { type LastEval, lastEvalFor } from "@crewhaus/harness-inventory";
 import { SESSION_JSONL_RE, SESSION_JSON_RE } from "./constants";
 import { type HarnessCosts, foldHarnessCosts } from "./costs";
-import { readEvalIndex } from "./eval-files";
+import { readRunEntries } from "./eval-files";
 import { readJsonlCapped } from "./jsonl";
 import { resolveContained } from "./safety";
 import { reachableSessionRoot } from "./sessions";
+import { isoInstantOf, nameOf } from "./v1/quality-fields";
 
 export type HarnessRollup = {
   readonly digest: string;
@@ -40,6 +41,13 @@ export type HarnessRollup = {
   readonly feedbackCount: number;
   /** USD micros accrued in the trailing 7 days; null when unknown (the sessions folder is unreachable). */
   readonly spend7d: number | null;
+  /**
+   * The calls `spend7d` adds up, and how many of them had no price (their cost is
+   * unknown, so `spend7d` is then a floor, or nothing at all when none had one).
+   * Each is null exactly when `spend7d` is.
+   */
+  readonly calls7d: number | null;
+  readonly unpricedCalls7d: number | null;
   readonly costBreakdown: HarnessCosts;
 };
 
@@ -137,7 +145,7 @@ export function computeRollup(harnessDir: string, nowMs: number): HarnessRollup 
   const costs = foldHarnessCosts(harnessDir, nowMs);
   let lastEval: LastEval | null = null;
   try {
-    lastEval = lastEvalFor(readEvalIndex(join(harnessDir, ".crewhaus", "evals"))) ?? null;
+    lastEval = lastEvalFor(readRunEntries(join(harnessDir, ".crewhaus", "evals"))) ?? null;
   } catch {
     lastEval = null; // unreadable index — absence, not error
   }
@@ -148,6 +156,8 @@ export function computeRollup(harnessDir: string, nowMs: number): HarnessRollup 
     sessionCount: root === undefined ? null : countSessionFiles(root),
     feedbackCount: countFeedbackRecords(harnessDir, root),
     spend7d: costs.unknown === null ? costs.spend7dUsdMicros : null,
+    calls7d: costs.unknown === null ? costs.calls7d : null,
+    unpricedCalls7d: costs.unknown === null ? costs.unpricedCalls7d : null,
     costBreakdown: costs,
   };
 }
@@ -160,6 +170,23 @@ export type RollupCache = {
   get(hrnId: string, harnessDir: string, nowMs: number): HarnessRollup;
 };
 
+/**
+ * Whether a cached rollup answers for these sources: its digest is theirs, and it
+ * carries the 7-day call counts. The digest covers the sources only, so a file
+ * without the counts is recomputed rather than read as "every call had a price".
+ */
+const isFresh = (cached: HarnessRollup, digest: string): boolean =>
+  cached.digest === digest && cached.calls7d !== undefined && cached.unpricedCalls7d !== undefined;
+
+/** Whether a kept last eval is one Home would make now: a name, an instant and a figure. */
+const isLastEval = (kept: LastEval | null | undefined): boolean =>
+  kept === null ||
+  (kept !== undefined &&
+    nameOf(kept.datasetName) !== undefined &&
+    isoInstantOf(kept.ts) !== undefined &&
+    (kept.passRate === null || Number.isFinite(kept.passRate)) &&
+    (kept.armId === undefined || nameOf(kept.armId) !== undefined));
+
 /** Open the rollup cache under `<hangarRoot>/cache/`. */
 export function openRollupCache(hangarRoot: string): RollupCache {
   const cacheDir = join(hangarRoot, "cache");
@@ -170,7 +197,10 @@ export function openRollupCache(hangarRoot: string): RollupCache {
       const parsed: unknown = JSON.parse(readFileSync(join(cacheDir, `${hrnId}.json`), "utf8"));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const r = parsed as HarnessRollup;
-        if (typeof r.digest === "string" && typeof r.cachedAt === "string") return r;
+        if (typeof r.digest === "string" && typeof r.cachedAt === "string") {
+          // One that holds another last eval is folded again, and replaced.
+          return isLastEval(r.lastEval) ? r : undefined;
+        }
       }
     } catch {
       // torn/absent cache file — a cache is rebuildable, never an error
@@ -195,13 +225,12 @@ export function openRollupCache(hangarRoot: string): RollupCache {
       const cached = readCached(hrnId);
       if (cached === undefined) return { rollup: null };
       if (!existsSync(harnessDir)) return { rollup: null, staleCachedAt: cached.cachedAt };
-      const digest = computeRollupDigest(harnessDir);
-      if (digest === cached.digest) return { rollup: cached };
+      if (isFresh(cached, computeRollupDigest(harnessDir))) return { rollup: cached };
       return { rollup: null, staleCachedAt: cached.cachedAt };
     },
     get(hrnId, harnessDir, nowMs) {
       const cached = readCached(hrnId);
-      if (cached !== undefined && computeRollupDigest(harnessDir) === cached.digest) {
+      if (cached !== undefined && isFresh(cached, computeRollupDigest(harnessDir))) {
         return cached;
       }
       const fresh = computeRollup(harnessDir, nowMs);

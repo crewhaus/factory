@@ -157,6 +157,9 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["harnesses[].cachedAt", "string"],
     ["harnesses[].rollup.sessionCount", "number"],
     ["harnesses[].rollup.spend7d", "number"],
+    // The calls that spend adds up, and those with no price: the row says "unknown" by them.
+    ["harnesses[].rollup.calls7d", "number"],
+    ["harnesses[].rollup.unpricedCalls7d", "number"],
     ["harnesses[].rollup.cachedAt", "string"],
     ["harnesses[].rollup.lastEval.datasetName", "string"],
     ["harnesses[].rollup.lastEval.passRate", "number"],
@@ -256,8 +259,6 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
   // views/evals.js run drill-down
   evalRun: [
     ["runId", "string"],
-    ["summary", "object"],
-    ["summary.aggregates.passRate", "number"],
     ["sampleIds[]", "string"],
     ["stats.passRate", "number|null"],
     ["stats.meanScore", "number|null"],
@@ -275,6 +276,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["rows[].note", "string"],
     ["rows[].flaky", "boolean"],
     ["rows[].needsReview", "boolean"],
+    ["withheld", "object|null"],
   ],
   // views/evals.js sample drill-down
   evalSample: [
@@ -476,6 +478,8 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     // Calls nothing could price: the view reads "+ unknown" beside the total.
     ["costs.unpricedCalls", "number"],
     ["costs.spend7dUsdMicros", "number"],
+    ["costs.calls7d", "number"],
+    ["costs.unpricedCalls7d", "number"],
     ["costs.truncatedFiles", "number"],
     ["costs.byModel[].provider", "string"],
     ["costs.byModel[].modelId", "string"],
@@ -925,9 +929,9 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   // explain an empty screen (the classified crash, the join's reason, the
   // sessionKey caveat, the dataset-precedence shadow) are exactly the ones a
   // stub would have quietly dropped.
-  evalMatrix: m3Read(["cells", "array"], ["roots", "array"]),
-  evalMatrixCell: m3Read(["cell", "string"]),
-  evalSuites: m3Read(["suites", "array"]),
+  evalMatrix: m3Read(["cells", "array"], ["roots", "array"], ["withheld", "object|null"]),
+  evalMatrixCell: m3Read(["cell", "string"], ["withheld", "object|null"]),
+  evalSuites: m3Read(["suites", "array"], ["withheld", "object|null"]),
   evalTrends: m3Read(
     ["series", "array"],
     // Each series is cut where its instrument changed (one segment when
@@ -941,11 +945,15 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   judgeCalibration: m3Read(["specs", "array"]),
   graderCards: m3Read(["graders", "array"], ["instrumentCount", "number"]),
   redteam: m3Read(["runs", "array"], ["dataset", "object|null"]),
-  evalCoverage: m3Read(["gaps", "array"], ["handoff", "string"]),
+  evalCoverage: m3Read(["gaps", "array"], ["handoff", "string"], ["withheld", "object|null"]),
   sentinel: m3Read(["baseline", "object|null"], ["attribution", "object|null"]),
-  voiceEvals: m3Read(["applicable", "boolean"], ["target", "string"]),
+  voiceEvals: m3Read(["applicable", "boolean"], ["target", "string"], ["withheld", "object|null"]),
   optimizer: m3Read(["runs", "array"], ["acceptance", "string"]),
-  optimizerArtifacts: m3Read(["optRunId", "string"], ["files", "array"]),
+  optimizerArtifacts: m3Read(
+    ["optRunId", "string"],
+    ["files", "array"],
+    ["withheld", "object|null"],
+  ),
   flywheel: m3Read(
     ["workflows", "array"],
     ["datasetPrecedence.shadowing", "boolean"],
@@ -958,7 +966,11 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["launches.flywheel.offered", "boolean"],
     ["launches.flywheel.note", "string|null"],
   ),
-  experiments: m3Read(["experiments", "array"], ["boundary", "string"]),
+  experiments: m3Read(
+    ["experiments", "array"],
+    ["boundary", "string"],
+    ["withheld", "object|null"],
+  ),
   // F-7 is reported, never faked: how many annotations exist, how many the
   // (sessionId, turnNumber) join can reach, and what would fix the rest.
   annotations: m3Read(
@@ -967,6 +979,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["join.resolvable", "number"],
     ["join.reason", "string"],
     ["join.upstreamFix", "string"],
+    ["withheld", "object|null"],
   ),
   datasets: m3Read(["datasets", "array"], ["root", "string"]),
   dataset: m3Read(["name", "string"], ["versions", "array"], ["autoMaintained", "string|null"]),
@@ -1380,7 +1393,9 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["pools", "array"],
     ["spend.totalUsdMicros", "number"],
     ["spend.calls", "number"],
+    ["spend.unpricedCalls", "number"],
     ["spend.rollups", "number"],
+    ["spend.truncatedFiles", "number"],
     ["spend.byRole", "array"],
     ["spend.byProfile", "array"],
     ["spend.byModel", "array"],
@@ -2013,6 +2028,40 @@ describe("UI route contract", () => {
       assertViewReads("sessions", { ...body, sessions: rows.filter((each) => !each["evicted"]) });
       expect(rows.find((each) => each["id"] === kept)?.["hidden"]).toEqual(["people"]);
       expect(rows.find((each) => each["id"] === plain)?.["hidden"]).toBeUndefined();
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // boots a Home
+
+  test("a preview of an advice apply answers the diff and the two revisions the view sends back", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "advised"));
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        "name: advised\ntarget: cli\nagent:\n  model: m\n  instructions: hi\n",
+      );
+      mkdirSync(join(dir, ".crewhaus", "advice"), { recursive: true });
+      const patch = { target: "cli", path: ["agent", "instructions"], op: "replace", value: "hey" };
+      writeFileSync(
+        join(dir, ".crewhaus", "advice", "suggestions.json"),
+        JSON.stringify({ suggestions: [{ findingId: "adv_1", summary: "greet", patch }] }),
+      );
+      const reg = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
+      const id = (reg.body["entry"] as { id: string }).id;
+      const { status, body } = await t.api(`/api/h/${id}/feedback/advice/adv_1/apply`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(status).toBe(200);
+      for (const [field, type] of [
+        ["rev", "string"],
+        ["proposalRev", "string"],
+        ["diff", "array"],
+      ] as const) {
+        expect({ field, ok: typeOk(type, body[field]) }).toEqual({ field, ok: true });
+      }
+      expect((body["diff"] as unknown[]).length).toBe(1);
     } finally {
       await t.stop();
     }

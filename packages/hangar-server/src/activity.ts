@@ -34,6 +34,7 @@ import { maskText } from "./mask";
 import { resolveContained, resolveInside } from "./safety";
 import { reachableSessionRoot } from "./sessions";
 import { liveWikiSegments } from "./store-layout";
+import { runEntryOf } from "./v1/quality-fields";
 
 /** The activity kinds a digest emits. */
 export const ACTIVITY_KINDS = [
@@ -165,17 +166,14 @@ export function harnessActivity(
   const evalIndex = resolveInside(dir, [".crewhaus", "evals", "index.jsonl"]);
   if (evalIndex !== undefined) {
     for (const obj of readJsonlCapped(evalIndex).objects) {
-      if (typeof obj !== "object" || obj === null) continue;
-      const row = obj as Record<string, unknown>;
-      const ts = typeof row["ts"] === "string" ? Date.parse(row["ts"]) : Number.NaN;
-      const pass = typeof row["passRate"] === "number" ? row["passRate"] : undefined;
+      const run = runEntryOf(obj);
+      if (run === undefined) continue;
+      const pass = typeof run.passRate === "number" ? run.passRate : undefined;
       push(
         "eval",
-        ts,
-        `eval ${typeof row["datasetName"] === "string" ? row["datasetName"] : "run"}${
-          pass !== undefined ? ` — ${(pass * 100).toFixed(1)}% pass` : ""
-        }`,
-        typeof row["runId"] === "string" ? row["runId"] : null,
+        Date.parse(run.ts),
+        `eval ${run.datasetName}${pass !== undefined ? ` — ${(pass * 100).toFixed(1)}% pass` : ""}`,
+        run.runId,
       );
     }
   }

@@ -495,10 +495,15 @@ describe("/api/harnesses rows + rollup cache", () => {
         sessionCount: 2,
         feedbackCount: 2,
         spend7d: 2000,
+        // The two m-alpha calls; m-beta's is older than the window.
+        calls7d: 2,
+        unpricedCalls7d: 0,
         costBreakdown: {
           totalUsdMicros: 2500,
           calls: 3,
           spend7dUsdMicros: 2000,
+          calls7d: 2,
+          unpricedCalls7d: 0,
           byRole: [
             {
               role: "primary",
@@ -632,6 +637,8 @@ describe("cost routes", () => {
         totalUsdMicros: 2500,
         calls: 3,
         spend7dUsdMicros: 2000,
+        calls7d: 2,
+        unpricedCalls7d: 0,
         byModel: [
           {
             provider: "anthropic",

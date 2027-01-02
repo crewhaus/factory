@@ -14,6 +14,7 @@
  * The text may be JSON, or hold JSON up to three texts deep: a character is read as it is and as
  * JSON writers escape it, and only what is masked changes.
  */
+import { withoutUnseen } from "@crewhaus/infra-utils/unseen";
 import {
   CREDENTIAL_WORDS,
   type Stretch,
@@ -28,8 +29,49 @@ export function maskText(text: string): string {
   return maskStretches(text, credentialStretches(text));
 }
 
-/** Where `maskText` finds a credential, in no order; some may overlap. */
+/**
+ * Mask only the tokens known by their shape: `maskCredentialTokens`, which also finds one with a
+ * character inside that a reader never sees. The package exports it under that name.
+ */
+export function maskTokens(text: string): string {
+  return maskStretches(text, foundUnseen(text, tokenStretches));
+}
+
+/**
+ * What `find` finds in `text`, as it came and as a reader reads it: with its escapes read
+ * ({@link WRITTEN_RE}) and without the characters a reader never sees (`withoutUnseen`). Each is
+ * given where it stands in `text`, so a credential with such a character inside, as it is or as an
+ * escape, is found whole.
+ */
+function foundUnseen(text: string, find: (text: string) => ReadonlyArray<Stretch>): Stretch[] {
+  const own = [...find(text)];
+  const { plain, at } = readEscapes(text, WRITTEN_RE, readWritten);
+  const seen = withoutUnseen(plain);
+  if (seen === text) return own;
+  const found = find(seen);
+  if (found.length === 0) return own;
+  // `seen` is `plain` with characters left out, so each of its characters is the next such one.
+  const places = new Uint32Array(seen.length);
+  for (let i = 0, from = 0; i < seen.length; i += 1, from += 1) {
+    while (plain.charCodeAt(from) !== seen.charCodeAt(i)) from += 1;
+    places[i] = from;
+  }
+  for (const [start, end, ...put] of found) {
+    if (end <= start) continue;
+    own.push([at(places[start] as number), at((places[end - 1] as number) + 1), ...put]);
+  }
+  return own;
+}
+
+/**
+ * Where `maskText` finds a credential, in no order; some may overlap. One with a character inside
+ * that a reader never sees is found whole.
+ */
 export function credentialStretches(text: string): Stretch[] {
+  return foundUnseen(text, stretchesIn);
+}
+
+function stretchesIn(text: string): Stretch[] {
   const { plain, at } = readEscapes(text);
   const tokens = tokenStretches(text);
   const inToken = insideOne(tokens);
@@ -55,11 +97,8 @@ function insideOne(stretches: ReadonlyArray<Stretch>): (at: number) => boolean {
 }
 
 // ---------------------------------------------------------------------------
-// A text without its JSON escapes
+// A text without its escapes
 // ---------------------------------------------------------------------------
-
-/** A run of backslashes, whatever stands behind it, so that a long one is read once. */
-const ESCAPE_RE = /\\+(\/|u[0-9A-Fa-f]{4})?/g;
 
 /** What ends a URL or a value: a space, a control character, a quote, a backslash or a bracket. */
 const ENDS = String.raw`\s\u0000-\u001f\u007f"'\`<>\\`;
@@ -67,11 +106,47 @@ const BRACKETS = String.raw`()[\]{},`;
 const ENDS_A_WORD_RE = new RegExp(`[${ENDS}${BRACKETS}]`);
 
 /**
- * `text` as it reads once the characters that JSON writers escape without having to (`\/`,
- * `\u0026`, `\u003d`, `\u002b`, `\u00e9`) are read, and where each of its characters is written. The
- * escape of a character that ends a word stays, and its backslash ends the word too.
+ * A run of backslashes and the escape it ends in, if any: as JSON writes a character that it need
+ * not escape. A run is matched whatever stands behind it, so that a long one is read once.
  */
-function readEscapes(text: string): { plain: string; at: (index: number) => number } {
+const ESCAPE_RE = /\\+(\/|u[0-9A-Fa-f]{4})?/g;
+const readJson = (escaped: string): string | undefined => {
+  const char = escaped === "/" ? "/" : String.fromCharCode(Number.parseInt(escaped.slice(1), 16));
+  return ENDS_A_WORD_RE.test(char) ? undefined : char;
+};
+
+/** The same, with every escape by which JSON and YAML write a character that nobody sees. */
+const WRITTEN_RE = /\\+(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0abefrvNLP])?/g;
+/** The character of each escape of one letter. Those of a line break and a tab lay a text out. */
+const BY_LETTER: Readonly<Record<string, string>> = {
+  "0": "\u0000",
+  a: "\u0007",
+  b: "\b",
+  e: "\u001b",
+  f: "\f",
+  r: "\r",
+  v: "\v",
+  N: "\u0085",
+  L: "\u2028",
+  P: "\u2029",
+};
+const readWritten = (escaped: string): string | undefined => {
+  const code = Number.parseInt(escaped.slice(1), 16);
+  if (code > 0x10ffff) return undefined;
+  const char = BY_LETTER[escaped] ?? String.fromCodePoint(code);
+  return withoutUnseen(char) === "" || !ENDS_A_WORD_RE.test(char) ? char : undefined;
+};
+
+/**
+ * `text` as it reads once the escapes that `escapes` finds are read, and where each of its
+ * characters is written. `read` gives the character of one. The escape of a character that ends a
+ * word stays, and its backslash ends the word too.
+ */
+function readEscapes(
+  text: string,
+  escapes: RegExp = ESCAPE_RE,
+  read: (escaped: string) => string | undefined = readJson,
+): { plain: string; at: (index: number) => number } {
   let plain = "";
   let from = 0;
   let places: Uint32Array | undefined;
@@ -81,13 +156,12 @@ function readEscapes(text: string): { plain: string; at: (index: number) => numb
     }
     plain += text.slice(from, to);
   };
-  for (const { 0: written, 1: escaped, index } of text.matchAll(ESCAPE_RE)) {
-    if (escaped === undefined) continue;
-    const char = escaped === "/" ? "/" : String.fromCharCode(Number.parseInt(escaped.slice(1), 16));
-    if (ENDS_A_WORD_RE.test(char)) continue;
+  for (const { 0: written, 1: escaped, index } of text.matchAll(escapes)) {
+    const char = escaped === undefined ? undefined : read(escaped);
+    if (char === undefined) continue;
     places ??= new Uint32Array(text.length + 1);
     keep(index);
-    places[plain.length] = index;
+    places.fill(index, plain.length, plain.length + char.length);
     plain += char;
     from = index + written.length;
   }

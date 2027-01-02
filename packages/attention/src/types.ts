@@ -319,6 +319,11 @@ export type HarnessAttention = {
    * may be missing here. `freshness.stale` says as much of any of its ledgers.
    */
   readonly runsBehind?: true;
+  /**
+   * Runs of it failed, and no spec of it that parses was found to say which credential they
+   * used, though there may soon be one: a group of them is named as well as can be known.
+   */
+  readonly specUnread?: true;
   /** What people did about its items, for the groups several harnesses share. */
   readonly overlays: Readonly<Record<string, ItemOverlay>>;
   /** The member reading, whose own snoozes hide an item. */

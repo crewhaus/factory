@@ -260,10 +260,25 @@ function thredzPortOf(ctx: V1Context, entry: HangarHarnessEntry): ThredzTasksPor
 const MISSED_TICKS_LEDGER_LINES = 4096;
 
 /**
+ * The run states a schedule's wake returns on: the run ended, or it parked to wait for
+ * someone. `interrupted` is not one: it is written when somebody looked, not when the run
+ * stopped, so the end of such a run is not on record.
+ */
+const WAKE_DONE: ReadonlySet<string> = new Set([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "waiting-for-approval",
+  "waiting-for-input",
+]);
+
+/**
  * The harness's scheduled ticks over the last week that did not run: its declared
  * schedules (the spec, read contained and loosely) against the runs its schedule lanes
- * started (the run ledger's newest lines, each run at its first row there), the times
- * this computer slept (Home's host record) and the operator's current pause. Ticks before
+ * started (the run ledger's newest lines, each run from its first row there to the first
+ * one its wake returned on, {@link WAKE_DONE}: what is decided on a parked run later, and a
+ * mark added to it, are no part of the wake), the times this computer slept (Home's host
+ * record) and the operator's current pause. Ticks before
  * the harness was registered do not count, nor ticks older than the oldest row read when
  * the read was capped: the fold then says so (`readCapped`). A read: nothing is written.
  */
@@ -277,6 +292,7 @@ function missedTicksOf(ctx: V1Context, entry: HangarHarnessEntry, dir: string): 
     break;
   }
   const firstRows = new Map<string, LaneRun>();
+  const wakeEnds = new Map<string, number>();
   const page = readPage(runsLedger(dir), { limit: MISSED_TICKS_LEDGER_LINES });
   let oldestRead = Number.POSITIVE_INFINITY;
   for (const item of page.items) {
@@ -292,10 +308,13 @@ function missedTicksOf(ctx: V1Context, entry: HangarHarnessEntry, dir: string): 
       continue;
     }
     const caught = trigger.catchUp as { missed?: unknown } | undefined;
-    // Newest first: the last row seen for a run is its first.
+    // Newest first: the last row seen for a run is its first, and so for its wake's end.
+    if (WAKE_DONE.has(String(row["state"]))) wakeEnds.set(id, at);
+    const endedAt = wakeEnds.get(id);
     firstRows.set(id, {
       lane: trigger.lane,
       at,
+      ...(endedAt !== undefined ? { endedAt } : {}),
       ...(typeof caught?.missed === "number" ? { catchUp: { missed: caught.missed } } : {}),
     });
   }

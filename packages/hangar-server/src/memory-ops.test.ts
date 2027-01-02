@@ -181,6 +181,8 @@ function fabricHarness(t: TestServer, name = "fabric", opts: { learning?: boolea
         ts: iso(NOW - DAY),
         outDir: "/gone",
       },
+      // No run: its time is none.
+      { runId: "run_00000000000000ab", specName: name, datasetName: "exam", ts: "zz later" },
     ],
   });
   // A spec that actually PARSES — the toggle and the synthesize-apply paths

@@ -136,7 +136,7 @@ import { evalArgv, launchOffers } from "../eval-inputs";
 import { isRunId } from "../evals";
 import { HttpError } from "../http";
 import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
-import { placeOfHit } from "../masked-values";
+import { ownMarksWords, placeOfHit } from "../masked-values";
 import { sessionWithheld } from "../people-marks";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
 import { resolveContained, resolveInside } from "../safety";
@@ -158,8 +158,8 @@ import { type QualityDecideClass, requireDecider } from "./quality-decide";
 import {
   agreementReportOf,
   holdoutUseOf,
-  isRunEntry,
   observedCountsOf,
+  runEntryOf,
   useVersionOf,
 } from "./quality-fields";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -192,7 +192,7 @@ export const QUALITY_FILES: QualityReader = { text: readTextCapped, tail: readTe
 
 /**
  * The runs of the eval index's newest lines, contained to the harness and read only as a
- * regular file. A line that is no run ({@link isRunEntry}) is skipped.
+ * regular file. A line that is no run ({@link runEntryOf}) is skipped.
  */
 export function readIndexTail(
   dir: string,
@@ -207,7 +207,8 @@ export function readIndexTail(
     return { state: "unreadable", reason: ".crewhaus/evals/index.jsonl is not a regular file" };
   const { text, truncated } = files.tail(path, QUALITY_INDEX_TAIL_BYTES);
   try {
-    return { state: "present", value: parseRunIndex(text).filter(isRunEntry), truncated };
+    const runs = parseRunIndex(text).flatMap((line) => runEntryOf(line) ?? []);
+    return { state: "present", value: runs, truncated };
   } catch (err) {
     return { state: "unreadable", reason: err instanceof Error ? err.message : String(err) };
   }
@@ -1368,7 +1369,7 @@ const criteriaSave: V1Handler = async (ctx) => {
       message: said(
         ctx,
         dir,
-        `Nothing was saved: ${hit.mark} at ${placeOfHit(hit)} could stand for a value Home does not show. Type the value in full, make this edit from the command line, or take the hidden entry out in a save of its own.`,
+        `Nothing was saved: ${hit.mark} at ${placeOfHit(hit)} could stand for a value Home does not show. Type the value in full, make this edit from the command line, or take the hidden entry out in a save of its own.${ownMarksWords(hit, "eval/graders.yaml")}`,
       ),
       verb: CRITERIA_APPLY_CMD,
     });

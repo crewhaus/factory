@@ -141,6 +141,9 @@ const ANSWERS = /^(?:json|answered|errResponse|refuse|HttpError|Response|JSON\.s
 /** A receipt by its name; one in capitals is a list of words. */
 const NAMED = /(?:^r|R)eceipts?$/;
 
+/** What masks an answer and leaves its shape: the one function, and the masks it ends with. */
+const MASKS = /^(?:homeAnswer|maskDeep)$/;
+
 /** Whether an expression is a receipt as Home keeps it: something of that name, whole. */
 function isRaw(node: ts.Node | undefined): boolean {
   if (node === undefined) return false;
@@ -170,8 +173,8 @@ function isRaw(node: ts.Node | undefined): boolean {
   if (ts.isSpreadElement(node)) return isRaw(node.expression);
   if (!ts.isCallExpression(node)) return false;
   const called = node.expression.getText();
-  // `maskDeep(receipt, scrub)`: masked, and still as Home keeps it.
-  return called === "maskDeep" ? isRaw(node.arguments[0]) : GIVES.has(called.replace(/^.*\./s, ""));
+  // `homeAnswer(receipt, scrub)`: masked, and still as Home keeps it.
+  return MASKS.test(called) ? isRaw(node.arguments[0]) : GIVES.has(called.replace(/^.*\./s, ""));
 }
 
 /** Whether `receiptFor` made the value, masked or not. */
@@ -180,7 +183,7 @@ function isShown(node: ts.Node): boolean {
   const name = node.expression.getText();
   if (name === "receiptFor") return true;
   const first = node.arguments[0];
-  return name === "maskDeep" && first !== undefined && isShown(first);
+  return MASKS.test(name) && first !== undefined && isShown(first);
 }
 
 /** Whether a field named for a receipt holds more than its id, its count or a word. */

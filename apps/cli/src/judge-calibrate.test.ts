@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mintId } from "@crewhaus/control-contract";
 import { acquireMutatingLease } from "@crewhaus/control-records";
 import { currentLocalIdentity } from "@crewhaus/control-service";
 import type { Sample } from "@crewhaus/eval-dataset";
@@ -894,6 +895,36 @@ describe("crewhaus judge calibrate --apply while a criterion is protected", () =
       judge.stop();
     }
   }, 90_000); // starts the command line four times
+
+  it("is made by a job Home decided for the owner, whoever it runs as", async () => {
+    const judge = judgeServer();
+    try {
+      const root = rated(CHECKS(true));
+      const list = await maintained(root);
+      const cmd = mintId("cmd");
+      // No start time is recorded: the test runs in another time zone than the command, and
+      // the computer says when a process started in the zone of who asks.
+      const held = await acquireMutatingLease(root, {
+        head: "server",
+        kind: "judge calibrate",
+        cmd,
+        owner: true,
+      });
+      if (!held.ok) throw new Error("the lease is held");
+      const done = await runCli(argv(judge.model, "--apply"), root, {
+        ...list,
+        CREWHAUS_HOME_JOB: "1",
+        CREWHAUS_HOME_JOB_OWNER: "1",
+        CREWHAUS_HOME_JOB_COMMAND: cmd,
+        CREWHAUS_LEASE_REF: held.lease.leaseRef,
+      });
+      held.release();
+      expect([done.exitCode, done.stderr]).toEqual([0, ""]);
+      expect(text(root)).toContain(`"${specName}"`);
+    } finally {
+      judge.stop();
+    }
+  }, 30_000); // starts the command line
 
   it("is made by the owner, and by anyone where nothing is protected; a preview writes no calibration", async () => {
     const judge = judgeServer();

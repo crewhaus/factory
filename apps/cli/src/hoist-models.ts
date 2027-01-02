@@ -44,7 +44,7 @@
  * source, modulo the provenance the registry adds (`models`, `modelProfile`,
  * a candidate's `profile`) — is pinned in `hoist-models.test.ts`.
  */
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import {
   DEFAULT_PRICING,
   type PricingTable,
@@ -60,6 +60,14 @@ import {
   diffSpecYaml,
 } from "@crewhaus/spec-patch";
 import { parse as parseYaml } from "yaml";
+import {
+  HARNESS_LOG_MAX_BYTES,
+  type HarnessFile,
+  HarnessFileError,
+  harnessFile,
+  requireHarnessFile,
+  rewritePrivateFile,
+} from "./harness-file";
 import { parsedModelForTables } from "./model-scan";
 
 export type HoistPathSegment = string | number;
@@ -415,6 +423,12 @@ export function formatHoistPlan(plan: HoistPlan, write: boolean): string {
 
 export type ArmLineCounts = ReadonlyMap<string, number>;
 
+/** `<harness>/.crewhaus/routing/arms.jsonl` as a file of that harness. */
+function armsFile(armsPath: string): HarnessFile {
+  const harnessDir = dirname(dirname(dirname(resolve(armsPath))));
+  return harnessFile(harnessDir, relative(harnessDir, resolve(armsPath)));
+}
+
 /**
  * Count the `arms.jsonl` lines recorded under each of `models` (the `m`
  * field of both delta and aggregate lines). Absent file → every count 0.
@@ -422,8 +436,8 @@ export type ArmLineCounts = ReadonlyMap<string, number>;
  */
 export function countArmLines(armsPath: string, models: ReadonlyArray<string>): ArmLineCounts {
   const counts = new Map<string, number>(models.map((m) => [m, 0]));
-  if (!existsSync(armsPath)) return counts;
-  for (const line of readFileSync(armsPath, "utf-8").split("\n")) {
+  const text = requireHarnessFile(armsFile(armsPath), HARNESS_LOG_MAX_BYTES);
+  for (const line of (text ?? "").split("\n")) {
     if (line.trim() === "") continue;
     let rec: unknown;
     try {
@@ -478,9 +492,11 @@ export function rewriteArmsFile(
   armsPath: string,
   rewrites: ReadonlyArray<HoistArmRewrite>,
 ): { readonly total: number; readonly rewritten: number } {
-  if (!existsSync(armsPath) || rewrites.length === 0) return { total: 0, rewritten: 0 };
+  if (rewrites.length === 0) return { total: 0, rewritten: 0 };
+  const at = armsFile(armsPath);
+  const raw = requireHarnessFile(at, HARNESS_LOG_MAX_BYTES);
+  if (raw === undefined) return { total: 0, rewritten: 0 };
   const mapping = new Map(rewrites.map((r) => [r.model, r.profile]));
-  const raw = readFileSync(armsPath, "utf-8");
   const lines = raw.split("\n");
   let total = 0;
   let rewritten = 0;
@@ -499,9 +515,8 @@ export function rewriteArmsFile(
     rewritten += 1;
     return JSON.stringify({ ...rec, m: next });
   });
-  const tmp = `${armsPath}.tmp`;
-  writeFileSync(tmp, out.join("\n"), { mode: 0o600 });
-  renameSync(tmp, armsPath);
+  const refused = rewritePrivateFile(at, out.join("\n"));
+  if (refused !== undefined) throw new HarnessFileError(refused);
   return { total, rewritten };
 }
 

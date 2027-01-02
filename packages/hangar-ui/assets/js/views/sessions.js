@@ -28,14 +28,13 @@ import { SESSIONS_UNREACHABLE, emptyFor } from "../ui/empty.js";
 import {
   clampText,
   fmtRelativeTime,
-  fmtUsd,
   hiddenWords,
   interleaveTranscript,
   keptFrom,
   ttlCountdown,
-  usdFromMicros,
 } from "../util.js";
 import { cliTwin } from "./control.js";
+import { UNPRICED_COST, totalText } from "./costs.js";
 
 export async function renderSessions(root, ctx) {
   if (ctx.route.sessionId !== undefined) {
@@ -274,10 +273,21 @@ function jsonText(value) {
   }
 }
 
+/**
+ * One cost line, in words. A call with no price has an unknown cost. A roll-up says
+ * "+ unknown" when some of its calls had none, and is wholly unknown when it has
+ * such calls and no priced spend.
+ */
+function accrualText(p) {
+  const someUnpriced = typeof p.unpricedCalls === "number" && p.unpricedCalls > 0;
+  if (p.unpriced === true || (someUnpriced && !(p.costUsdMicros > 0))) return UNPRICED_COST;
+  return totalText(p.costUsdMicros, p.unpricedCalls);
+}
+
 function gutterDetail(kind, payload) {
   const p = payload && typeof payload === "object" ? payload : {};
   if (kind === "cost_accrual") {
-    return el("span", { class: "muted", text: fmtUsd(usdFromMicros(p.costUsdMicros)) });
+    return el("span", { class: "muted", text: accrualText(p) });
   }
   if (kind === "model_route") {
     return el("span", {

@@ -38,7 +38,6 @@ import {
   evalHealth,
   fmtCount,
   fmtRelativeTime,
-  fmtUsd,
   normalizeRows,
   oldestCachedAt,
   rollupLine,
@@ -46,6 +45,7 @@ import {
 } from "../util.js";
 import { call } from "../v1.js";
 import { HOME_WIDE, twinGroup, writeTwin } from "./control.js";
+import { spendUnknown, totalText } from "./costs.js";
 import {
   GROUP_BY,
   groupByOf,
@@ -97,6 +97,14 @@ async function tryWrite(label, fn, onOk) {
   onOk();
 }
 
+/** A row's 7-day spend, as the cost views take one. */
+const spend7dOf = (row) => [
+  row.spend7dMicros,
+  row.unpricedCalls7d,
+  row.calls7d,
+  row.spend7dPartlyRead,
+];
+
 const COLUMNS = [
   { key: "name", label: "Name", get: (r) => r.specName || dirTail(r.dir, 1) },
   { key: "shape", label: "Shape", get: (r) => r.target },
@@ -104,7 +112,12 @@ const COLUMNS = [
   { key: "process", label: "Process", get: (r) => r.supervision, sortable: true },
   { key: "eval", label: "Last eval", get: (r) => r.lastEval?.passRate ?? null },
   { key: "sessions", label: "Sessions", get: (r) => r.sessions },
-  { key: "spend", label: "Spend 7d", get: (r) => r.spend7dUsd },
+  {
+    key: "spend",
+    label: "Spend 7d",
+    // A spend nothing is known about sorts with the other unknowns, never as $0.
+    get: (r) => (spendUnknown(...spend7dOf(r)) ? null : r.spend7dUsd),
+  },
   { key: "caps", label: "Capabilities", get: () => null, sortable: false },
   { key: "groups", label: "Groups", get: () => null, sortable: false },
   { key: "edit", label: "", get: () => null, sortable: false },
@@ -899,7 +912,7 @@ function harnessRow(ctl) {
     ]),
     el("td", { class: "num", text: fmtCount(row.sessions) }),
     el("td", { class: "num" }, [
-      el("span", { text: fmtUsd(row.spend7dUsd) }),
+      el("span", { text: totalText(...spend7dOf(row)) }),
       row.cachedAt ? asOf(row.cachedAt) : null,
     ]),
     el(

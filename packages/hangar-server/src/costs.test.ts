@@ -194,6 +194,47 @@ describe("unknown cost (#516)", () => {
     expect(twice.byModel[0]?.calls).toBe(2);
   });
 
+  test("a role and a profile count their unpriced calls; the key is absent when every call had a price", () => {
+    const costs = fold([
+      accrual({ role: "judge", profile: "strong", costUsdMicros: 300 }),
+      accrual({ role: "judge", profile: "strong", costUsdMicros: 0, unpriced: true }),
+      accrual({ role: "judge", profile: "strong", costUsdMicros: 0, unpriced: true }),
+      accrual({ role: "draft", profile: "fast", costUsdMicros: 50 }),
+      accrual({ costUsdMicros: 0, unpriced: true }),
+    ]);
+    const tokens = { inputTokens: 0, outputTokens: 0 };
+    expect(costs.byRole).toEqual([
+      { role: "judge", calls: 3, usdMicros: 300, ...tokens, unpricedCalls: 2 },
+      { role: "draft", calls: 1, usdMicros: 50, ...tokens },
+      { role: "primary", calls: 1, usdMicros: 0, ...tokens, unpricedCalls: 1 },
+    ]);
+    expect(costs.byProfile).toEqual([
+      { profile: "strong", calls: 3, usdMicros: 300, ...tokens, unpricedCalls: 2 },
+      { profile: "fast", calls: 1, usdMicros: 50, ...tokens },
+      { profile: "(none)", calls: 1, usdMicros: 0, ...tokens, unpricedCalls: 1 },
+    ]);
+    // `toEqual` reads an undefined key as absent; a reader of the JSON sees no key at all.
+    expect("unpricedCalls" in (costs.byRole[1] ?? {})).toBe(false);
+    expect("unpricedCalls" in (costs.byProfile[1] ?? {})).toBe(false);
+  });
+
+  test("the 7-day counts are of the calls the 7-day spend adds up", () => {
+    const at = (ageMs: number, fields: Record<string, unknown>): unknown =>
+      logLine("cost_accrual", { provider: "anthropic", modelId: "m", ...fields }, iso(NOW - ageMs));
+    const costs = fold([
+      at(0, { costUsdMicros: 100 }),
+      // The oldest moment of the rolling window, and one millisecond past it.
+      at(7 * DAY, { costUsdMicros: 20 }),
+      at(7 * DAY, { costUsdMicros: 0, unpriced: true }),
+      at(7 * DAY + 1, { costUsdMicros: 4000 }),
+      at(7 * DAY + 1, { costUsdMicros: 0, unpriced: true }),
+      // A roll-up is a total, never a call.
+      at(0, { costUsdMicros: 0, role: "subagent", summary: true, unpricedCalls: 9 }),
+    ]);
+    expect([costs.spend7dUsdMicros, costs.calls7d, costs.unpricedCalls7d]).toEqual([120, 3, 1]);
+    expect([costs.totalUsdMicros, costs.calls, costs.unpricedCalls]).toEqual([4120, 5, 2]);
+  });
+
   test("a child log plus the parent's roll-up counts the child's unknown calls once", () => {
     const costs = foldSessions([
       {

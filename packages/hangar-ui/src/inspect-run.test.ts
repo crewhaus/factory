@@ -635,9 +635,152 @@ describe("the timeline, live", () => {
     live?.stop();
     expect(t.opened[0]?.closed).toBe(true);
     expect(t.timers.length).toBe(0);
-    expect(T.liveStreamNext({ reason: "ended" })).toBe("retry");
+    expect(T.liveStreamNext({ reason: "ended" })).toBe("check");
+    expect(T.liveStreamNext({ reason: "ended", paused: true })).toBe("retry");
+    expect(T.liveStreamNext({ reason: "dropped" })).toBe("retry");
     expect(T.liveStreamNext({ reason: "ended", ended: true })).toBe("stop");
     expect(T.liveStreamNext({ reason: "ended", signedOut: true })).toBe("refused");
+  });
+
+  /** A stream followed with `reread` answering as given; what it read and said, in order. */
+  function followed(reread?: () => Promise<unknown>) {
+    const s = streams();
+    const frames: (Frame | null)[] = [];
+    const said: string[] = [];
+    let rereads = 0;
+    const live = T.followRun({
+      summary: running,
+      open: s.open,
+      onFrame: (f: Frame | null) => frames.push(f),
+      onStopped: (reason: string) => said.push(reason),
+      ...(reread !== undefined
+        ? {
+            reread: () => {
+              rereads += 1;
+              return reread();
+            },
+          }
+        : {}),
+      setTimer: s.setTimer,
+      clearTimer: () => {},
+    });
+    return { ...s, frames, said, live, rereads: () => rereads };
+  }
+  const gap = (id: string | null, reason = "withheld"): Frame => ({
+    id,
+    event: "stream.gap",
+    data: { payload: { reason } },
+  });
+  /** The newest stream sends these frames and ends by itself; then what waits a turn happens. */
+  async function endsAfter(f: ReturnType<typeof followed>, ...sent: Frame[]): Promise<void> {
+    for (const frame of sent) f.opened.at(-1)?.onFrame(frame);
+    f.opened.at(-1)?.onEnd("ended");
+    await Bun.sleep(0);
+  }
+
+  test("a stream that ends once the run has ended is read once more and never opened again", async () => {
+    for (const state of ["succeeded", "failed", "cancelled", "interrupted"]) {
+      const body = { status: { state: "recorded", value: { state, word: "Ended" } } };
+      const f = followed(async () => ({ ok: true, status: 200, body }));
+      await endsAfter(f, gap("c1"));
+      expect(f.opened.length).toBe(1);
+      expect(f.timers.length).toBe(0);
+      expect(f.rereads()).toBe(1);
+      // The last read is asked for without a frame, and nothing is said.
+      expect(f.frames.slice(1)).toEqual([null]);
+      expect(f.said).toEqual([]);
+    }
+  });
+
+  test("a refused read of the run stops live updates once, and nothing is opened again", async () => {
+    for (const status of [403, 401, 404]) {
+      const f = followed(async () => ({ ok: false, status, error: { code: "forbidden" } }));
+      await endsAfter(f, gap("c1"));
+      expect(f.said).toEqual([`refused:${status}`]);
+      expect(f.opened.length).toBe(1);
+      expect(f.timers.length).toBe(0);
+      expect(f.frames).not.toContain(null);
+    }
+  });
+
+  test("while the run goes on, each stream that ends with nothing new doubles the wait", async () => {
+    const gaps: Array<(n: number) => Frame> = [
+      () => gap("c1"),
+      (n) => gap(`c${n}`),
+      (n) => gap(`c${n}`, "unreadable"),
+      () => gap(null),
+    ];
+    for (const sent of gaps) {
+      const f = followed(async () => ({ ok: true, status: 200, body: running }));
+      for (let n = 1; n <= 7; n++) {
+        await endsAfter(f, sent(n));
+        expect(f.timers.length).toBe(n);
+        // From the last frame that had a place.
+        f.timers[n - 1]?.fn();
+        expect(f.opened.at(-1)?.lastEventId).toBe(sent(n).id);
+      }
+      expect(f.timers.map((t) => t.ms)).toEqual([1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]);
+      expect(f.said).toEqual([]);
+      // An entry of the record moves the reader on: the next wait is the first one again.
+      await endsAfter(f, { id: "c99", event: "run.trace", data: {} });
+      expect(f.timers.at(-1)?.ms).toBe(1000);
+      await f.timers.at(-1)?.fn();
+      expect(f.opened.at(-1)?.lastEventId).toBe("c99");
+      // The same entry again does not.
+      await endsAfter(f, { id: "c99", event: "run.trace", data: {} });
+      expect(f.timers.at(-1)?.ms).toBe(2000);
+    }
+  });
+
+  test("not knowing whether the run has ended is no refusal: the stream is opened again", async () => {
+    const unknown: Array<(() => Promise<unknown>) | undefined> = [
+      async () => ({ ok: false, status: 0, error: { code: "unavailable" } }),
+      async () => ({ ok: false, status: 503, error: { code: "unavailable" } }),
+      async () => {
+        throw new Error("no answer");
+      },
+      undefined,
+    ];
+    for (const reread of unknown) {
+      const f = followed(reread);
+      await endsAfter(f);
+      expect(f.timers.map((t) => t.ms)).toEqual([1000]);
+      expect(f.said).toEqual([]);
+      f.timers[0]?.fn();
+      expect(f.opened.length).toBe(2);
+    }
+  });
+
+  test("closed while the run is read again: nothing is opened, armed or said", async () => {
+    for (const answer of [
+      { ok: true, status: 200, body: finished },
+      { ok: true, status: 200, body: running },
+      { ok: false, status: 403, error: {} },
+    ]) {
+      let release: (value: unknown) => void = () => undefined;
+      const f = followed(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      await endsAfter(f, gap("c1"));
+      f.live?.stop();
+      release(answer);
+      await Bun.sleep(0);
+      expect([f.opened.length, f.timers.length, f.said.length]).toEqual([1, 0, 0]);
+      expect(f.frames).not.toContain(null);
+    }
+  });
+
+  test("a dropped stream is opened from its last frame without asking about the run", async () => {
+    const f = followed(async () => ({ ok: true, status: 200, body: finished }));
+    f.opened[0]?.onFrame(gap("c5"));
+    f.opened[0]?.onEnd("dropped");
+    await Bun.sleep(0);
+    expect(f.rereads()).toBe(0);
+    f.timers[0]?.fn();
+    expect(f.opened[1]?.lastEventId).toBe("c5");
   });
 
   test("a disclosure's accessible name starts with what it shows, and its words never flip", () => {

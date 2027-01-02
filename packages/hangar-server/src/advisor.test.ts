@@ -19,6 +19,7 @@ import {
   REPORT_KINDS,
   deriveAdvisorItems,
 } from "./advisor";
+import { MAX_JSONL_LINES } from "./constants";
 import { logLine, makeFixtureHarness } from "./fixture";
 import { type TestServer, bootTestServer } from "./testkit";
 
@@ -1047,10 +1048,21 @@ describe("the advisor reads what the harness records", () => {
 
 describe("the advisor's cost reports when calls had no price", () => {
   type Body = Record<string, unknown>;
-  const accrual = (modelId: string, costUsdMicros: number, unpriced: boolean): unknown =>
+  const accrual = (
+    modelId: string,
+    costUsdMicros: number,
+    unpriced: boolean,
+    role?: string,
+  ): unknown =>
     logLine(
       "cost_accrual",
-      { provider: "openai", modelId, costUsdMicros, ...(unpriced ? { unpriced: true } : {}) },
+      {
+        provider: "openai",
+        modelId,
+        costUsdMicros,
+        ...(unpriced ? { unpriced: true } : {}),
+        ...(role !== undefined ? { role } : {}),
+      },
       iso(NOW - DAY),
     );
   const harness = async (t: TestServer, name: string, log: unknown[]): Promise<string> => {
@@ -1133,6 +1145,109 @@ describe("the advisor's cost reports when calls had no price", () => {
       const costs = await run(t, id, "costs");
       expect(costs["finding"]).toBe("$1.00 of the $5.00 ceiling is used");
       expect((costs["totals"] as Body)["unpricedCalls"]).toBe(0);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and two requests; slow on a loaded runner
+
+  type Item = { id: string; title: string; detail: string };
+  const itemsOf = async (t: TestServer, id: string): Promise<Item[]> => {
+    const res = await t.api(`/api/h/${id}/advisor`);
+    expect(res.status).toBe(200);
+    return res.body["items"] as Item[];
+  };
+
+  test("the judge's share is not measured while the worker's cost is unknown", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const judge = accrual("gpt-5", 200_000, false, "judge");
+      const worker = (unpriced: boolean) =>
+        accrual("qwen3", unpriced ? 0 : 20_000, unpriced, "primary");
+      const id = await harness(t, "judge-worker-unknown", [
+        worker(true),
+        worker(true),
+        worker(true),
+        judge,
+      ]);
+      const items = await itemsOf(t, id);
+      expect(items.map((i) => i.id)).not.toContain("judge-spend-dominates");
+      expect(JSON.stringify(items)).not.toContain("100%");
+      // The same calls with the worker's price known open it, with the plain words.
+      const priced = await harness(t, "judge-worker-priced", [worker(false), judge]);
+      const item = (await itemsOf(t, priced)).find((i) => i.id === "judge-spend-dominates");
+      expect(item?.title).toBe("the judge is 91% of this harness's spend");
+      expect(item?.detail).toBe("$0.2000 of $0.2200 went to grading rather than answering");
+      // Only the judge's own calls without a price: its share is at least the priced one.
+      const floor = await harness(t, "judge-part-unknown", [
+        worker(false),
+        judge,
+        accrual("qwen3", 0, true, "judge"),
+      ]);
+      const atLeast = (await itemsOf(t, floor)).find((i) => i.id === "judge-spend-dominates");
+      expect(atLeast?.title).toBe("the judge is at least 90% of this harness's spend");
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and six requests; slow on a loaded runner
+
+  test("a session log too long to read whole makes every spend a floor", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      // The read stops at the cap, before the worker's calls.
+      const judged = Array.from({ length: MAX_JSONL_LINES }, (_, i) =>
+        accrual("gpt-5", i < 4_250 ? 1_000 : 0, false, "judge"),
+      );
+      const worker = Array.from({ length: 200 }, () =>
+        accrual("gpt-5", 1_000_000, false, "primary"),
+      );
+      const id = await harness(t, "capped-log", [...judged, ...worker]);
+      const items = await itemsOf(t, id);
+      const near = items.find((i) => i.id === "budget-near-8-total");
+      expect(near?.title).toBe("spend is at least 85% of the declared budget");
+      expect(near?.detail).toBe("at least $4.25 of $5.00");
+      // The calls that were not read may be any role's.
+      expect(items.map((i) => i.id)).not.toContain("judge-spend-dominates");
+      const why = "1 session log is too long to read whole, so more may have been spent";
+      const costs = await run(t, id, "costs");
+      expect(costs["finding"]).toBe(`at least $4.25 of the $5.00 ceiling is used; ${why}`);
+      const usage = String((await run(t, id, "model-usage"))["finding"]);
+      expect(usage).toContain("100% of the priced spend that was read");
+      expect(usage).toEndWith(`; ${why}`);
+      expect(String((await run(t, id, "hybrid"))["finding"])).toEndWith(`; ${why}`);
+      // The same log with every line read says it plainly.
+      const whole = await harness(t, "whole-log", judged);
+      const plain = (await itemsOf(t, whole)).find((i) => i.id === "budget-near-8-total");
+      expect(plain?.detail).toBe("$4.25 of $5.00");
+    } finally {
+      await t.stop();
+    }
+  }, 60_000); // two logs of five thousand lines and seven requests; slow on a loaded runner
+
+  test("a cost report's at-least amount is rounded down", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const id = await harness(t, "near-limit-floor", [
+        accrual("gpt-5", 4_996_000, false),
+        accrual("qwen3", 0, true),
+      ]);
+      expect(String((await run(t, id, "costs"))["finding"])).toStartWith(
+        "at least $4.99 of the $5.00 ceiling is used",
+      );
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // a Home and two requests; slow on a loaded runner
+
+  test("a budget item over a floor says at least", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const id = await harness(t, "near-floor", [
+        accrual("gpt-5", 4_250_000, false),
+        accrual("qwen3", 0, true),
+      ]);
+      const item = (await itemsOf(t, id)).find((i) => i.id === "budget-near-8-total");
+      expect(item?.title).toBe("spend is at least 85% of the declared budget");
+      expect(item?.detail).toBe("at least $4.25 of $5.00");
     } finally {
       await t.stop();
     }

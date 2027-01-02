@@ -51,6 +51,7 @@ import {
 } from "@crewhaus/dataset-registry";
 import { MAX_JSONL_LINES, SAFE_SEGMENT_RE, SESSION_ID_RE } from "./constants";
 import { readEvalIndexLatest } from "./eval-files";
+import { nameOf, releaseOf } from "./evals-fields";
 import {
   absent,
   asObject,
@@ -179,7 +180,7 @@ type Burn = {
  *  Zero only when the harness has no dataset registry. A read: the ledger is
  *  contained to the harness and never written. */
 function burn(ctx: M3Context, name: string, version: string, record: DatasetRecord): Burn {
-  const releases = (record.releases ?? []).map((r) => ({ ...r }));
+  const releases = (record.releases ?? []).map(releaseOf);
   const root = registryRoot(ctx);
   if (root === undefined) return { count: releases.length, holdout: 0, releases };
   const unknown: Burn = {
@@ -436,7 +437,7 @@ function saturationFor(
         : [];
     for (const raw of rows) {
       const row = asObject(raw);
-      const sampleId = str(row?.["sampleId"]) ?? str(row?.["id"]);
+      const sampleId = nameOf(row?.["sampleId"]) ?? nameOf(row?.["id"]);
       if (sampleId === undefined) continue;
       const tally = seen.get(sampleId) ?? { runs: 0, passes: 0 };
       tally.runs += 1;

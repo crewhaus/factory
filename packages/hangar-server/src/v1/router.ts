@@ -52,7 +52,7 @@ import {
   withoutPeople,
 } from "../access";
 import { HttpError, json } from "../http";
-import { versionedAnswer } from "../mask";
+import { homeAnswer } from "../mask";
 import type { RequestMatch } from "../route-match";
 import { isReadOnlyRefused } from "../settings";
 import {
@@ -277,7 +277,7 @@ export function createV1Router(
   const exit = (status: number, body: unknown, scrubDir?: string, headers = {}): Response => {
     const scrub = scrubDir === undefined ? deps.fleetScrub() : deps.harnessScrub(scrubDir);
     const shown = bodyFor(body, currentRequestAccess());
-    return json(versionedAnswer(shown, scrub), status, {
+    return json(homeAnswer(shown, scrub), status, {
       ...protocolHeaders(),
       "cache-control": "no-store",
       ...headers,
@@ -672,7 +672,7 @@ export function createV1Router(
         return {
           ok: true,
           status: answer.status,
-          body: versionedAnswer(shown, scrub),
+          body: homeAnswer(shown, scrub),
         };
       });
     } catch (err) {

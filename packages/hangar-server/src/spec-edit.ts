@@ -125,6 +125,7 @@ import { type TextScrubber, maskDeep, maskDiagnostic, maskSpecYaml, maskText } f
 import {
   type MarkHit,
   marksOverHidden,
+  ownMarksWords,
   parsedTree,
   pathInWords,
   placeOfHit,
@@ -903,7 +904,11 @@ async function commitHomeChange(
       register: async (yamlText) => await registerHomeVersion(ctx, file.specName, yamlText),
     },
   );
-  if (committed.ok) return committed;
+  if (committed.ok) {
+    // `yaml` is the text this commit made of the file it was asked about.
+    if (!committed.wrote || committed.entries.length === 0) return committed;
+    return { ...committed, entries: diffEntries(file.text, committed.yaml, scrubberOf(ctx)) };
+  }
   if (ownersPart !== undefined) throw ownersPart;
   if (securityRefusal !== undefined) {
     throw new HttpError(403, securityRefusal.message, {
@@ -928,7 +933,7 @@ const PLACEHOLDER_ISSUE_CODE = "masked_placeholder";
  * The scrubber Home's answers about this harness pass, made when it is first asked: it reads
  * the harness's `.env` files, and most edits hold no mark.
  */
-function scrubberOf({
+export function scrubberOf({
   scrub,
   harnessDir,
   env,
@@ -990,7 +995,7 @@ function placeholderIssue(hit: MarkHit): EditIssueRow {
   const said = hit.kind === "value" ? place : `${place.charAt(0).toUpperCase()}${place.slice(1)}`;
   return {
     path: hit.path,
-    message: `${said} holds the placeholder for a hidden value. Type the value in full, change it in crewhaus.yaml, or take the hidden entry out in a save of its own.`,
+    message: `${said} holds the placeholder for a hidden value. Type the value in full, change it in crewhaus.yaml, or take the hidden entry out in a save of its own.${ownMarksWords(hit, "crewhaus.yaml")}`,
     code: PLACEHOLDER_ISSUE_CODE,
   };
 }
@@ -1446,9 +1451,13 @@ export function renderDiff(entries: ReadonlyArray<SpecDiffEntry>): string {
     .join("\n");
 }
 
-function diffEntries(before: string, after: string): ReadonlyArray<SpecDiffEntry> {
+function diffEntries(
+  before: string,
+  after: string,
+  scrub?: TextScrubber,
+): ReadonlyArray<SpecDiffEntry> {
   if (before === after) return [];
-  return diffSpecYaml(before, after);
+  return diffSpecYaml(before, after, scrub === undefined ? {} : { scrub });
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,7 +1564,11 @@ export type SpecPreview = {
 export function previewSpecEdits(
   before: string,
   edits: readonly SpecEdit[],
-  opts: { readonly parse?: (yamlText: string) => Spec; readonly restrict?: boolean } = {},
+  opts: {
+    readonly parse?: (yamlText: string) => Spec;
+    readonly restrict?: boolean;
+    readonly scrub?: TextScrubber;
+  } = {},
 ): SpecPreview {
   if (edits.length === 0) return { ok: true, entries: [], diff: "", error: null, yaml: before };
   if (unfoldsWithoutEnd(before)) {
@@ -1576,7 +1589,7 @@ export function previewSpecEdits(
       const error = UNREADABLE_TEXT_REFUSAL;
       return { ok: false, entries: [], diff: "", error, yaml: null, stage: "apply" };
     }
-    const entries = diffEntries(before, after.yaml);
+    const entries = diffEntries(before, after.yaml, opts.scrub);
     return { ok: true, entries, diff: renderDiff(entries), error: null, yaml: after.yaml };
   } catch (err) {
     return {
@@ -1603,13 +1616,14 @@ export async function previewHomeEdits(
   check: SchemaCheck,
   opts: { readonly restrict?: boolean } = {},
 ): Promise<SpecPreview> {
+  const scrub = scrubberOf(ctx);
   if (check.source !== "harness") {
-    const preview = previewSpecEdits(before, edits, opts);
-    return placeholderPreview(before, edits, preview, scrubberOf(ctx)) ?? preview;
+    const preview = previewSpecEdits(before, edits, { ...opts, scrub });
+    return placeholderPreview(before, edits, preview, scrub) ?? preview;
   }
-  const preview = previewSpecEdits(before, edits, { ...opts, parse: parseYamlOnly });
+  const preview = previewSpecEdits(before, edits, { ...opts, scrub, parse: parseYamlOnly });
   if (!preview.ok || preview.yaml === null || edits.length === 0) return preview;
-  const masked = placeholderPreview(before, edits, preview, scrubberOf(ctx));
+  const masked = placeholderPreview(before, edits, preview, scrub);
   if (masked !== undefined) return masked;
   const after = await checkSpec(ctx, preview.yaml, "issues");
   if (after.issues.length === 0) return preview;
@@ -2353,7 +2367,7 @@ export const specVersionDiff: M3Handler = (ctx) => {
   let entries: ReadonlyArray<SpecDiffEntry> = [];
   let note: string | null = null;
   try {
-    entries = diffEntries(left, right);
+    entries = diffEntries(left, right, scrubberOf(ctx));
   } catch (err) {
     note = maskDiagnostic(err);
   }
@@ -2677,7 +2691,7 @@ export async function specDraftView(
   if (typeof draft.text === "string") {
     yaml = maskSpecYaml(draft.text);
     try {
-      diff = renderDiff(diffEntries(file.text, draft.text));
+      diff = renderDiff(diffEntries(file.text, draft.text, scrubberOf(ctx)));
     } catch (err) {
       diff = maskDiagnostic(err);
     }

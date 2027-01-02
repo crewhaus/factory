@@ -61,7 +61,7 @@ import { REDACTED_VALUE, isCredentialKey } from "@crewhaus/spec-patch";
 import { MAX_JSONL_LINES } from "./constants";
 import { mergedSpawnEnv } from "./env-file";
 import { hasLineBreak } from "./linear-mask";
-import { type TextScrubber, maskDeep, maskText } from "./mask";
+import { type TextScrubber, homeAnswer, maskDeep } from "./mask";
 import { resolveInside } from "./safety";
 import { readSpecFile } from "./spec-read";
 
@@ -339,10 +339,12 @@ export function runEventStream(options: RunStreamOptions): Response {
       // biome-ignore lint/style/useConst: forward-referenced by finish()
       let heartbeat: ReturnType<typeof setInterval> | undefined;
 
+      // Each frame is masked here, as every other answer is: `replay` is the same object
+      // `GET /runs/:runId` serves, and the two show the same.
       const send = (event: SseEventName, data: unknown): void => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(frame(event, data)));
+          controller.enqueue(encoder.encode(frame(event, homeAnswer(data, scrub))));
         } catch {
           // The client went away mid-write; finish() cleans up.
           finish("client-gone");
@@ -369,11 +371,7 @@ export function runEventStream(options: RunStreamOptions): Response {
         }
       };
 
-      // maskDeep on the way out: `replay` carries the run's prose tail, which
-      // is the one payload built from the raw capture file rather than from
-      // the pump's already-masked events. The env scrubber rides with it, or
-      // the stream serves in cleartext what `GET /runs/:runId` hides.
-      send("replay", maskDeep(options.replay, scrub));
+      send("replay", options.replay);
 
       if (!options.live || options.subscribe === undefined) {
         finish("closed");
@@ -398,7 +396,7 @@ export function runEventStream(options: RunStreamOptions): Response {
         switch (event.type) {
           case "state":
             send("state", {
-              snapshot: maskDeep(options.shown?.snapshot(event.snapshot) ?? event.snapshot, scrub),
+              snapshot: options.shown?.snapshot(event.snapshot) ?? event.snapshot,
             });
             if (event.snapshot.runId === options.runId && !isLiveFeedState(event.snapshot.state)) {
               finish("state-terminal");
@@ -413,13 +411,10 @@ export function runEventStream(options: RunStreamOptions): Response {
             const hidden = !prose || events.length < event.events.length;
             send("output", {
               runId: event.runId,
-              // The pump's env scrubber already ran; re-running ours is free
-              // and covers an ADOPTED pump this process never configured,
-              // and then the SHAPE layer, so a credential in no env file
-              // cannot ride the live feed out while history (maskDeep'd)
-              // hides it.
-              prose: prose ? maskText(scrub(event.prose)) : "",
-              events: events.map((e) => maskDeep(e, scrub)),
+              // The pump's env scrubber already ran; `send` runs ours too, which
+              // covers an ADOPTED pump this process never configured.
+              prose: prose ? event.prose : "",
+              events,
               ...(hidden ? { hidden: ["people"] } : {}),
             });
             break;
