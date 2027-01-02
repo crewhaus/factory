@@ -18,6 +18,7 @@ import {
 } from "@crewhaus/eval-report";
 import { READ_FLAGS, readTextCapped, readTextTail } from "./jsonl";
 import { resolveContained } from "./safety";
+import { runEntryOf } from "./v1/quality-fields";
 
 /** The most of an eval index a read folds (its newest lines). */
 export const EVAL_INDEX_TAIL_BYTES = 32 * 1024 * 1024;
@@ -62,9 +63,11 @@ function readEvalFile(
 export type EvalIndexRead = { readonly rows: RunIndexEntry[]; readonly torn: boolean };
 
 /**
- * The index's rows, newest lines kept when it is larger than a read takes. None when there is
- * no index; one that cannot be read, or whose text holds no row at all, throws
- * {@link ReportError}. A torn line is passed over, and told of when it is the last one.
+ * The index's rows as they are written, newest lines kept when it is larger than a read
+ * takes. None when there is no index; one that cannot be read, or whose text holds no row at
+ * all, throws {@link ReportError}. A torn line is passed over, and told of when it is the last
+ * one. For a write that decides by them; a read answers from {@link readRunEntries}, or from
+ * {@link latestRunsOf} where it says too that the last line is torn.
  */
 export function readEvalIndexWhole(evalsDir: string): EvalIndexRead {
   const read = readEvalFile(evalsDir, INDEX_FILENAME, EVAL_INDEX_TAIL_BYTES, "tail");
@@ -80,9 +83,25 @@ export function readEvalIndex(evalsDir: string): RunIndexEntry[] {
   return readEvalIndexWhole(evalsDir).rows;
 }
 
-/** {@link readEvalIndex} with each run's newest row only. */
+const runsIn = (rows: readonly RunIndexEntry[]): RunIndexEntry[] =>
+  rows.flatMap((line) => runEntryOf(line) ?? []);
+
+/** The index's rows that are runs, each field checked ({@link runEntryOf}): what a read draws on. */
+export function readRunEntries(evalsDir: string): RunIndexEntry[] {
+  return runsIn(readEvalIndex(evalsDir));
+}
+
+/**
+ * The runs among these rows, each with its newest row only. A line that is no run is skipped
+ * before the others are collapsed, so a run's last good line stands for it in every read.
+ */
+export function latestRunsOf(rows: readonly RunIndexEntry[]): RunIndexEntry[] {
+  return latestRunIndexEntries(runsIn(rows));
+}
+
+/** {@link latestRunsOf} the whole index. */
 export function readEvalIndexLatest(evalsDir: string): RunIndexEntry[] {
-  return latestRunIndexEntries(readEvalIndex(evalsDir));
+  return latestRunsOf(readEvalIndex(evalsDir));
 }
 
 /**

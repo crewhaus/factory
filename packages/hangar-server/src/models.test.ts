@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { REPORT_KINDS } from "./advisor";
 import { hashSpecSource } from "./bundle-freshness";
 import { logLine, makeFixtureHarness } from "./fixture";
 import {
@@ -703,5 +704,49 @@ describe("the advisor's routing items, end to end", () => {
       expect(report.kind).toBe(kind);
       expect(typeof report.body["finding"]).toBe("string");
     }
+  }, 30_000);
+
+  test("a saved report of each kind reads back as it was made, and answers no field beyond", async () => {
+    const t = boot();
+    const dir = hybridHarness(t);
+    const evals = join(dir, ".crewhaus", "evals");
+    mkdirSync(evals, { recursive: true });
+    const run = { runId: "run_00000000000000a1", specName: "hybrid", datasetName: "smoke" };
+    const line = { ...run, ts: iso(NOW - DAY), passRate: 0.5, meanScore: 0.5, sampleCount: 2 };
+    writeFileSync(join(evals, "index.jsonl"), `${JSON.stringify(line)}\n`);
+    writeFileSync(
+      join(evals, "baselines.json"),
+      JSON.stringify({ "hybrid::smoke": { ...run, outDir: evals } }),
+    );
+    mkdirSync(join(dir, ".crewhaus", "optimize", "opt_18f0a1b2c3"), { recursive: true });
+    const id = await register(t, dir);
+    const extra = ["Qq3Ww5", "Ee7Rr9"].join("");
+    const withExtra = (_name: string, value: unknown): unknown =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? { ...value, unforeseen: extra, note: { text: extra } }
+        : value;
+    for (const kind of REPORT_KINDS) {
+      const made = await t.api(`/api/h/${id}/advisor/reports`, {
+        method: "POST",
+        body: JSON.stringify({ kind }),
+      });
+      const report = made.body["report"] as { reportId: string; body: Record<string, unknown> };
+      const read = async () =>
+        (await t.api(`/api/h/${id}/advisor/reports/${report.reportId}`)).body["report"];
+      expect([kind, await read()]).toEqual([kind, report]);
+      const path = join(dir, ".crewhaus", "advisor", "reports", `${report.reportId}.json`);
+      const more = JSON.parse(readFileSync(path, "utf8"), withExtra);
+      // Beside the rest, a figure and a sentence that are none.
+      more.body.finding = `two\nlines ${extra}`;
+      more.by = { text: extra };
+      writeFileSync(path, JSON.stringify(more));
+      const { finding: _finding, ...body } = report.body;
+      const again = await read();
+      expect([kind, again]).toEqual([kind, { ...report, by: null, body }]);
+      expect(JSON.stringify(again)).not.toContain(extra);
+    }
+    const list = (await t.api(`/api/h/${id}/advisor/reports`)).body;
+    expect((list["reports"] as unknown[]).length).toBe(REPORT_KINDS.length);
+    expect(JSON.stringify(list)).not.toContain(extra);
   }, 30_000);
 });

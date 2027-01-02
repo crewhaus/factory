@@ -45,7 +45,7 @@ import { createWikiStore } from "@crewhaus/wiki-store";
 import { IN_PROPORTION, growth } from "../../control-records/src/__test__/work";
 import { bearer } from "./__test__/browser";
 import { type V1Home, v1Home } from "./__test__/v1-home";
-import { systemAccess } from "./access";
+import { type RequestAccess, systemAccess } from "./access";
 import { feedback } from "./feedback-ops";
 import { feedbackRecord, logLine } from "./fixture";
 import { inspectRaw } from "./inspect";
@@ -1714,7 +1714,12 @@ describe("the row of an execution", () => {
         sessionId,
         forensics: { runId, exitCode: 1, tail: [`${sessionId} said`] },
       }) as unknown as SupervisorSnapshot;
-    const live = liveExecutionShown(deps, undefined, HRN, dir, FIRST);
+    const reading = (content: boolean) =>
+      ({
+        canReadContent: () => content,
+        peopleAllowed: () => false,
+      }) as unknown as RequestAccess;
+    const live = liveExecutionShown(deps, reading(true), HRN, dir, FIRST);
     for (let i = 0; i < 3; i += 1) {
       const first = live.snapshot(frame(FIRST, MARKED));
       expect([first.sessionId, first.forensics?.tail.length]).toEqual([undefined, 1]);
@@ -1723,6 +1728,16 @@ describe("the row of an execution", () => {
       expect(live.snapshot(frame(OTHER, PLAIN))).toEqual(frame(OTHER, PLAIN));
     }
     expect([walks, reads]).toEqual([1, 1]);
+    // What a failed run printed is content: without access to it, a frame says so.
+    for (const access of [reading(false), undefined]) {
+      const shown = liveExecutionShown(deps, access, HRN, dir, FIRST).snapshot(frame(OTHER, PLAIN));
+      expect(shown.forensics as unknown).toEqual({
+        runId: OTHER,
+        exitCode: 1,
+        tail: [],
+        hidden: ["content"],
+      });
+    }
   });
 
   test("is served by nothing but what decides it", () => {
