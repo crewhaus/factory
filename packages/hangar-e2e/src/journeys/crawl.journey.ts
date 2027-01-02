@@ -67,6 +67,8 @@ async function walkFromHome(
 export const crawl: Journey = {
   id: "crawl",
   shard: "smoke",
+  // Every screen for every shape, then every link of one harness: each new page adds to both.
+  deadlineMs: 420_000,
   proves:
     "Following the console's own links from Home reaches every route template, each section's page within three links; no link is an old address; every fleet page and every harness screen for every shape renders with no not-found page, no error card, no missing value drawn as a word and no session failure; and reading them changes no byte of any harness directory.",
   run: async (scope) => {

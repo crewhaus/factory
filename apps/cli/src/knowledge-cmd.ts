@@ -627,7 +627,7 @@ async function usage(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     io.stdout(`  ${use.at}  ${use.run}  ${viaWords(use.via)}${version}${hidden}`);
   }
   if (used.olderRuns.length > 0) {
-    io.stdout(`  Used after it was corrected: ${used.olderRuns.join(", ")}`);
+    io.stdout(`  Used an earlier version: ${used.olderRuns.join(", ")}`);
   }
   if (decisions.length > 0) {
     io.stdout("  Decisions made in runs that used this:");

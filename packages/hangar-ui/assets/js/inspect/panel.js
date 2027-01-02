@@ -21,7 +21,8 @@
  *   it), and the kind's own. A run with records has Summary, Timeline, Why did
  *   this happen?, Context used, Raw records and Live events (`./run/*.js`); a
  *   supervisor execution keeps the run view as its Timeline; a conversation and a
- *   work item list their runs.
+ *   work item list their runs. Something a harness knows has What it says, Why it
+ *   believes this, Where it was used and History (`../views/knowledge-inspect.js`).
  * - `inspect-tab` and `inspect-at` in the address pick the tab and what it opens
  *   at. Choosing a tab writes `inspect-tab` in place (no history entry); a link to
  *   the same object with another tab selects it without opening the inspector
@@ -127,6 +128,15 @@ export function headingText(noun, id) {
   return `${noun} ${id}`;
 }
 
+/** Where focus goes when the panel closes: what opened it, or the page's heading once that is gone. */
+function backTo(opener) {
+  if (opener instanceof HTMLElement && opener.isConnected && opener !== document.body) {
+    return opener;
+  }
+  const page = document.getElementById("view") ?? document.body;
+  return page.querySelector(".tab-body h2[tabindex]") ?? page.querySelector("h1") ?? page;
+}
+
 /** The address, with this inspector's tab and target written in place (no history entry). */
 function writeAddress(refText, tab, at) {
   if (typeof window === "undefined") return;
@@ -143,7 +153,7 @@ function writeAddress(refText, tab, at) {
  * when it closes; `onClose` runs after, e.g. to drop `?inspect=` from the address.
  * `tab` and `at` are the address's `inspect-tab` and `inspect-at`.
  */
-export function openInspector(refText, { root, opener = null, onClose, tab, at } = {}) {
+export function openInspector(refText, { root, opener = null, onClose, tab, at, reopen } = {}) {
   // The one open before is replaced: its own address keys are this one's now.
   if (open !== null) open.close({ replaced: true });
   const ref = refOf(refText);
@@ -151,10 +161,10 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
   // The assistant and the inspector share the place beside the page: one closes the other.
   const release = takeSide("inspector", () => closeInspector());
   const kind = inspectKind(ref.kind);
-  const noun = kind?.noun ?? "Object";
+  const title = kind?.title?.(ref) ?? headingText(kind?.noun ?? "Object", ref.id);
   const canonical = `${ref.scope}/${ref.kind}/${ref.id}`;
   const titleId = "inspector-title";
-  const heading = el("h2", { id: titleId, tabindex: "-1", text: headingText(noun, ref.id) });
+  const heading = el("h2", { id: titleId, tabindex: "-1", text: title });
   const content = el("div", { class: "inspector-body" });
   // What a tab opened (a stream, a play back) ends when another tab is chosen or it closes.
   let tabAbort = null;
@@ -174,6 +184,9 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     void drawTab(content, ref, chosen, tabAbort.signal, {
       ...opts,
       heading: () => shown,
+      // The object changed, or got another id: the same place shows it as it is now.
+      reopen: (next, tabId) => reopen?.(next, tabId, returnTo),
+      toTab: () => tabs.node.querySelector('[role="tab"][aria-selected="true"]')?.focus(),
       select: (id, more = {}) => {
         const i = tabs.indexOf(id);
         if (i !== -1) tabs.select(i, more);
@@ -198,7 +211,7 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
   let node;
   if (narrow) {
     const dialog = openDialog({
-      title: headingText(noun, ref.id),
+      title,
       body: [tabs.node, content],
       // Not the side panel's class: its fixed box would keep the dialog from filling the screen.
       className: "modal card inspector-full",
@@ -214,7 +227,10 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
           onClick: () => dialog.close(),
         }),
       ],
-      onClose: finish,
+      onClose: () => {
+        finish();
+        if (!quiet && document.activeElement === document.body) backTo(returnTo).focus();
+      },
     });
     node = dialog.node;
     shown = dialog.node.querySelector(`#${dialog.node.getAttribute("aria-labelledby")}`) ?? heading;
@@ -246,9 +262,7 @@ export function openInspector(refText, { root, opener = null, onClose, tab, at }
     const close = ({ replaced = false } = {}) => {
       quiet = replaced;
       panel.remove();
-      if (!replaced && returnTo instanceof HTMLElement && returnTo.isConnected) {
-        returnTo.focus({ preventScroll: true });
-      }
+      if (!replaced) backTo(returnTo).focus({ preventScroll: true });
       finish();
     };
     closeBtn.addEventListener("click", () => close());
@@ -368,6 +382,18 @@ async function drawTab(content, ref, tab, signal, opts = {}) {
   }
   if (tab.id === "timeline") {
     await mountLive(content, ref, signal);
+    return;
+  }
+  if (ref.kind === "knowledge" && tab.id !== "technical") {
+    const { mountKnowledgeTab } = await import("../views/knowledge-inspect.js");
+    if (signal.aborted) return;
+    await mountKnowledgeTab(content, tab.id, {
+      ...opts,
+      harness: ref.scope,
+      item: ref.id,
+      signal,
+      page: withoutInspect(window.location.hash || "#/"),
+    });
     return;
   }
   if (tab.id === "runs") {
@@ -538,6 +564,11 @@ export function inspectAfterRoute(route, root, { opener = null } = {}) {
     open.select(tab, at);
     return;
   }
+  openFor(ref, { root, opener, tab, at });
+}
+
+/** Open the inspector the address names, and keep the two in step until it closes. */
+function openFor(ref, { root, opener, tab, at }) {
   openInspector(ref, {
     root,
     opener,
@@ -550,6 +581,19 @@ export function inspectAfterRoute(route, root, { opener = null } = {}) {
       const named = at === -1 ? null : new URLSearchParams(hash.slice(at + 1)).get("inspect");
       if (named !== ref) return;
       window.history.replaceState(window.history.state, "", withoutInspect(hash));
+    },
+    reopen: (next, tabId, from) => {
+      const page = withoutInspect(window.location.hash);
+      if (next === null) {
+        closeInspector();
+        return;
+      }
+      window.history.replaceState(
+        window.history.state,
+        "",
+        withInspect(page, next, { tab: tabId }),
+      );
+      openFor(next, { root, opener: from, tab: tabId });
     },
   });
 }

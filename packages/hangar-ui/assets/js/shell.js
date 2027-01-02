@@ -31,6 +31,7 @@ import {
   sectionLabel,
   subViewAvailability,
   withInspect,
+  withQuery,
 } from "./router.js";
 import { SECTIONS, sectionById, subViewGroups, subViewOf } from "./sections/index.js";
 import { shapeAccentVars, shapeLabel } from "./shapes.js";
@@ -50,6 +51,7 @@ const hooks = {
   openSheet: () => {},
   installKeyboard: () => {},
   redispatch: () => {},
+  pageMoved: () => {},
   isSigningIn: () => false,
 };
 
@@ -740,6 +742,23 @@ function setSubFor(route, signal) {
   };
 }
 
+/**
+ * Replace the page's own query, `[[name, value]…]`, without a navigation: a filter says in the
+ * address what the page on screen shows. The page is then the one at its new address, so an
+ * inspector that opens or closes over it does not draw it again.
+ */
+function setQueryFor(route, signal) {
+  return (pairs) => {
+    if (signal.aborted || route.view !== "harness") return;
+    window.history.replaceState(
+      window.history.state,
+      "",
+      withQuery(window.location.hash, Array.isArray(pairs) ? pairs : []),
+    );
+    hooks.pageMoved();
+  };
+}
+
 async function renderHarnessPage(container, route, signal) {
   // The process picture rides along with the detail so the header can show
   // supervision without a second paint; a failure leaves the plain header.
@@ -772,6 +791,7 @@ async function renderHarnessPage(container, route, signal) {
     signal,
     reload: () => hooks.redispatch(),
     setSub: setSubFor(route, signal),
+    setQuery: setQueryFor(route, signal),
   };
   const name = harnessName(detail, route);
   container.appendChild(harnessHeader(detail, route, ctx));

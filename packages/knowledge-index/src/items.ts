@@ -3,7 +3,7 @@
  * the items a run used. An index that was built is read; a harness without one is folded in
  * memory. Nothing here writes, and nothing here builds an index.
  */
-import type { ListTruncated } from "@crewhaus/control-contract";
+import type { KnowledgeUsed, ListTruncated } from "@crewhaus/control-contract";
 import {
   type KnowledgeItem,
   type KnowledgeLifecycle,
@@ -44,6 +44,8 @@ export type ItemFilter = {
   readonly scope?: KnowledgeItem["scope"]["kind"];
   readonly backend?: "local" | "thredz";
   readonly tag?: string;
+  /** Only live items whose use can be on record, in the order the word names. */
+  readonly used?: KnowledgeUsed;
 };
 
 export type ItemsRead = {
@@ -126,6 +128,43 @@ const RECORDED_STORES: ReadonlySet<KnowledgeStore> = new Set(
   Object.keys(RECORD_STORE_OF) as KnowledgeStore[],
 );
 
+/** Whether a use of this row can be on record, in a harness that records use at all. */
+function useCanBeRecorded({ item }: ItemRow): boolean {
+  return (
+    item.scope.kind !== "tenant" &&
+    item.lifecycle !== "deleted-restorable" &&
+    // A row of personal data holds no use of it, so it never says there was none.
+    item.category !== "person" &&
+    RECORDED_STORES.has(item.ref.store)
+  );
+}
+
+/** How long without a use makes an item idle. */
+const IDLE_MS = 30 * 86_400_000;
+
+/** The rows one question about use keeps, in its order. Ties stand by id. */
+function byUse(rows: readonly ItemRow[], used: KnowledgeUsed, now: Date): readonly ItemRow[] {
+  const from = now.getTime() - IDLE_MS;
+  const last = ({ use }: ItemRow): string => use?.lastUsedAt ?? "";
+  const byId = (a: ItemRow, b: ItemRow): number => (a.item.id < b.item.id ? -1 : 1);
+  const newest = (a: ItemRow, b: ItemRow): number =>
+    last(a) === last(b) ? 0 : last(a) > last(b) ? -1 : 1;
+  if (used === "idle") {
+    return rows
+      .filter(({ item, use }) => {
+        // An item its store has no date for can't be called new, so it is not left out.
+        const made = Date.parse(item.createdAt ?? item.updatedAt ?? "");
+        const seen = Date.parse(use?.lastUsedAt ?? "");
+        return !(made > from) && !(seen > from);
+      })
+      .sort((a, b) => newest(b, a) || byId(a, b));
+  }
+  const count = ({ use }: ItemRow): number => (used === "older" ? use?.older : use?.runs) ?? 0;
+  return rows
+    .filter((row) => count(row) > 0)
+    .sort((a, b) => (b.use?.runs ?? 0) - (a.use?.runs ?? 0) || newest(a, b) || byId(a, b));
+}
+
 /** A row as one reader sees it: without content permission, no text of any kind. */
 function shown(
   row: ItemRow,
@@ -135,6 +174,8 @@ function shown(
     readonly now: Date;
     readonly canReadContent: boolean;
     readonly usageRecorded: boolean;
+    /** Asked for by use: how many runs saw an earlier version is said too. */
+    readonly byUse: boolean;
   },
 ): KnowledgeItem {
   const { preview, ...rest } = row.item;
@@ -145,13 +186,8 @@ function shown(
     usage: {
       runs: row.use?.runs ?? 0,
       ...(row.use?.lastUsedAt !== undefined ? { lastUsedAt: row.use.lastUsedAt } : {}),
-      recorded:
-        at.usageRecorded &&
-        row.item.scope.kind !== "tenant" &&
-        row.item.lifecycle !== "deleted-restorable" &&
-        // A row of personal data holds no use of it, so it never says there was none.
-        row.item.category !== "person" &&
-        RECORDED_STORES.has(row.item.ref.store),
+      recorded: at.usageRecorded && useCanBeRecorded(row),
+      ...(at.byUse && row.use?.older !== undefined ? { older: row.use.older } : {}),
     },
     freshness: { asOf: at.asOf, stale: at.stale },
   };
@@ -246,21 +282,40 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
   const offset = opts.offset ?? 0;
   const { rows, folded, freshness, epoch, usageRecorded, truncated, notes, thredz } =
     await currentRows(opts, read);
-  const kept = rows.filter(
+  const matching = rows.filter(
     (row) =>
       (opts.canReadContent || !row.contentOnly) &&
       matches(row, filter, now) &&
       allowed(opts, row.item),
   );
+  const { used } = filter;
+  // A row read from its store again has no use yet, so each one gets its own before the choice.
+  const kept =
+    used === undefined
+      ? matching
+      : byUse(
+          await withUse(
+            matching.filter(
+              (row) =>
+                usageRecorded && useCanBeRecorded(row) && lifecycleAt(row.item, now) === "live",
+            ),
+            folded,
+            read,
+          ),
+          used,
+          now,
+        );
   const stores: Partial<Record<KnowledgeStore, number>> = {};
   for (const { item } of kept) stores[item.ref.store] = (stores[item.ref.store] ?? 0) + 1;
-  const page = await withUse(kept.slice(offset, offset + limit), folded, read);
+  const asked = kept.slice(offset, offset + limit);
+  const page = used === undefined ? await withUse(asked, folded, read) : asked;
   const at = {
     asOf: freshness.asOf,
     stale: false,
     now,
     canReadContent: opts.canReadContent,
     usageRecorded,
+    byUse: used !== undefined,
   };
   return {
     items: page.map((row) => shown(row, at)),
@@ -272,11 +327,12 @@ export async function readItems(opts: ReadItemsOptions): Promise<ItemsRead> {
     notes,
     usageRecorded,
     thredz,
-    epoch,
+    // A use since the last page moves rows the stores still hold in the same order.
+    epoch: used === undefined ? epoch : epochOf(kept),
   };
 }
 
-/** A page with how often each row read since the index was built was used. */
+/** These rows with how often each one read since the index was built was used. */
 async function withUse(
   page: readonly ItemRow[],
   folded: ReadonlyMap<string, FoldedItem>,

@@ -290,6 +290,24 @@ describe("editorGate", () => {
     }
   });
 
+  test("a value hidden for its name cannot be saved back either", () => {
+    const body = `{"password": "${["[redac", "ted]"].join("")}"}`;
+    expect(fabric.editorGate({ existing: true, article: { ...article, body } })).toEqual(
+      hiddenText,
+    );
+  });
+
+  test("the marks are the ones the server leaves, but for a space in a name", () => {
+    const pattern = (path: string): string => {
+      const source = readFileSync(new URL(path, import.meta.url), "utf8");
+      return /\nconst MARK_RE = (\/.+\/);\n/.exec(source)?.[1] ?? `no MARK_RE in ${path}`;
+    };
+    const server = pattern("../../hangar-server/src/masked-values.ts");
+    expect(server).toContain("«[^«»]+»");
+    expect(pattern("../assets/js/ui/marks.js")).toBe(server.replace("«[^«»]+»", "«[^«»\\s]+»"));
+    expect(pattern("../assets/js/ui/marks.js")).toStartWith("/");
+  });
+
   test("a quotation in spaced guillemets is ordinary text", () => {
     const body = "Elle a dit « bonjour » et «\u00a0merci\u00a0».";
     expect(fabric.editorGate({ existing: true, article: { ...article, body } }).canSave).toBe(true);
@@ -384,7 +402,13 @@ describe("factCountLabel", () => {
 
 describe("the memory screens name only commands that run", () => {
   const VIEWS = join(import.meta.dir, "..", "assets", "js", "views");
-  const source = ["memory.js", "memory-fabric.js", "overview.js"]
+  const source = [
+    "knowledge-items.js",
+    "knowledge-summary.js",
+    "knowledge-wiki.js",
+    "memory-fabric.js",
+    "overview.js",
+  ]
     .map((name) => readFileSync(join(VIEWS, name), "utf8"))
     .join("\n");
 
@@ -409,7 +433,8 @@ describe("the memory screens name only commands that run", () => {
   });
 
   test("the scan read the real views", () => {
-    expect(source.split("crewhaus dream run crewhaus.yaml").length - 1).toBe(1);
-    expect(source.split("crewhaus watchme start").length - 1).toBeGreaterThan(0);
+    expect(source.split("crewhaus wiki write <slug>").length - 1).toBe(1);
+    expect(source).toContain('jobButton("Run now", ctx.id, "dream-run"');
+    expect(source.split('cliTwin("crewhaus compile")').length - 1).toBe(1);
   });
 });

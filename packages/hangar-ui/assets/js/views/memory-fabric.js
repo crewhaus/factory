@@ -5,8 +5,8 @@
  * watchme analytics and the synthesize review, the learning panel, and
  * knowledge sync.
  *
- * The M1 reads (`views/memory.js`: facts/wiki/state/dream/watchme cards)
- * stay where they are and are rendered above this.
+ * The list of what a harness knows is the Memory page (`knowledge-items.js`), which links here:
+ * these are the tools that work on one store at a time.
  *
  * THE INVARIANT THIS SCREEN EXISTS TO MAKE VISIBLE: nothing here deletes.
  * Forgetting a fact writes a supersede tombstone with the operator's reason,
@@ -44,9 +44,11 @@ import {
 import { hrefHarness } from "../router.js";
 import { confirmAction } from "../ui/dialog.js";
 import { bindDraft, draftKey } from "../ui/draft.js";
+import { markIn } from "../ui/marks.js";
 import { panelNav } from "../ui/panels.js";
 import { fmtCount, fmtPct, fmtRelativeTime, fmtUsd, usdFromMicros } from "../util.js";
 import { writeTwin } from "./control.js";
+import { jobButton } from "./jobs.js";
 import { openConflict } from "./spec-edit.js";
 
 const PANELS = [
@@ -59,23 +61,14 @@ const PANELS = [
   ["knowledge", "Knowledge"],
 ];
 
+/** The panels' ids: `knowledge/memory/<id>` opens one. */
+export const PANEL_IDS = Object.freeze(PANELS.map(([id]) => id));
+
 // ---------------------------------------------------------------------------
 // pure helpers (unit-tested in hangar-ui/src/memory-fabric.test.ts)
 // ---------------------------------------------------------------------------
 
 const DAY_MS = 86_400_000;
-
-/** What the server's value-shape masker leaves behind. Text carrying it is
- *  not safe to write back — the mask would replace what it hid. */
-const MASK_MARK = "***";
-
-/**
- * What the harness env scrubber leaves behind: a value from the harness's env,
- * secret or not, served as its variable's name in guillemets. Any name without
- * a space counts, because an inherited variable can be `ProgramFiles(x86)`.
- * A real `«word»` also matches, and refusing that costs only an edit here.
- */
-const SCRUB_MARK = /«[^«»\s]+»/;
 
 /** Human TTL countdown for a fact. Null when the fact has no expiry. */
 export function ttlLabel(expiresInMs) {
@@ -127,8 +120,7 @@ export function editorGate({ existing, article }) {
     return { canSave: false, status: "too long", why: "This article is too long to edit here." };
   }
   const title = typeof article.title === "string" ? article.title : "";
-  const hidden = (text) => text.includes(MASK_MARK) || SCRUB_MARK.test(text);
-  if (hidden(article.body) || hidden(title)) {
+  if (markIn(article.body) !== null || markIn(title) !== null) {
     return {
       canSave: false,
       status: "hidden text",
@@ -1210,10 +1202,20 @@ function editorCard(ctx, host, reload, state, row) {
   // It keeps the version it was typed against, and a restored draft saves
   // against THAT version: if someone wrote a newer one meanwhile, Save comes
   // back stale and shows what moved, instead of writing over it.
+  /** A draft that came once it was known who is here, and the article it goes over. */
+  let lateDraft = null;
+  let shownArticle = null;
   const bodyDraft = bindDraft(
     area,
     draftKey(`h/${ctx.id}/memory/wiki/${row ? String(row.slug) : "new"}`, "body"),
-    { base: () => expected.version },
+    {
+      base: () => expected.version,
+      late: (kept) => {
+        if (!row) putBack(kept);
+        else if (shownArticle !== null) putOver(kept, shownArticle);
+        else lateDraft = kept;
+      },
+    },
   );
   const showRestored = (draft, current, onDiscard) => {
     const moved = current !== null && current !== draft.base;
@@ -1236,10 +1238,23 @@ function editorCard(ctx, host, reload, state, row) {
       ]),
     );
   };
-  if (!row && bodyDraft.kept !== null) {
-    area.value = bodyDraft.kept.body;
-    showRestored(bodyDraft.kept, null, () => {
+  /** A new article's draft goes back into its empty field. */
+  function putBack(kept) {
+    area.value = kept.body;
+    showRestored(kept, null, () => {
       area.value = "";
+    });
+  }
+  if (!row && bodyDraft.kept !== null) putBack(bodyDraft.kept);
+  /** An article's draft goes over its text, against the version it was typed for. */
+  function putOver(kept, article) {
+    if (kept.base <= 0) return;
+    const loaded = typeof article.version === "number" ? article.version : null;
+    area.value = kept.body;
+    setVersion(kept.base);
+    showRestored(kept, loaded, () => {
+      area.value = article.body;
+      if (loaded !== null) setVersion(loaded);
     });
   }
 
@@ -1300,14 +1315,10 @@ function editorCard(ctx, host, reload, state, row) {
       }
       if (article !== null && typeof article.body === "string") {
         const loaded = typeof article.version === "number" ? article.version : null;
-        const draft = bodyDraft.kept;
+        const draft = bodyDraft.kept ?? lateDraft;
+        shownArticle = article;
         if (draft !== null && draft.base > 0) {
-          area.value = draft.body;
-          setVersion(draft.base);
-          showRestored(draft, loaded, () => {
-            area.value = article.body;
-            if (loaded !== null) setVersion(loaded);
-          });
+          putOver(draft, article);
         } else {
           if (area.value === "") area.value = article.body;
           if (loaded !== null) setVersion(loaded);
@@ -1653,10 +1664,8 @@ async function dreamPanel(host, ctx) {
               ]),
             ),
           ),
-      el("p", {
-        class: "muted",
-        text: "Run now lives on the Memory tab's dream card above: it goes through the job queue, which is window-idempotent and run.lock-serialized, so it can never double-fire against the daemon's janitor.",
-      }),
+      // Through the job queue, as the schedule does: it never runs twice at once.
+      jobButton("Run now", ctx.id, "dream-run", undefined, undefined, ctx.dir),
     ]),
   );
 

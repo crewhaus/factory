@@ -18,15 +18,17 @@ import { diffSpecYaml } from "@crewhaus/spec-patch";
 import { specRev } from "@crewhaus/spec-patch/commit";
 import { type V1Home, v1Home } from "./__test__/v1-home";
 import { UNBOUNDED_CHECKS, newlyMaskedSpan } from "./builders";
-import { type TextScrubber, homeAnswer, maskSpecYaml } from "./mask";
+import { type TextScrubber, homeAnswer, maskSpecYaml, servedText } from "./mask";
 import {
   type MarkHit,
   type PlacedString,
+  addedMark,
   commentsOf,
   markIn,
   marksOverHidden,
   parsedTree,
   placeOfHit,
+  shownTexts,
   walkPlaced,
 } from "./masked-values";
 import { maskedPlaceholderPaths } from "./spec-edit";
@@ -52,6 +54,74 @@ function yamlOf(value: unknown, pad = ""): string {
   }
   return `${pad}${JSON.stringify(value)}\n`;
 }
+
+describe("a mark that was added to a text", () => {
+  const scrubHost: TextScrubber = (text) => text.replaceAll("acme.internal", "«ACME_HOST»");
+  const redacted = ["[redac", "ted]"].join("");
+
+  test("is any of the three, where the stored text holds it less often", () => {
+    for (const mark of ["***", redacted, "«BOT_TOKEN»"]) {
+      expect(addedMark(`a ${mark} b`, "a b")).toBe(mark);
+      expect(addedMark(`a ${mark} b ${mark}`, `a ${mark} b`)).toBe(mark);
+      expect(addedMark(`${mark} moved, and a word`, `a ${mark} b`)).toBeUndefined();
+      expect(addedMark("a b", `a ${mark} b`)).toBeUndefined();
+    }
+  });
+
+  test("one kind does not stand for another", () => {
+    expect(addedMark(`a ${redacted}`, "a ***")).toBe(redacted);
+  });
+
+  test("a word in guillemets is a quotation, unless Home shows that one of the item", () => {
+    const shown = shownTexts(["deploy to acme.internal"], scrubHost);
+    expect(addedMark("le «Fram»", "le bateau", shown)).toBeUndefined();
+    expect(addedMark("deploy to «ACME_HOST» now", "deploy to acme.internal", shown)).toBe(
+      "«ACME_HOST»",
+    );
+    // The other two have one meaning wherever they stand.
+    expect(addedMark(`a ${redacted}`, "a", shown)).toBe(redacted);
+    expect(addedMark("a ***", "a", shown)).toBe("***");
+  });
+
+  test("an item's own quotation is no mark of Home's, however often it is written", () => {
+    for (const stored of ["le «Fram»", "le «Fram» près de acme.internal"]) {
+      const shown = shownTexts([stored, "«Fram»"], scrubHost);
+      expect([stored, addedMark(`«Fram», ${stored}, «Fram»`, stored, shown)]).toEqual([
+        stored,
+        undefined,
+      ]);
+    }
+  });
+
+  test("a variable whose name holds a space is a mark, and a quotation with one is text", () => {
+    const scrubLine: TextScrubber = (text) => text.replaceAll("acme.internal", "«MY HOST»");
+    const shown = shownTexts(["deploy to acme.internal"], scrubLine);
+    expect(addedMark("deploy to «MY HOST» now", "deploy to acme.internal", shown)).toBe(
+      "«MY HOST»",
+    );
+    expect(addedMark("« bonjour » et «le Fram»", "bonjour", shown)).toBeUndefined();
+  });
+
+  test("a mark of Home's is one also where the item holds the same word itself", () => {
+    for (const stored of [
+      "«ACME_HOST» is acme.internal",
+      // What is hidden holds the word, so Home shows it no more often than it is stored.
+      `{"password": "«ACME_HOST»", "host": "acme.internal"}`,
+      "https://u:«ACME_HOST»@x.example, then acme.internal",
+      "«acme.internal»",
+    ]) {
+      const shown = shownTexts([stored], scrubHost);
+      expect([stored, shown.hides, [...shown.names]]).toEqual([stored, true, ["«ACME_HOST»"]]);
+      for (const view of servedText(stored, scrubHost)) {
+        expect(addedMark(`${view} «ACME_HOST»`, stored, shown)).toBeDefined();
+      }
+    }
+    expect(shownTexts(["le «Fram»", "plain"], scrubHost)).toEqual({
+      hides: false,
+      names: new Set(),
+    });
+  });
+});
 
 /** Every string of `incoming` as the walk places it over `stored`. */
 function placed(stored: string, incoming: string): PlacedString[] {

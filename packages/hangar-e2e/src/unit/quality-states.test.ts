@@ -17,7 +17,9 @@ import {
   touredScreens,
 } from "../journeys/a11y-states";
 import { axeStates, sweptStates } from "../journeys/axe-states.journey";
+import { knowledgeStates } from "../journeys/knowledge-states";
 import type { InspectSeed } from "../seed/inspect";
+import type { KnowledgeSeed } from "../seed/knowledge";
 
 const EVAL_RUN = "run_01KXQ0000000000000000000AB";
 /** What the other rows fill their routes from; `screenStates` only fills routes. */
@@ -146,5 +148,40 @@ describe("the toured screens", () => {
 
   test("a harness with no eval run is refused, never toured without its proof", () => {
     expect(() => touredScreens({ harness: base, planted })).toThrow("eval run");
+  });
+});
+
+describe("the Knowledge rows of the states sweep", () => {
+  const knowledge = {
+    fact: "facts~bot~-~mem_0123456789abcdef",
+    article: "wiki~bot~-~billing-faq",
+    factText: "A fact",
+  } as unknown as KnowledgeSeed;
+
+  test("each view of an item, each change before it is made, and each list with nothing in it", () => {
+    const states = knowledgeStates({ ...base, knowledge });
+    expect(states.map((s) => s.state)).toEqual([
+      "what an item says",
+      "why it believes it",
+      "where it was used",
+      "an article's history",
+      "technical",
+      "a correction with its reason missing",
+      "what a clear would move",
+      "a dry run of a deletion",
+      "filtered to nothing",
+      "results",
+      "no result",
+      "what each key reaches",
+    ]);
+    const swept = new Set(sweptStates({ ...harness, knowledge }).map((s) => s.state));
+    for (const { state } of states) expect([state, swept.has(state)]).toEqual([state, true]);
+    // The sweep itself refuses a fleet without them, so no row can go missing unseen.
+    expect(knowledgeStates(base)).toEqual([]);
+    const source = readFileSync(
+      join(import.meta.dir, "..", "journeys", "axe-states.journey.ts"),
+      "utf8",
+    );
+    expect(source).toContain("if (world.harness.knowledge === undefined) throw");
   });
 });

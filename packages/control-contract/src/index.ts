@@ -604,9 +604,12 @@ export {
 } from "./areas/creation.js";
 export {
   KNOWLEDGE_BODY_MAX,
+  KNOWLEDGE_DECISIONS_MAX,
   KNOWLEDGE_MODULE,
   KNOWLEDGE_TEXT_MAX,
   KNOWLEDGE_TIERS,
+  KNOWLEDGE_USED,
+  KNOWLEDGE_USES_MAX,
   type KnowledgeArchiveRequest,
   type KnowledgeBackendView,
   type KnowledgeChanged,
@@ -621,6 +624,7 @@ export {
   type KnowledgeItemDetail,
   type KnowledgeItemList,
   type KnowledgeItemUsage,
+  type KnowledgeItemUse,
   type KnowledgeItemsQuery,
   type KnowledgeMarkRequest,
   type KnowledgeNote,
@@ -635,6 +639,7 @@ export {
   type KnowledgeThredzSaveRequest,
   type KnowledgeThredzStatus,
   type KnowledgeTier,
+  type KnowledgeUsed,
   type KnowledgeWhy,
   type KnowledgeWorkingClearRequest,
   type KnowledgeWorkingPlan,

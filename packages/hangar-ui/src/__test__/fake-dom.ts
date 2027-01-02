@@ -127,14 +127,26 @@ export class FakeNode {
   querySelectorAll(tagName: string): readonly FakeNode[] {
     return under(this).filter((n) => n.tagName === tagName.toUpperCase());
   }
-  /** The first node of a `.class` under it, or for any other selector the first field: what a dialog looks for. */
-  querySelector(selector = ""): FakeNode | null {
+  /**
+   * The first field under it, which is all a dialog looks for; or the first node a selector
+   * names by its tag alone, by one `.class` or by one `data-` value.
+   */
+  querySelector(selector = "input"): FakeNode | null {
+    const named = /^\[data-([a-z]+)="(.*)"\]$/.exec(selector);
+    if (named !== null) {
+      return under(this).find((n) => n.dataset[named[1] as string] === named[2]) ?? null;
+    }
     const name = /^\.([\w-]+)$/.exec(selector)?.[1];
-    const wanted = (n: FakeNode): boolean =>
-      name !== undefined
-        ? n.className.split(" ").includes(name)
-        : ["input", "select", "textarea"].includes(n.tag);
-    return under(this).find(wanted) ?? null;
+    if (name !== undefined) {
+      return under(this).find((n) => n.className.split(" ").includes(name)) ?? null;
+    }
+    if (/^(?:a|button|h[1-6]|tbody|form)$/.test(selector)) {
+      return under(this).find((n) => n.tag === selector) ?? null;
+    }
+    return under(this).find((n) => ["input", "select", "textarea"].includes(n.tag)) ?? null;
+  }
+  before(...nodes: FakeNode[]): void {
+    for (const node of nodes) this.parentNode?.insertBefore(node, this);
   }
   focus(): void {
     if (this.isConnected) fakeDocument.activeElement = this;

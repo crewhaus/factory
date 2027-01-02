@@ -26,6 +26,7 @@ import { createWikiStore } from "@crewhaus/wiki-store";
 import { loadConsoleGrammar } from "../console-routes";
 import { sandboxEnv } from "../system";
 import { type InspectSeed, seedInspect } from "./inspect";
+import { type KnowledgeSeed, seedKnowledge } from "./knowledge";
 import { seedProject } from "./project";
 
 /**
@@ -74,6 +75,13 @@ export type SeedFleetOptions = {
    * check. Off by default, so every other journey's fleet is unchanged.
    */
   readonly inspect?: boolean;
+  /**
+   * Plant what the Knowledge pages show (`./knowledge.ts`): facts, one of them corrected and
+   * one personal, an article with three versions, a plan, and which runs used them. Written by
+   * the stores themselves, which make their own ids, so it is not the same bytes twice. Off by
+   * default, so every other journey's fleet is unchanged.
+   */
+  readonly knowledge?: boolean;
 };
 
 /** The spending period the `budget: "exhausted"` seed declares, as spec YAML. */
@@ -139,6 +147,8 @@ export type SeededHarness = {
   readonly inspectRunId?: string;
   /** Every run the inspect seed planted; absent without it. */
   readonly inspect?: InspectSeed;
+  /** What the knowledge seed planted; absent without it. */
+  readonly knowledge?: KnowledgeSeed;
 };
 
 const DAY_MS = 86_400_000;
@@ -441,6 +451,16 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
         ? await seedInspect(harnessDir, { seed: opts.seed, target, specName, now: opts.now })
         : undefined;
 
+    const knowledge =
+      opts.knowledge === true
+        ? await seedKnowledge(harnessDir, {
+            specName,
+            session: sessionId,
+            run: inspect?.main,
+            now: opts.now,
+          })
+        : undefined;
+
     // Two proposals with their case, in every harness, so the Work view always has a row
     // that links to an item page, and the item page has another item to move it above.
     // The second's title is as long as a title may be and carries an unbroken URL, so the
@@ -514,6 +534,7 @@ export async function seedFleet(dir: string, opts: SeedFleetOptions): Promise<Fl
       workItem,
       ...project,
       ...(inspect !== undefined ? { inspectRunId: inspect.main, inspect } : {}),
+      ...(knowledge !== undefined ? { knowledge } : {}),
     });
   }
 

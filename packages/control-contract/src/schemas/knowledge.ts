@@ -7,6 +7,7 @@ import {
   KNOWLEDGE_BODY_MAX,
   KNOWLEDGE_TEXT_MAX,
   KNOWLEDGE_TIERS,
+  KNOWLEDGE_USED,
   SEARCH_QUERY_MAX,
   THREDZ_OBJECTS,
   TRASH_STAMP_RE,
@@ -126,7 +127,12 @@ export const knowledgeItem = z
     tags: z.array(z.string()),
     category: z.literal("person").optional(),
     usage: z
-      .object({ runs: count, lastUsedAt: z.string().optional(), recorded: z.boolean() })
+      .object({
+        runs: count,
+        lastUsedAt: z.string().optional(),
+        recorded: z.boolean(),
+        older: count.optional(),
+      })
       .passthrough()
       .optional(),
     freshness: z.object({ asOf: z.string(), stale: z.boolean() }).passthrough(),
@@ -193,6 +199,7 @@ export const knowledgeItemsQuery = z
     scope: z.enum(["spec", "session", "tenant", "shared"]).optional(),
     backend: backend.optional(),
     tag: tag.optional(),
+    used: oneOf(KNOWLEDGE_USED).optional(),
     limit: z.coerce.number().int().min(1).max(PAGE_LIMIT_MAX).optional(),
     cursor: cursorString.optional(),
   })
@@ -247,6 +254,24 @@ export const knowledgeItemUsage = z
     recorded: z.boolean(),
     runs: z.array(z.string()),
     lastUsedAt: z.string().optional(),
+    uses: z
+      .array(
+        z
+          .object({
+            run: z.string(),
+            at: z.string(),
+            via: z.enum(["recall", "tool", "tail", "retrieve"]),
+            status: z.enum(["included", "warned", "redacted", "split-redacted"]),
+            version: versionOf.optional(),
+          })
+          .passthrough(),
+      )
+      .optional(),
+    older: z.array(z.string()).optional(),
+    decisions: z
+      .array(z.object({ decision: z.string(), run: z.string(), at: z.string() }).passthrough())
+      .optional(),
+    truncated: z.boolean().optional(),
     hidden: z.array(z.string()).optional(),
     note: z.string().optional(),
   })

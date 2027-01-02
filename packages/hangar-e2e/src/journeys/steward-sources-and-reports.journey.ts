@@ -15,11 +15,9 @@ import {
 } from "@crewhaus/control-records";
 import { createProjectTools, isoWeekOf } from "@crewhaus/tool-project";
 import type { Page } from "playwright";
-import { runAxe } from "../a11y/axe";
-import { reflowFinding } from "../a11y/reflow";
 import { routeFor } from "../console-routes";
 import { settle } from "../settle";
-import { waitFor } from "./a11y-states";
+import { accessible, waitFor } from "./a11y-states";
 import { tabTo } from "./inspect-shared";
 import type { Journey } from "./journey";
 import { STEWARD_REPO, steward } from "./steward";
@@ -66,18 +64,6 @@ async function bind(hangarRoot: string, dir: string): Promise<void> {
     { expectedRev: cleared.file.rev },
   );
   if (!bound.ok) throw new Error(`the binding: ${bound.reason}`);
-}
-
-/** Axe, then the reflow at 320 px; the width is put back. */
-async function accessible(page: Page, where: string, out: string[]): Promise<void> {
-  const answer = await runAxe(page);
-  const found = Object.entries(answer.violations).filter(([, n]) => n > 0);
-  if (answer.passes === 0) out.push(`axe did not run on ${where}`);
-  if (found.length > 0) out.push(`axe, ${where}: ${JSON.stringify(found)}`);
-  const viewport = page.viewportSize();
-  const reflow = await reflowFinding(page);
-  if (reflow !== undefined) out.push(`reflow, ${where}: ${reflow.detail}`);
-  if (viewport !== null) await page.setViewportSize(viewport);
 }
 
 /** Check the repository again from outside the page's own controls, as another window would. */

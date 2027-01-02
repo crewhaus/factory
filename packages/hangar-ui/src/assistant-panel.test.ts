@@ -1310,6 +1310,32 @@ describe("the panel", () => {
     }
   });
 
+  test("opened while Home does not say who is here, it stays, and is for who it says later", async () => {
+    keepTranscript({
+      principal: ANA,
+      ref: RUN,
+      conversation: null,
+      turns: [{ question: "Mine?" }],
+    });
+    person = null;
+    await panel([], { question: "pause" });
+    expect(tagged(body, "aside")).toHaveLength(1);
+    expect(body.textContent).not.toContain("Mine?");
+    // Asked again meanwhile, with other words: they wait too.
+    openAssistant({ ref: RUN, question: "why is it slow" });
+    const before = FakeNode.focused;
+    keepAssistantFor(ANA);
+    await settle();
+    expect(tagged(body, "aside")).toHaveLength(1);
+    expect(body.textContent).toContain("Mine?");
+    // The words it was opened with are in the field, and nobody was moved to it.
+    expect(tagged(body, "textarea")[0]?.value).toBe("why is it slow");
+    expect(FakeNode.focused).toBe(before);
+    keepAssistantFor(BEN);
+    expect(tagged(body, "aside")).toEqual([]);
+    person = ANA;
+  });
+
   test("Home does not say who is signed in: nothing kept is shown, and nothing is asked", async () => {
     keepTranscript({
       principal: ANA,

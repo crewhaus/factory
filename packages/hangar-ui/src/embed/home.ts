@@ -30,6 +30,7 @@ import markdownJs from "../../assets/js/markdown.js" with { type: "text" };
 import navigationJs from "../../assets/js/navigation.js" with { type: "text" };
 import notifyJs from "../../assets/js/notify.js" with { type: "text" };
 import omniboxJs from "../../assets/js/omnibox.js" with { type: "text" };
+import personWatchJs from "../../assets/js/person-watch.js" with { type: "text" };
 import prefsJs from "../../assets/js/prefs.js" with { type: "text" };
 import routerJs from "../../assets/js/router.js" with { type: "text" };
 import routesJs from "../../assets/js/routes.js" with { type: "text" };
@@ -61,6 +62,7 @@ import emptyUiJs from "../../assets/js/ui/empty.js" with { type: "text" };
 import keyedUiJs from "../../assets/js/ui/keyed.js" with { type: "text" };
 import listboxUiJs from "../../assets/js/ui/listbox.js" with { type: "text" };
 import liveUiJs from "../../assets/js/ui/live.js" with { type: "text" };
+import marksUiJs from "../../assets/js/ui/marks.js" with { type: "text" };
 import panelsUiJs from "../../assets/js/ui/panels.js" with { type: "text" };
 import schemaFormUiJs from "../../assets/js/ui/schema-form.js" with { type: "text" };
 import sideUiJs from "../../assets/js/ui/side.js" with { type: "text" };
@@ -96,7 +98,6 @@ import jobsViewJs from "../../assets/js/views/jobs.js" with { type: "text" };
 import libraryGroupViewJs from "../../assets/js/views/library-group.js" with { type: "text" };
 import libraryViewJs from "../../assets/js/views/library.js" with { type: "text" };
 import memoryFabricViewJs from "../../assets/js/views/memory-fabric.js" with { type: "text" };
-import memoryViewJs from "../../assets/js/views/memory.js" with { type: "text" };
 import modelsViewJs from "../../assets/js/views/models.js" with { type: "text" };
 import needsYouViewJs from "../../assets/js/views/needs-you.js" with { type: "text" };
 import onboardingViewJs from "../../assets/js/views/onboarding.js" with { type: "text" };
@@ -149,6 +150,7 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/navigation.js": asset(navigationJs, "navigation.js"),
   "/assets/js/notify.js": asset(notifyJs, "notify.js"),
   "/assets/js/omnibox.js": asset(omniboxJs, "omnibox.js"),
+  "/assets/js/person-watch.js": asset(personWatchJs, "person-watch.js"),
   "/assets/js/prefs.js": asset(prefsJs, "prefs.js"),
   "/assets/js/router.js": asset(routerJs, "router.js"),
   "/assets/js/routes.js": asset(routesJs, "routes.js"),
@@ -174,6 +176,7 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/ui/keyed.js": asset(keyedUiJs, "keyed.js"),
   "/assets/js/ui/listbox.js": asset(listboxUiJs, "listbox.js"),
   "/assets/js/ui/live.js": asset(liveUiJs, "live.js"),
+  "/assets/js/ui/marks.js": asset(marksUiJs, "marks.js"),
   "/assets/js/ui/panels.js": asset(panelsUiJs, "panels.js"),
   "/assets/js/ui/schema-form.js": asset(schemaFormUiJs, "schema-form.js"),
   "/assets/js/ui/side.js": asset(sideUiJs, "side.js"),
@@ -209,7 +212,6 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/views/jobs.js": asset(jobsViewJs, "jobs.js"),
   "/assets/js/views/library.js": asset(libraryViewJs, "library.js"),
   "/assets/js/views/memory-fabric.js": asset(memoryFabricViewJs, "memory-fabric.js"),
-  "/assets/js/views/memory.js": asset(memoryViewJs, "memory.js"),
   "/assets/js/views/models.js": asset(modelsViewJs, "models.js"),
   "/assets/js/views/needs-you.js": asset(needsYouViewJs, "needs-you.js"),
   "/assets/js/views/onboarding.js": asset(onboardingViewJs, "onboarding.js"),

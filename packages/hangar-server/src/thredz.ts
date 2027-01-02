@@ -105,7 +105,9 @@ import { type DirIdentity, openForReadSync } from "@crewhaus/tool-safety/fs";
 import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
-import { MASK_MARK, countMaskMarks, maskText } from "./mask";
+import { maskText } from "./mask";
+import { addedMark, shownTexts } from "./masked-values";
+import { safeSpawnEnvScrubber } from "./runs";
 import { resolveInside } from "./safety";
 import { hasIndentedKey, keyValueParts, keyedScalar } from "./spec-lines";
 import { SPEC_FILE_MAX_BYTES, readSpecFile } from "./spec-read";
@@ -1540,9 +1542,9 @@ function namingCommand(message: string): string {
  *      concurrent edit, and `@crewhaus/wiki-store` refuses the identical
  *      write — the two backends must not disagree about a lost update. It
  *      stays optional on the CREATE branch, where there is nothing to lose.
- *   3. A BODY THAT NEWLY CARRIES THE MASK MARK IS REFUSED. Every article is
- *      served masked; writing that view back persists `***` over whatever it
- *      hid. The console guards its editor, but the guard has to hold for a
+ *   3. A TEXT THAT NEWLY CARRIES A MASK MARK IS REFUSED, in any field. Every
+ *      article is served masked; writing that view back persists the mark over
+ *      whatever it hid. The console guards its editor, but the guard has to hold for a
  *      direct API call too.
  */
 export const thredzWikiWrite: M3Handler = async (ctx) => {
@@ -1581,7 +1583,7 @@ export const thredzWikiWrite: M3Handler = async (ctx) => {
   // The projection carries `body` because the write path needs the STORED
   // text to tell an edit apart from a masked view being written back.
   const existing = await callThredz(r.session, "GET", `/wiki/articles/${encoded}`, {
-    query: { fields: "id,slug,version,title,status,body" },
+    query: { fields: "id,slug,version,title,status,body,summary,category,tags" },
   });
   if (existing.ok) {
     const doc = asRecord(existing.data);
@@ -1630,30 +1632,43 @@ export const thredzWikiWrite: M3Handler = async (ctx) => {
         { slug, wrote: false, stale: true, currentVersion, expectedVersion },
       );
     }
-    // `maskArticle` masks the title as well as the body, so both round-trip
-    // through a console editor and both are checked. A field carrying more
-    // mask marks than the stored one is that masked VIEW coming back:
-    // writing it replaces a real span with `***`, which the manager cannot
-    // un-mask. With no stored text to compare against the guard fails
-    // CLOSED — a mask mark it cannot account for is refused, not written.
-    const storedBody = typeof current["body"] === "string" ? current["body"] : null;
-    const storedTitle = typeof current["title"] === "string" ? current["title"] : null;
-    const maskedField =
-      countMaskMarks(bodyText) > countMaskMarks(storedBody ?? "")
-        ? "body"
-        : explicitTitle !== null &&
-            countMaskMarks(explicitTitle) > countMaskMarks(storedTitle ?? "")
-          ? "title"
+    // Every text of an article is served masked, so each one that is sent is
+    // checked. A field carrying a mark the stored one does not is that masked
+    // VIEW coming back: writing it replaces a real span with the mark, which
+    // the manager cannot un-mask. With no stored text to compare against the
+    // guard fails CLOSED — a mark it cannot account for is refused, not written.
+    const textIn = (value: unknown): string | null =>
+      typeof value === "string"
+        ? value
+        : Array.isArray(value)
+          ? value.filter((each) => typeof each === "string").join(" ")
           : null;
-    if (maskedField !== null) {
-      const blind = maskedField === "body" ? storedBody === null : storedTitle === null;
+    const guarded = ["body", "title", "summary", "category", "tags"] as const;
+    const scrub =
+      ctx.harnessDir === null ? undefined : safeSpawnEnvScrubber(ctx.harnessDir, ctx.env);
+    const made = shownTexts(
+      guarded.map((name) => textIn(current[name]) ?? ""),
+      scrub,
+    );
+    const found = guarded
+      .map((name) => {
+        const stored = textIn(current[name]);
+        // Every article has these two; any other that is not there was never written.
+        const blind = stored === null && (name === "body" || name === "title");
+        const sent = textIn(fields[name]) ?? "";
+        const mark = addedMark(sent, stored ?? "", blind ? undefined : made);
+        return { maskedField: name, blind, mark };
+      })
+      .find((each) => each.mark !== undefined);
+    if (found !== undefined) {
+      const { maskedField, blind, mark } = found;
       return envelope(
         ctx,
         {
           present: false,
           note: blind
-            ? `this ${maskedField} carries a masked credential-shaped span ("${MASK_MARK}") and the workspace returned no stored text to compare it against — saving it could persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`
-            : `this ${maskedField} carries a masked credential-shaped span ("${MASK_MARK}") that the stored article does not — saving it would persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`,
+            ? `this ${maskedField} carries a masked span ("${mark}") and the workspace returned no stored text to compare it against — saving it could persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`
+            : `this ${maskedField} carries a masked span ("${mark}") that the stored article does not — saving it would persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`,
           verb: null,
           ok: false,
           resolution: r,
