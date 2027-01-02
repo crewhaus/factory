@@ -292,10 +292,18 @@ export type KnowledgeErasePlanRequest = {
   readonly includeSources?: boolean;
 };
 
+/** What an erasure leaves, by code. */
+export type KnowledgeEraseResidue = {
+  readonly code: string;
+  readonly until?: string;
+  /** The articles, by slug, with a version that doesn't say which conversation wrote it. */
+  readonly articles?: readonly string[];
+};
+
 /** What an erasure would remove and what would stay. No text, no folder. */
 export type KnowledgeErasePlan = {
   readonly targets: readonly { readonly store: string; readonly count: number }[];
-  readonly residue: readonly { readonly code: string; readonly until?: string }[];
+  readonly residue: readonly KnowledgeEraseResidue[];
   readonly refusals: readonly { readonly item: string; readonly reason: string }[];
   /** Send it back with the erasure: a change since then refuses it. */
   readonly digest: string;
@@ -318,6 +326,8 @@ export type KnowledgeChanged = {
   readonly stamp?: string;
   /** What an erasure removed, by store. */
   readonly removed?: Readonly<Record<string, number>>;
+  /** What an erasure left, as its dry run says it. The receipt names no article. */
+  readonly residue?: readonly KnowledgeEraseResidue[];
 };
 
 // ---------------------------------------------------------------------------

@@ -815,6 +815,35 @@ describe("erasing personal data", () => {
   });
 });
 
+test("an erasure names the articles nobody can say the writer of, and its receipt does not", async () => {
+  const own = await home.harness("erase-unnamed");
+  const store = memory(own, "erase-unnamed");
+  const { id } = await store.remember("Robin likes tea", [], {
+    provenance: { sessionId: "sess_00000000000000c1" },
+  });
+  expect((await ensureDigestKey(own.dir)).state).toBe("present");
+  await store.annotate(id, { category: "person" });
+  const articles = wiki(own, "erase-unnamed");
+  await articles.write({ slug: "regulars", title: "Regulars", body: "We have some." });
+  const file = join(articles.path(), "articles", "regulars.md");
+  const text = readFileSync(file, "utf8");
+  writeFileSync(file, text.replace(/^---\n/, "---\ncreatedBy:\n"));
+  const body = { items: [await handleIn(own)], includeSources: true };
+  const plan = await home.call("POST", `${K(own)}/erase/plan`, { body });
+  const line = { code: "unnamed-writers", articles: ["regulars"] };
+  expect(plan.body["residue"]).toContainEqual(line);
+  const { digest } = plan.body;
+  const res = await send(`${K(own)}/erase`, { ...body, digest, confirmName: "erase-unnamed" });
+  expect([res.status, receiptOf(res).state]).toEqual([200, "succeeded"]);
+  expect(res.body["residue"]).toContainEqual(line);
+  const schema = (SCHEMAS as unknown as Record<string, Schema>)["knowledgeChanged"] as Schema;
+  expect(schema.safeParse(res.body).success).toBe(true);
+  expect(JSON.stringify(receiptOf(res))).not.toContain("regulars");
+  const kept = [join(own.dir, ".crewhaus", "run"), home.t.hangarRoot].map((each) => treeOf(each));
+  expect(JSON.stringify(kept)).toContain("unnamed-writers");
+  expect(JSON.stringify(kept)).not.toContain('"articles":["regulars"]');
+}, 20_000);
+
 describe("an erasure that can't look everywhere", () => {
   const CANARY = ["CANARY", "linkedname", "7721"].join("");
   const STAMP = "2026-11-01T00-00-00";
@@ -1269,6 +1298,31 @@ describe("what was written in a conversation that used a person's profile", () =
     await write("We open at ten.", 3, EVICTED);
     const back = await send(itemPath(h, ID, "rollback"), { toVersion: 2, expectVersion: 3 });
     expect([back.status, back.body["version"]]).toEqual([200, 4]);
+  }, 30_000);
+
+  test("nor is one that says a conversation wrote it and not which", async () => {
+    for (const [i, writer] of ["createdBy:\n  sessionId: 7", "createdBy:"].entries()) {
+      const { h, offered, back, files } = await versions(`lost-writer-${i}`);
+      const file = join(wiki(h, `lost-writer-${i}`).path(), "versions", "hours", "1.md");
+      const text = readFileSync(file, "utf8");
+      writeFileSync(file, text.replace(/createdBy:\n {2}sessionId: .*/, writer));
+      expect(readFileSync(file, "utf8")).not.toBe(text);
+      expect(await offered()).toBe(true);
+      await touch(h.dir, SESSION);
+      const before = files();
+      expect(await offered()).toBe(false);
+      const refused = await back();
+      expect([refused.status, errorOf(refused)["reason"]]).toEqual([409, "version_unknown"]);
+      expect(files()).toEqual(before);
+    }
+    // On a harness where no conversation used a profile it is an older version like any other.
+    const { h, back } = await versions("lost-writer-plain");
+    const file = join(wiki(h, "lost-writer-plain").path(), "versions", "hours", "1.md");
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace(/createdBy:\n {2}sessionId: .*/, "createdBy:"),
+    );
+    expect((await back()).status).toBe(200);
   }, 30_000);
 
   /** Two versions of one article, the first written in a sub-agent's conversation. */

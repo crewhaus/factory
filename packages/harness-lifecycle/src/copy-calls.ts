@@ -12,6 +12,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type TouchedAnswer,
+  argvWithoutWords,
   mayHaveLostRecords,
   sessionFoldersWithin,
 } from "@crewhaus/control-records";
@@ -30,11 +31,14 @@ type Row = Readonly<Record<string, unknown>>;
 
 /** What {@link callsLeftOut} would do to a state directory. */
 export type CallsLeftOut = {
-  /** The files that change, each with what is left of it; `undefined` for one that goes. */
+  /**
+   * The files that change, each with what is left of it, a byte a character; `undefined` for
+   * one that goes.
+   */
   readonly edits: readonly { readonly rel: string; readonly text: string | undefined }[];
   /** Standing rules, and requests for one, that the copy held in any of those places. */
   readonly rules: number;
-  /** Questions that a start was given. */
+  /** Starts that lost words of their command: a question they were given, say. */
   readonly questions: number;
   /** Drafts of the spec that a run left: none says which conversation it was. */
   readonly drafts: number;
@@ -57,9 +61,12 @@ function textOf(stateDir: string, rel: string): string | null | undefined {
   }
 }
 
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** The object in a text of bytes ({@link textOf}); `undefined` when it holds none, or no UTF-8. */
 function rowIn(text: string): Row | undefined {
   try {
-    const value: unknown = JSON.parse(text);
+    const value: unknown = JSON.parse(UTF8.decode(Buffer.from(text, "latin1")));
     const isRow = typeof value === "object" && value !== null && !Array.isArray(value);
     return isRow ? (value as Row) : undefined;
   } catch {
@@ -67,12 +74,18 @@ function rowIn(text: string): Row | undefined {
   }
 }
 
+/** An object as text, a byte a character, as {@link textOf} reads what was there. */
+const textIn = (value: unknown, indent?: number): string =>
+  `${Buffer.from(JSON.stringify(value, null, indent)).toString("latin1")}\n`;
+
 /** The lines of a record file, each with its end and its row; `undefined` for one with none. */
 function linesOf(
   text: string,
 ): readonly { readonly line: string; readonly row: Row | undefined }[] {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  return lines.filter((line) => line.trim() !== "").map((line) => ({ line, row: rowIn(line) }));
+  return lines
+    .filter((line) => /[^ \t\r\n]/.test(line))
+    .map((line) => ({ line, row: rowIn(line) }));
 }
 
 const word = (value: unknown): string | undefined =>
@@ -271,7 +284,7 @@ export function callsLeftOut(
     });
     if (kept.length === allowed.length) continue;
     const next = { ...root, permissions: { ...permissions, rules: kept } };
-    const left = `${JSON.stringify(next, null, 2)}\n`;
+    const left = textIn(next, 2);
     if (isTold) edits.push({ rel, text: left });
     else {
       lose(rel, left);
@@ -304,11 +317,10 @@ export function callsLeftOut(
   };
 }
 
-const QUESTION_FLAG = "--prompt";
-
 /**
- * The record of what was started without the question of each start whose conversation goes.
- * The rows of one start say together which conversation it was.
+ * The record of what was started, without what a person wrote in the command of each start whose
+ * conversation goes ({@link argvWithoutWords}). The rows of one start say together which
+ * conversation it was. A line that can't be read goes: nobody can say what it lacks, or holds.
  */
 function startsWithout(
   text: string | null | undefined,
@@ -326,20 +338,16 @@ function startsWithout(
   let questions = 0;
   let isDamaged = false;
   const left = lines.map(({ line, row }) => {
-    // One that can't be read is kept when it has no question in it.
     if (row === undefined) {
-      const mayAsk = line.includes(QUESTION_FLAG);
-      isDamaged ||= mayAsk;
-      return mayAsk ? "" : line;
+      isDamaged = true;
+      return "";
     }
     const argv = row["argv"];
-    const at = Array.isArray(argv) ? argv.indexOf(QUESTION_FLAG) : -1;
-    if (at === -1 || !goes(sessions.get(word(row["runId"])))) return line;
+    if (argv === undefined || !goes(sessions.get(word(row["runId"])))) return line;
+    const rest = argvWithoutWords(argv);
+    if (rest === argv) return line;
     questions += 1;
-    const rest = (argv as readonly unknown[]).filter(
-      (_, index) => index !== at && index !== at + 1,
-    );
-    return `${JSON.stringify({ ...row, argv: rest })}\n`;
+    return textIn({ ...row, argv: rest });
   });
   return { text: left.join(""), questions, isDamaged };
 }

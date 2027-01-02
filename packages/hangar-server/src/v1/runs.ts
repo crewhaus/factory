@@ -69,21 +69,23 @@ import {
   ownOf,
   planRerun,
   planRetry,
-  readModel,
   runAdapterFor,
-  runLineageOf,
   runRefOf,
   wholeRunPage,
 } from "@crewhaus/control-service";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { RUN_LEDGER_NAME, readPrunedRuns, runEventsPath } from "@crewhaus/harness-supervisor";
 import { readHarnessEnvFiles } from "../env-file";
-import { holdsPeople, touchedKept, touchedOf } from "../sessions";
+import { marksFrom } from "../people-marks";
+import { touchedOf } from "../sessions";
 import type { V1Context, V1Handler } from "./context";
 import { V1Error } from "./errors";
 import { emptyOf, nextCursor, pagingOf, snapshotCursor } from "./lists";
 import { entryOf, harnessOf, liveDirOf, liveDirOr409 } from "./resolve";
+import { lineageOfRead, runsReadOf } from "./runs-read";
 import { type Submitted, acceptedAnswer, replayedCommand, submitCommand } from "./submit";
+
+export { lineageOfRead, runsReadOf };
 
 const TERMINAL = new Set(["interrupted", "succeeded", "failed", "cancelled"]);
 
@@ -260,24 +262,6 @@ export function rowsIn(dir: string, runId: string): LedgerRecord[] {
   return rowsWindow(dir, runId).rows;
 }
 
-/** What one read of a harness's runs model says of its runs' marks ({@link runLineageOf}). */
-export function lineageOfRead(dir: string, read: ModelRead<RunsState> | undefined): RunLineage {
-  return runLineageOf(read, { peopleHeld: holdsPeople(dir) });
-}
-
-/** A harness's runs read model as of now; `undefined` when it cannot be read. */
-export function runsReadOf(
-  deps: Pick<V1Context["deps"], "hangarRoot" | "now">,
-  hrn: string,
-  dir: string,
-): ModelRead<RunsState> | undefined {
-  try {
-    return readModel<RunsState>(deps.hangarRoot, hrn, dir, RUNS_PROJECTION, deps.now());
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The classes a harness's runs read model vouches for, read once: a run's, its lineage
  * followed, or `undefined` when the model cannot say (read as `people` by every caller).
@@ -307,28 +291,38 @@ function lineageOfFound(ctx: V1Context, found: Pick<RunFound, "entry" | "dir">):
 
 /**
  * Whether what a found run wrote is kept from this caller: it reads `people` and the people
- * domain does not release it, or it, or a conversation its rows name, used private profile
- * notes (`../sessions` `touchedKept`).
+ * domain does not release it, or it, or a conversation its rows name, is kept as the people
+ * check decides it (`../people-marks`), by all that says who ran in that conversation and what
+ * started it. The rows found may be newer than the runs model, so the conversations they name
+ * are asked about by themselves. `read` is the read of that model the caller goes by, when it
+ * made one: `runs` is absent when the model could not be read.
  */
 export function peopleWithheld(
   ctx: V1Context,
   found: RunFound,
   runId: string,
-  lineage: RunLineage = lineageOfFound(ctx, found),
+  read: { readonly runs?: ModelRead<RunsState> | undefined } = {
+    runs: runsReadOf(ctx.deps, found.entry.id, found.dir),
+  },
 ): boolean {
+  const lineage = lineageOfRead(found.dir, read.runs);
   if (
     runMarkOf(found, runId, lineage) === "people" &&
     !peopleReleasedFor(ctx, found.entry.id, lineage)(runId)
   ) {
     return true;
   }
-  const touched = touchedOf(ctx.access, found.dir);
-  const caller = { access: ctx.access, harness: found.entry.id };
-  if (touchedKept(touched, { run: runId }, caller) !== undefined) return true;
-  const named = found.rows.flatMap(({ session }) => (typeof session === "string" ? [session] : []));
+  const marks = marksFrom(read.runs, ctx.deps, ctx.access, found.entry.id, found.dir);
+  if (marks.ranFor(runId, new Map()) !== undefined) return true;
+  const named = new Set(
+    found.rows.flatMap(({ session }) => (typeof session === "string" ? [session] : [])),
+  );
   // A run that names no conversation may be of one that can't be placed.
-  if (named.length === 0 && touched.untold.size > 0) return true;
-  return named.some((session) => touchedKept(touched, { session }, caller) !== undefined);
+  if (named.size === 0) return touchedOf(ctx.access, found.dir).untold.size > 0;
+  return [...named].some(
+    (session) =>
+      marks.session(session, false) !== undefined || marks.listRow(session, false) !== undefined,
+  );
 }
 
 /** The refusal for a run whose records name a person's, to a caller they are not released to. */
@@ -833,8 +827,7 @@ function createInputOf(
   // read of the runs model decides that, and what the new run is marked with.
   const source = findRun(ctx.deps, from, entry.id);
   const runs = runsReadOf(ctx.deps, entry.id, dir);
-  const lineage = lineageOfRead(dir, runs);
-  if (source !== undefined && peopleWithheld(ctx, source, from, lineage)) throw peopleRefused();
+  if (source !== undefined && peopleWithheld(ctx, source, from, { runs })) throw peopleRefused();
   const rerun = planRerun(dir, from, {
     mode: "create-from",
     harness: entry.id,
@@ -847,7 +840,7 @@ function createInputOf(
   // Decided again from the rows the plan read, which reach further back: nothing is
   // written yet.
   const planned = { entry, dir, rows: rerun.rows, whole: rerun.whole };
-  if (source === undefined && peopleWithheld(ctx, planned, from, lineage)) throw peopleRefused();
+  if (source === undefined && peopleWithheld(ctx, planned, from, { runs })) throw peopleRefused();
   return {
     input: rerun.input,
     attemptOf: from,
@@ -1060,7 +1053,7 @@ export const retryHandler: V1Handler = async (ctx) => {
   // A run that read a person's records is retried only by whom it is released to. The plan
   // marks the new run from the same read.
   const runs = runsReadOf(ctx.deps, found.entry.id, dir);
-  if (peopleWithheld(ctx, found, found.runId, lineageOfRead(dir, runs))) throw peopleRefused();
+  if (peopleWithheld(ctx, found, found.runId, { runs })) throw peopleRefused();
   const expect = typeof ctx.body["expect"] === "string" ? ctx.body["expect"] : undefined;
   const runId = mintRunId();
   const plan = await planRetry({

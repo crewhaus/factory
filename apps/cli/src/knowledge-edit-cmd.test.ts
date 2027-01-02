@@ -296,6 +296,35 @@ describe("wiki write, archive and rollback", () => {
     expect((await wiki().get("faq"))?.body).toBe("We open at nine");
   });
 
+  test("nor is a version that says a conversation wrote it and not which, where one used a profile", async () => {
+    const [noted, plain] = ["sess_00000000000000a1", "sess_00000000000000a2"];
+    for (const [n, body] of ["Sam opens at eight", "We open at nine"].entries()) {
+      await wiki().write({
+        slug: "faq",
+        title: "FAQ",
+        body,
+        createdBy: { sessionId: plain },
+        ...(n > 0 ? { expectedVersion: n } : {}),
+      });
+    }
+    const file = join(wiki().path(), "versions", "faq", "1.md");
+    const text = readFileSync(file, "utf8");
+    const back = (expected: number) =>
+      runWikiRollback(
+        wikiArgs(["rollback", "faq", "--to", "1", "--expect", String(expected)]),
+        io(),
+      );
+    writeFileSync(file, text.replace(/createdBy:\n {2}sessionId: .*/, "createdBy:"));
+    expect(readFileSync(file, "utf8")).not.toBe(text);
+    expect(await back(2)).toBe(0);
+    const use = { at: NOW.toISOString(), session: noted, grant: mintId("pgr"), rev: 1 };
+    const why = { slot: "asker", purpose: "communication", domains: ["work"], claims: 1 };
+    const places = { sessionRoot: join(cwd, ".crewhaus", "sessions") };
+    expect(await appendTouchedRow(cwd, { ...use, ...why }, places)).toBe(true);
+    await expect(back(3)).rejects.toThrow('"faq" has no v1; the versions it can go back to are v2');
+    expect((await wiki().get("faq"))?.version).toBe(3);
+  });
+
   test("a sub-agent's version is judged by the logs of the folder the harness keeps them in", async () => {
     const [noted, child] = ["sess_00000000000000a1", "sess_00000000000000a3"];
     await wiki().write({

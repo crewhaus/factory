@@ -70,6 +70,7 @@ export {
   type RunStart,
   type RunStarters,
   type SessionRoots,
+  type StartInLog,
   type SummaryRun,
   type TouchedLayout,
   type TouchedRowInput,
@@ -80,12 +81,15 @@ export {
   appendTouchedFrom,
   appendTouchedRow,
   holdsPeopleRecords,
+  mayBeMarkedFolder,
   mayHaveLostRecords,
   readTouchedConversation,
   readTouchedSessions,
   isOwnRunId,
   runStartersIn,
   startedByNothing,
+  starterFilesIn,
+  startsInLog,
   subAgentsStartedBy,
   summaryRunsOf,
   touchedAnswerOf,
@@ -205,7 +209,8 @@ export {
   runMarkFieldsOf,
   settleUnstartedRun,
 } from "./runs";
-export { type RunInProgress, runMayHoldPeople } from "./run-people";
+export { type RunInProgress, mintedAt, runMayHoldPeople } from "./run-people";
+export { argvWithoutWords } from "./start-argv";
 export {
   type EventIdOf,
   type EventIdTap,

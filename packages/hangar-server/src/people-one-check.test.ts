@@ -25,6 +25,7 @@ import { mintId, mintRunId } from "@crewhaus/control-contract";
 import {
   CACHE_INDEX_DIR,
   PEOPLE_MARKER,
+  _setIoTapForTest,
   append,
   appendCarriedRun,
   appendTouchedChildren,
@@ -44,6 +45,7 @@ import {
 } from "@crewhaus/control-service";
 import { entriesFromQuarantine } from "@crewhaus/feedback-distill";
 import { appendRunLedger, patchRunLedger } from "@crewhaus/harness-supervisor";
+import { IN_PROPORTION, growth } from "../../control-records/src/__test__/work";
 import { bearer } from "./__test__/browser";
 import { type V1Home, v1Home } from "./__test__/v1-home";
 import { systemAccess } from "./access";
@@ -52,14 +54,17 @@ import {
   LIVE_MARKS_REFRESH_MS,
   type PeopleMarkDeps,
   executionMarksOf,
+  forensicsShown,
   liveExecutionShown,
   peopleMarksOf,
+  requestShownOf,
   sessionWithheld,
   sessionsShownOf,
 } from "./people-marks";
 import { reviewInbox } from "./review";
 import { searchGate } from "./search-gate";
 import { sessionOfFile, touchedOf } from "./sessions";
+import { type RunFound, peopleWithheld, runsReadOf } from "./v1/runs";
 
 const AT = "2026-11-20T00:00:00.000Z";
 const CANARY = ["CANARY", "NOTE", "7731"].join("-");
@@ -388,9 +393,785 @@ test("a harness with no people records is served, and its records are never read
   expect(marks.why(one.run)).toBeUndefined();
   expect(marks.ranFor(mintRunId(), new Map())).toBeUndefined();
   expect(marks.proof(one.execution)).toBeUndefined();
+  expect(marks.why(one.execution)).toBeUndefined();
+  expect(marks.execution(one.execution).event({ runId: one.run, sessionId: one.session })).toBe(
+    true,
+  );
+  const lines = executionMarksOf(deps, HRN, dir, one.execution);
+  expect(lines.trace({ runId: one.run, sessionId: one.session })).toBe("internal");
   expect(marks.keepsSomething).toBe(false);
   expect(calls).toBe(0);
 });
+
+test("a run's pages on a harness with no people records open no other conversation's log", async () => {
+  const SPEC = "one-check-bare";
+  const h = await home.harness(SPEC, { specExtra: "provability:\n  level: cited" });
+  const [one, two] = [conversation(h.dir, SPEC, 1), conversation(h.dir, SPEC, 2)];
+  const opened: string[] = [];
+  _setIoTapForTest({ open: (path) => opened.push(path) });
+  try {
+    for (const [path] of pathsOf(h, one, SPEC)) {
+      expect([path, (await get(path)).status]).toEqual([path, 200]);
+    }
+    expect((await get(`/api/h/${h.id}/runs/${one.execution}`)).text).toContain(CANARY);
+  } finally {
+    _setIoTapForTest(undefined);
+  }
+  expect(opened.length).toBeGreaterThan(0);
+  expect(opened.filter((path) => path.includes(two.session))).toEqual([]);
+}, 30_000);
+
+/** Everything a run and its execution said goes by the conversation the run carried on. */
+describe("a plain run that carried on a conversation that is kept", () => {
+  /** What the runs of `which` and its execution said, by its door, and whether it is quoted. */
+  const doorsOf = (h: Harness, which: Planted, spec: string) => [
+    ...pathsOf(h, which, spec).map(([path]) => path),
+    `/api/h/${h.id}/runs/${which.execution}`,
+    `/api/h/${h.id}/runs/${which.execution}/events`,
+    ...[".log", ".events.jsonl"].map(
+      (end) =>
+        `/api/h/${h.id}/inspect/raw?path=${encodeURIComponent(`.crewhaus/logs/${which.execution}${end}`)}`,
+    ),
+  ];
+  const isKept = async (path: string): Promise<boolean> => {
+    const { status, text } = await get(path);
+    expect([200, 403]).toContain(status);
+    if (status === 403 && !text.includes("people_withheld")) throw new Error(text);
+    const kept = status === 403 || text.includes('"hidden":["people"]');
+    if (kept) expect([path, text.includes(CANARY)]).toEqual([path, false]);
+    return kept;
+  };
+  const again = async (h: Harness, run: string) => {
+    const out: unknown[] = [];
+    for (const [path, body] of [
+      [`/api/v1/harnesses/${h.id}/runs`, { from: run }],
+      [`/api/v1/runs/${run}/retry?harness=${h.id}`, {}],
+    ] as const) {
+      const res = await home.call("POST", path, { body });
+      out.push([
+        res.status,
+        (res.body["error"] as Record<string, unknown> | undefined)?.["reason"],
+      ]);
+    }
+    return out;
+  };
+  /** Whether a v1 stream sends the trace; it says that a frame was withheld when not. */
+  const traced = async (h: Harness, id: string): Promise<boolean> => {
+    const text = await framesOf(
+      `/api/v1/runs/${id}/events?harness=${h.id}`,
+      (sent) => sent.includes('"reason":"withheld"') || sent.includes(TRACE_KIND),
+    );
+    return text.includes(TRACE_KIND);
+  };
+  const addTo = (dir: string, session: string, ...lines: readonly unknown[]) =>
+    appendFileSync(join(dir, ".crewhaus", "sessions", `${session}.jsonl`), jsonl(lines));
+
+  const cases = (["marked", "touched", "touched, its log gone"] as const).flatMap((how) =>
+    (["the one it started", "itself"] as const).map((which) => ({ how, which })),
+  );
+  test.each(cases)(
+    "is kept in full, and one beside it is served: $how, in $which",
+    async ({ how, which }) => {
+      const SPEC = `carried-${how.replaceAll(/[^a-z]+/g, "-")}-${which === "itself" ? 1 : 2}`;
+      const h = await home.harness(SPEC, { specExtra: "provability:\n  level: cited" });
+      const [starter, carried, plain] = [1, 2, 3].map((n) => conversation(h.dir, SPEC, n)) as [
+        Planted,
+        Planted,
+        Planted,
+      ];
+      let asked = carried;
+      if (which === "itself") {
+        // Another run of the first conversation, in an execution of its own.
+        const [run, execution] = [mintRunId(), "run_00000000000000e9"];
+        appendRunLedger(h.dir, {
+          runId: execution,
+          kind: "daemon",
+          argv: ["crewhaus", "daemon"],
+          startedAt: AT,
+          logFile: `logs/${execution}.log`,
+        });
+        put(h.dir, `run/logs/${execution}.log`, `${CANARY} in the prose\n`);
+        put(
+          h.dir,
+          `run/logs/${execution}.events.jsonl`,
+          jsonl([{ kind: TRACE_KIND, runId: run, timestamp: AT, note: CANARY }]),
+        );
+        put(h.dir, `tool-results/${run}/toolu_01.txt`, `${CANARY}\n`);
+        addTo(h.dir, starter.session, logLine("run_stamp", { run }, AT));
+        row(h.dir, run, "running", { session: starter.session, execution });
+        row(h.dir, run, "succeeded", { execution });
+        asked = { session: starter.session, run, execution };
+      } else {
+        // Its first run was a sub-agent's, which has no row. The run asked about came after.
+        const child = mintRunId();
+        const start = { childRunId: child, childSessionId: carried.session };
+        addTo(h.dir, starter.session, logLine("sub_agent_start", start, AT));
+        put(
+          h.dir,
+          `sessions/${carried.session}.jsonl`,
+          jsonl([
+            logLine("run_stamp", { run: child, parent: starter.run }, AT),
+            logLine("run_stamp", { run: carried.run }, AT),
+            logLine("user_message", { content: `tell me about ${CANARY}` }, AT),
+          ]),
+        );
+      }
+      // A line that names no run is the execution's, and that run's where its rows name it.
+      const bare = { kind: TRACE_KIND, timestamp: AT, note: CANARY };
+      put(h.dir, `run/logs/${asked.execution}.events.jsonl`, jsonl([bare]));
+      for (const { execution } of [asked, plain]) {
+        put(h.dir, `logs/${execution}.log`, `${CANARY} in the prose\n`);
+        put(h.dir, `logs/${execution}.events.jsonl`, jsonl([{ kind: TRACE_KIND, note: CANARY }]));
+      }
+      const doors = doorsOf(h, asked, SPEC);
+      for (const path of doors) expect([path, await isKept(path)]).toEqual([path, false]);
+
+      if (how === "marked") await mark(h.dir, starter.run);
+      else await touch(h.dir, starter.session, starter.run);
+      if (how === "touched, its log gone") {
+        rmSync(join(h.dir, ".crewhaus", "sessions", `${starter.session}.jsonl`));
+      }
+      // With the conversation's log gone its own pages have nothing left to keep.
+      const left = (path: string) =>
+        !(how === "touched, its log gone" && which === "itself") || !path.includes("sessions");
+      for (const path of doors.filter(left)) {
+        expect([path, await isKept(path)]).toEqual([path, true]);
+      }
+      expect(await again(h, asked.run)).toEqual([
+        [403, "people_withheld"],
+        [403, "people_withheld"],
+      ]);
+      for (const id of [asked.run, asked.execution]) {
+        expect([id, await traced(h, id)]).toEqual([id, false]);
+      }
+      const marks = peopleMarksOf(
+        { hangarRoot: scratch(), now: () => clock },
+        undefined,
+        h.id,
+        h.dir,
+      );
+      const failed = { runId: asked.execution, exitCode: 1, signal: null, tail: [CANARY] };
+      expect(forensicsShown(failed as never, marks)).toEqual({
+        ...failed,
+        tail: [],
+        hidden: ["people"],
+      } as never);
+
+      for (const path of doorsOf(h, plain, SPEC)) {
+        expect([path, await isKept(path)]).toEqual([path, false]);
+      }
+      for (const id of [plain.run, plain.execution]) {
+        expect([id, await traced(h, id)]).toEqual([id, true]);
+      }
+
+      // A mark can be released, and then all is served but what a v1 stream traces: the stream
+      // asks for no one. Private notes are released to no one.
+      allow = true;
+      try {
+        for (const path of doors.filter(left)) {
+          expect([path, await isKept(path)]).toEqual([path, how !== "marked"]);
+        }
+        expect(await traced(h, asked.run)).toBe(false);
+      } finally {
+        allow = false;
+      }
+    },
+    60_000,
+  );
+
+  test("a feed that is open keeps what such a run says from the next look on, and reads the logs again for it only then", async () => {
+    const dir = scratch();
+    const [first, next] = ["sess_00000000000000d1", "sess_00000000000000d2"];
+    const execution = "run_00000000000000e4";
+    const [marked, plain, later] = [mintRunId(), mintRunId(), mintRunId()];
+    row(dir, marked, "running", { session: first });
+    await mark(dir, marked);
+    put(dir, `sessions/${first}.jsonl`, jsonl([logLine("run_stamp", { run: marked }, AT)]));
+    row(dir, plain, "running", { session: "sess_00000000000000d3", execution });
+    let [now, walks] = [Date.parse(AT), 0];
+    const deps: PeopleMarkDeps = {
+      hangarRoot: scratch(),
+      now: () => now,
+      readStarters: (...args) => {
+        walks += 1;
+        return runStartersIn(...args);
+      },
+    };
+    const live = liveExecutionShown(deps, undefined, HRN, dir, execution);
+    const look = () => {
+      now += LIVE_MARKS_REFRESH_MS;
+      return [live.prose(), live.event({ kind: "x", runId: plain }), walks];
+    };
+    for (let i = 0; i < 3; i += 1) expect(look()).toEqual([true, true, 1]);
+    addTo(
+      dir,
+      first,
+      logLine("sub_agent_start", { childRunId: mintRunId(), childSessionId: next }, AT),
+    );
+    row(dir, later, "running", { session: next, execution });
+    for (let i = 0; i < 3; i += 1) expect(look()).toEqual([false, true, 2]);
+    expect(live.event({ kind: "x", runId: later })).toBe(false);
+  });
+
+  test("an open feed goes by a start that lands after it read the logs, and by rows that name a conversation later", async () => {
+    const [first, next, own] = ["d1", "d2", "d3"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const execution = "run_00000000000000e5";
+    for (const queued of [false, true]) {
+      const dir = scratch();
+      const [marked, plain, child] = [mintRunId(), mintRunId(), mintRunId()];
+      row(dir, marked, "running", { session: first });
+      await mark(dir, marked);
+      put(dir, `sessions/${first}.jsonl`, jsonl([logLine("run_stamp", { run: marked }, AT)]));
+      // A run of the conversation that a sub-agent goes on in later, when no row says more of it.
+      row(dir, mintRunId(), "running", { session: queued ? own : next, execution });
+      if (queued) row(dir, plain, "queued");
+      let [now, walks] = [Date.parse(AT), 0];
+      const deps: PeopleMarkDeps = {
+        hangarRoot: scratch(),
+        now: () => now,
+        readStarters: (...args) => {
+          walks += 1;
+          return runStartersIn(...args);
+        },
+      };
+      const live = liveExecutionShown(deps, undefined, HRN, dir, execution);
+      const stream = {};
+      const traced = () =>
+        executionMarksOf(deps, HRN, dir, execution, stream).trace({ runId: child });
+      const fresh = () => peopleMarksOf(deps, undefined, HRN, dir).execution(execution);
+      const look = () => {
+        now += LIVE_MARKS_REFRESH_MS;
+        return [live.prose(), live.event({ kind: "x", runId: plain })];
+      };
+      expect([look(), traced(), walks]).toEqual([[true, true], "internal", 2]);
+      const start = { childRunId: child, childSessionId: next };
+      addTo(dir, first, logLine("sub_agent_start", start, AT));
+      if (queued) {
+        row(dir, plain, "running", { session: next, execution });
+        for (let i = 0; i < 2; i += 1) expect(look()).toEqual([false, false]);
+      } else {
+        // No row says anything of a sub-agent's run: its own line does.
+        now += LIVE_MARKS_REFRESH_MS;
+        // What was asked before that line came is asked again after it.
+        live.prose();
+        for (let i = 0; i < 2; i += 1) {
+          expect(live.event({ kind: "x", runId: child })).toBe(false);
+          expect(live.prose()).toBe(false);
+          expect(live.event({ kind: "x", sessionId: next })).toBe(false);
+          now += LIVE_MARKS_REFRESH_MS;
+        }
+        expect(traced()).toBe("people");
+      }
+      expect(fresh().event({ kind: "x", runId: child })).toBe(false);
+      expect(fresh().prose).toBe(live.prose());
+      // What is known by now is read no more.
+      const before = walks;
+      now += LIVE_MARKS_REFRESH_MS;
+      expect(live.event({ kind: "x", runId: child })).toBe(false);
+      expect(walks).toBe(before);
+    }
+  });
+
+  test("a feed opens no log again while one of them can't be read and nothing changed", async () => {
+    const opened: string[] = [];
+    for (const n of [5, 20]) {
+      const dir = scratch();
+      const execution = "run_00000000000000e5";
+      const marked = mintRunId();
+      row(dir, marked, "running", { session: "sess_00000000000000d1" });
+      await mark(dir, marked);
+      put(dir, "sessions/sess_00000000000000d2.jsonl", '{"kind":"run_stamp","payl\n');
+      for (let i = 0; i < n; i += 1) {
+        const [run, session] = [mintRunId(), `sess_000000000000b${String(i).padStart(3, "0")}`];
+        row(dir, run, "running", { session, execution });
+        const said = logLine("user_message", { content: "hello" }, AT);
+        const stamp = logLine("run_stamp", { run }, AT);
+        // One has no log, and one does not say how it began.
+        if (i !== 1) put(dir, `sessions/${session}.jsonl`, jsonl(i === 2 ? [said] : [stamp, said]));
+      }
+      let now = Date.parse(AT);
+      const deps: PeopleMarkDeps = { hangarRoot: scratch(), now: () => now };
+      _setIoTapForTest({ open: (path) => path.endsWith(".jsonl") && opened.push(path) });
+      try {
+        const logs = () => opened.splice(0).filter((path) => path.includes("sess_")).length;
+        const live = liveExecutionShown(deps, undefined, HRN, dir, execution);
+        // What can't be told of two of them keeps what ran in the same execution.
+        expect(live.prose()).toBe(false);
+        expect(logs()).toBeGreaterThan(n);
+        for (let i = 0; i < 3; i += 1) {
+          now += LIVE_MARKS_REFRESH_MS;
+          expect([n, i, live.prose(), logs()]).toEqual([n, i, false, 0]);
+        }
+      } finally {
+        _setIoTapForTest(undefined);
+      }
+    }
+  });
+
+  test("a feed and a stream open nothing again for a run and a conversation that nothing tells of", async () => {
+    const dir = scratch();
+    const execution = "run_00000000000000e5";
+    const marked = mintRunId();
+    row(dir, marked, "running", { session: "sess_00000000000000d1" });
+    await mark(dir, marked);
+    row(dir, mintRunId(), "running", { session: "sess_00000000000000d2", execution });
+    // Conversations whose logs are gone, each with its saved summary, and one with its log.
+    const gone = [1, 2, 3, 4].map((n) => `sess_000000000000b00${n}`);
+    for (const id of gone) {
+      put(dir, `sessions-index/${id}.json`, JSON.stringify({ runs: [{ run: mintRunId() }] }));
+    }
+    const stamp = logLine("run_stamp", { run: mintRunId() }, AT);
+    put(dir, "sessions/sess_00000000000000d3.jsonl", jsonl([stamp]));
+    let [now, walks] = [Date.parse(AT), 0];
+    const deps: PeopleMarkDeps = {
+      hangarRoot: scratch(),
+      now: () => now,
+      readStarters: (...args) => {
+        walks += 1;
+        return runStartersIn(...args);
+      },
+    };
+    const lineOf = (n: number) => ({
+      kind: "x",
+      runId: mintRunId(),
+      sessionId: `sess_000000000000c00${n}`,
+    });
+    const [line, other, late] = [1, 2, 3].map(lineOf) as [
+      ReturnType<typeof lineOf>,
+      ReturnType<typeof lineOf>,
+      ReturnType<typeof lineOf>,
+    ];
+    const opened: string[] = [];
+    const isRecord = (path: string) => /sess_[0-9a-f]{16}\.jsonl?$/.test(path);
+    _setIoTapForTest({ open: (path) => isRecord(path) && opened.push(path) });
+    try {
+      const live = liveExecutionShown(deps, undefined, HRN, dir, execution);
+      const feed = (record: unknown) => {
+        now += LIVE_MARKS_REFRESH_MS;
+        return live.event(record);
+      };
+      const stream = {};
+      const batch = (record: unknown) =>
+        executionMarksOf(deps, HRN, dir, execution, stream).trace(record) === "internal";
+      for (const ask of [feed, batch]) {
+        walks = 0;
+        expect(ask(line)).toBe(true);
+        // Both are asked of the first check, and of each one after it.
+        for (let i = 0; i < 4; i += 1) expect([ask(line), ask(other)]).toEqual([true, true]);
+        // Once more for each at the most, after a check that read them before the line was there.
+        expect(walks).toBeLessThanOrEqual(3);
+        const before = walks;
+        opened.splice(0);
+        for (let i = 0; i < 4; i += 1) expect([ask(line), ask(other)]).toEqual([true, true]);
+        expect([walks - before, opened]).toEqual([0, []]);
+        // One that is new has every file looked at, and none read while they are the same.
+        expect([ask(late), ask(late), walks - before, opened]).toEqual([true, true, 0, []]);
+      }
+      // A log of its own that lands later says what started it.
+      const started = logLine("run_stamp", { run: line.runId, parent: marked }, AT);
+      put(dir, `sessions/${line.sessionId}.jsonl`, jsonl([started]));
+      for (const ask of [feed, batch]) expect([ask(line), ask(other)]).toEqual([false, true]);
+    } finally {
+      _setIoTapForTest(undefined);
+    }
+  });
+
+  describe("what nothing told of is asked again in a feed and a stream that are open", () => {
+    const [FIRST, KID, OTHER] = ["d1", "d2", "d3"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const execution = "run_00000000000000e5";
+    const stampOf = (run: string, parent?: string) =>
+      logLine("run_stamp", { run, ...(parent !== undefined ? { parent } : {}) }, AT);
+    const startOf = (childRunId: string) =>
+      logLine("sub_agent_start", { childRunId, childSessionId: KID }, AT);
+
+    /** A marked run in a log of its own, and an execution of a plain one. */
+    const harness = async () => {
+      const dir = scratch();
+      const [marked, plain, child] = [mintRunId(), mintRunId(), mintRunId()];
+      row(dir, marked, "running", { session: FIRST });
+      await mark(dir, marked);
+      row(dir, plain, "running", { session: OTHER, execution });
+      put(dir, `sessions/${FIRST}.jsonl`, jsonl([stampOf(marked)]));
+      put(dir, `sessions/${OTHER}.jsonl`, jsonl([stampOf(plain)]));
+      return { dir, marked, plain, child };
+    };
+    /** A feed and a stream of that execution, and how often the logs were read for them. */
+    const open = (dir: string, over: (walk: number) => object = () => ({})) => {
+      const clock = { now: Date.parse(AT), walks: 0 };
+      const deps: PeopleMarkDeps = {
+        hangarRoot: scratch(),
+        now: () => clock.now,
+        readStarters: (...args) => {
+          clock.walks += 1;
+          return { ...runStartersIn(...args), ...over(clock.walks) };
+        },
+      };
+      const live = liveExecutionShown(deps, undefined, HRN, dir, execution);
+      const holder = {};
+      return {
+        clock,
+        deps,
+        live,
+        feed: (record: unknown) => live.event(record),
+        stream: (record: unknown) =>
+          executionMarksOf(deps, HRN, dir, execution, holder).trace(record) === "internal",
+      };
+    };
+    const linesOf = (runId: string) => [{ runId }, { runId, sessionId: KID }, { sessionId: KID }];
+
+    test.each([{ truncated: true }, { unread: 1 }])(
+      "after a read that was cut short, and none is served until then: %p",
+      async (cut) => {
+        for (const door of ["feed", "stream"] as const) {
+          for (const starts of ["marked", "plain"] as const) {
+            for (const n of [0, 1, 2]) {
+              const h = await harness();
+              put(h.dir, `sessions/${starts === "marked" ? FIRST : OTHER}.jsonl`, "");
+              const said = [stampOf(h[starts]), startOf(h.child)];
+              addTo(h.dir, starts === "marked" ? FIRST : OTHER, ...said);
+              const none = { starts: new Map(), stamps: new Map(), ranIn: new Map(), ...cut };
+              const { clock, [door]: shown } = open(h.dir, (walk) => (walk < 3 ? none : {}));
+              const line = linesOf(h.child)[n];
+              const seen: unknown[] = [];
+              for (let i = 0; i < 4; i += 1) {
+                seen.push([shown(line), clock.walks]);
+                clock.now += LIVE_MARKS_REFRESH_MS;
+              }
+              const last = starts === "plain";
+              const expected = [1, 2, 3, 3].map((walk) => [walk < 3 ? false : last, walk]);
+              expect([door, starts, n, seen]).toEqual([door, starts, n, expected]);
+            }
+          }
+        }
+      },
+      30_000, // twenty-four harnesses, each with a mark written under a lock
+    );
+
+    test("when a log it was told of by comes later, or says more, and no file is read before", async () => {
+      const ways = {
+        "a line in the log of what started it": (h: Awaited<ReturnType<typeof harness>>) =>
+          addTo(h.dir, FIRST, startOf(h.child)),
+        "its own stamp, in a log that was there": (h: Awaited<ReturnType<typeof harness>>) =>
+          addTo(h.dir, KID, stampOf(h.child, h.marked)),
+        "a log that is new": (h: Awaited<ReturnType<typeof harness>>) =>
+          put(
+            h.dir,
+            "sessions/sess_00000000000000d9.jsonl",
+            jsonl([stampOf(h.marked), startOf(h.child)]),
+          ),
+        "a saved summary": (h: Awaited<ReturnType<typeof harness>>) => {
+          rmSync(join(h.dir, ".crewhaus", "sessions", `${KID}.jsonl`));
+          const runs = [{ run: h.child, parent: h.marked }];
+          put(h.dir, `sessions-index/${KID}.json`, JSON.stringify({ runs }));
+        },
+      };
+      for (const [way, land] of Object.entries(ways)) {
+        for (const door of ["feed", "stream"] as const) {
+          for (const n of [0, 1, 2]) {
+            const h = await harness();
+            // Its own log is there, and says nothing of who ran in it.
+            put(h.dir, `sessions/${KID}.jsonl`, jsonl([logLine("user_message", {}, AT)]));
+            const { clock, [door]: shown } = open(h.dir);
+            const line = linesOf(h.child)[n];
+            for (let i = 0; i < 5; i += 1) {
+              expect([way, door, n, shown(line)]).toEqual([way, door, n, true]);
+              clock.now += LIVE_MARKS_REFRESH_MS;
+            }
+            const before = clock.walks;
+            expect(before).toBeLessThanOrEqual(2);
+            land(h);
+            for (let i = 0; i < 3; i += 1) {
+              expect([way, door, n, shown(line)]).toEqual([way, door, n, false]);
+              clock.now += LIVE_MARKS_REFRESH_MS;
+            }
+            expect([way, door, n, clock.walks - before]).toEqual([way, door, n, 1]);
+          }
+        }
+      }
+    }, 30_000); // as above
+
+    test("no more often than the marks are read, whatever a stream's batches ask", async () => {
+      const h = await harness();
+      const cut = open(h.dir, () => ({ unread: 1 }));
+      const [line] = linesOf(h.child);
+      for (let i = 0; i < 5; i += 1) expect(cut.stream(line)).toBe(false);
+      expect(cut.clock.walks).toBe(1);
+      cut.clock.now += LIVE_MARKS_REFRESH_MS;
+      for (let i = 0; i < 5; i += 1) expect(cut.stream(line)).toBe(false);
+      expect(cut.clock.walks).toBe(2);
+      // All that one batch named is looked for with the first of them that is named again.
+      const batch = (of: ReturnType<typeof open>, holder: object, ...runs: readonly string[]) => {
+        const marks = executionMarksOf(of.deps, HRN, h.dir, execution, holder);
+        return runs.map((runId) => marks.trace({ runId }) === "internal");
+      };
+      const [a, b, c, d, e] = Array.from({ length: 5 }, () => mintRunId()) as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+      const many = open(h.dir, () => ({ unread: 1 }));
+      const own = {};
+      batch(many, own, a, b, c);
+      for (const run of [b, c, b, c]) batch(many, own, run);
+      expect(many.clock.walks).toBe(2);
+      // Also where the files are the same: then those are looked at again a while later.
+      const same = open(h.dir);
+      const kept = {};
+      for (const runs of [[a], [b], [c, d], [e]])
+        expect(batch(same, kept, ...runs)).toContain(true);
+      addTo(h.dir, FIRST, startOf(d));
+      expect(batch(same, kept, d)).toEqual([true]);
+      same.clock.now += LIVE_MARKS_REFRESH_MS;
+      expect(batch(same, kept, d)).toEqual([false]);
+      // One named since is looked for at once, and so is one whose own log is there since.
+      const { clock, stream } = open(h.dir);
+      expect([stream(line), clock.walks]).toEqual([true, 1]);
+      addTo(h.dir, FIRST, startOf(h.child));
+      expect([stream({ runId: mintRunId() }), stream(line)]).toEqual([true, false]);
+      const next = "sess_00000000000000d8";
+      expect(stream({ sessionId: next })).toBe(true);
+      put(h.dir, `sessions/${next}.jsonl`, jsonl([stampOf(mintRunId(), h.marked)]));
+      expect(stream({ sessionId: next })).toBe(false);
+    });
+
+    test("also for the conversation of a state frame, and for a run a request asks about", async () => {
+      const h = await harness();
+      const { clock, deps, live } = open(h.dir);
+      const frame = { state: "running", runId: execution, sessionId: KID } as never;
+      const holder = {};
+      const ranFor = () =>
+        peopleMarksOf(deps, undefined, HRN, h.dir, holder).ranFor(
+          h.child,
+          new Map([[h.child, h.plain]]),
+        );
+      for (let i = 0; i < 3; i += 1) {
+        expect([live.snapshot(frame).sessionId, ranFor()]).toEqual([KID, undefined]);
+        clock.now += LIVE_MARKS_REFRESH_MS;
+      }
+      addTo(h.dir, FIRST, startOf(h.child));
+      expect([live.snapshot(frame).sessionId, ranFor()]).toEqual([undefined, "mark"]);
+    });
+  });
+
+  test("rows that are newer than the runs model are asked about by the conversation they name", async () => {
+    const dir = scratch();
+    const [first, next, own] = ["d1", "d2", "d3"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const [marked, later] = [mintRunId(), mintRunId()];
+    row(dir, marked, "running", { session: first });
+    await mark(dir, marked);
+    const start = { childRunId: mintRunId(), childSessionId: next };
+    put(dir, `sessions/${first}.jsonl`, jsonl([logLine("sub_agent_start", start, AT)]));
+    put(dir, `sessions/${own}.jsonl`, jsonl([logLine("run_stamp", { run: later }, AT)]));
+    const deps = { hangarRoot: scratch(), now: () => Date.parse(AT) };
+    const ctx = { deps, access: systemAccess("test") } as unknown as {
+      -readonly [Key in keyof Parameters<typeof peopleWithheld>[0]]: Parameters<
+        typeof peopleWithheld
+      >[0][Key];
+    };
+    const runs = runsReadOf(deps, HRN, dir);
+    const kept = (session?: string, run = later, read = runs) => {
+      const rows = [{ id: run, ...(session !== undefined ? { session } : {}) }];
+      const found = { entry: { id: HRN }, dir, rows, whole: true };
+      return peopleWithheld(ctx, found as unknown as RunFound, run, { runs: read });
+    };
+    expect([kept(own), kept(next), kept(first)]).toEqual([false, true, true]);
+    // Rows that name none leave it to what started the run.
+    const started = mintRunId();
+    addTo(dir, first, logLine("sub_agent_start", { childRunId: started }, AT));
+    const fresh = runsReadOf({ ...deps, hangarRoot: scratch() }, HRN, dir);
+    ctx.access = systemAccess("again");
+    expect([kept(undefined), kept(undefined, started, fresh)]).toEqual([false, true]);
+  });
+
+  test("one whose newer rows name no conversation is kept beside one that can't be placed", async () => {
+    const dir = scratch();
+    const [used, own, odd] = ["d1", "d2", "d3"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const later = mintRunId();
+    await touch(dir, used);
+    put(dir, `sessions/${own}.jsonl`, jsonl([logLine("run_stamp", { run: later }, AT)]));
+    const deps = { hangarRoot: scratch(), now: () => Date.parse(AT) };
+    const runs = runsReadOf(deps, HRN, dir);
+    const kept = () => {
+      const ctx = { deps, access: systemAccess("test") } as unknown as Parameters<
+        typeof peopleWithheld
+      >[0];
+      const found = { entry: { id: HRN }, dir, rows: [{ id: later }], whole: true };
+      return peopleWithheld(ctx, found as unknown as RunFound, later, { runs });
+    };
+    expect(kept()).toBe(false);
+    const stamp = logLine("run_stamp", { run: mintRunId(), parent: "?" }, AT);
+    put(dir, `sessions/${odd}.jsonl`, jsonl([stamp]));
+    expect(kept()).toBe(true);
+  });
+});
+
+test("a line that names a marked run as its own is kept, whoever's execution it is in", async () => {
+  const h = await home.harness("one-check-named");
+  const execution = "run_00000000000000e6";
+  const [marked, plain, fresh] = [mintRunId(), mintRunId(), mintRunId()];
+  appendRunLedger(h.dir, {
+    runId: execution,
+    kind: "daemon",
+    argv: ["crewhaus", "daemon"],
+    startedAt: AT,
+    logFile: `logs/${execution}.log`,
+  });
+  // The marked run's rows name no execution; another run's name this one.
+  row(h.dir, marked, "running", { session: "sess_00000000000000d1" });
+  await mark(h.dir, marked);
+  row(h.dir, plain, "running", { session: "sess_00000000000000d2", execution });
+  put(
+    h.dir,
+    `run/logs/${execution}.events.jsonl`,
+    jsonl([
+      { kind: TRACE_KIND, runId: marked, timestamp: AT, note: CANARY },
+      { kind: TRACE_KIND, sessionId: "sess_00000000000000d1", timestamp: AT, note: CANARY },
+      // A run no record tells of, such as a sub-agent's that has just begun: the execution's.
+      { kind: "fresh_line", runId: fresh, timestamp: AT, note: "a fresh line" },
+    ]),
+  );
+  for (const tail of ["", "/events"]) {
+    const { text } = await get(`/api/h/${h.id}/runs/${execution}${tail}`);
+    expect([tail, text.includes(CANARY), text.includes("a fresh line")]).toEqual([
+      tail,
+      false,
+      true,
+    ]);
+  }
+  const text = await framesOf(`/api/v1/runs/${execution}/events?harness=${h.id}`, (sent) =>
+    sent.includes("fresh_line"),
+  );
+  expect([text.includes(TRACE_KIND), text.includes("withheld")]).toEqual([false, true]);
+}, 30_000);
+
+test("a line of a sub-agent that no record tells of yet is the execution's, once every log could be read", async () => {
+  const execution = "run_00000000000000e6";
+  for (const damaged of [false, true]) {
+    const dir = scratch();
+    const marked = mintRunId();
+    row(dir, marked, "running", { session: "sess_00000000000000d1" });
+    await mark(dir, marked);
+    const [plain, own] = [mintRunId(), "sess_00000000000000d2"];
+    row(dir, plain, "running", { session: own, execution });
+    put(dir, `sessions/${own}.jsonl`, jsonl([logLine("run_stamp", { run: plain }, AT)]));
+    if (damaged) put(dir, "sessions/sess_00000000000000d3.jsonl", '{"kind":"run_stamp","payl\n');
+    const deps = { hangarRoot: scratch(), now: () => Date.parse(AT) };
+    const shown = (record: unknown) =>
+      peopleMarksOf(deps, undefined, HRN, dir).execution(execution).event(record);
+    // As the sub-agent's own events carry them, and each by itself.
+    const line = { kind: "x", runId: mintRunId(), sessionId: "sess_00000000000000d4" };
+    const { runId, sessionId } = line;
+    const lines = [line, { kind: "x", runId }, { kind: "x", sessionId }];
+    // The one that can't be read may be what tells of it.
+    const all = lines.map(() => !damaged);
+    expect([damaged, lines.map(shown)]).toEqual([damaged, all]);
+    const marks = peopleMarksOf(deps, undefined, HRN, dir);
+    expect(marks.lineTouched(line)).toBe(damaged ? "undetermined" : undefined);
+    // So may what its own log doesn't say. A line that names nobody is the execution's.
+    put(dir, `sessions/${sessionId}.jsonl`, jsonl([logLine("user_message", {}, AT)]));
+    expect([damaged, lines.map(shown), shown({ kind: "x" })]).toEqual([damaged, all, true]);
+  }
+});
+
+test("a run whose rows name no conversation is kept beside one that can't be placed, and what it ran in too", async () => {
+  const h = await home.harness("one-check-unplaced");
+  const [bare, job, loop] = [mintRunId(), mintRunId(), mintRunId()];
+  const [ALONE, JOB] = ["run_00000000000000e7", "run_00000000000000e8"];
+  const talk = "sess_00000000000000d4";
+  for (const [execution, run] of [
+    [ALONE, bare],
+    [JOB, loop],
+  ] as const) {
+    appendRunLedger(h.dir, {
+      runId: execution,
+      kind: "daemon",
+      argv: ["crewhaus", "daemon"],
+      startedAt: AT,
+      logFile: `logs/${execution}.log`,
+    });
+    put(h.dir, `run/logs/${execution}.log`, `${CANARY}\n`);
+    const line = { kind: TRACE_KIND, runId: run, timestamp: AT, note: CANARY };
+    put(h.dir, `run/logs/${execution}.events.jsonl`, jsonl([line]));
+  }
+  row(h.dir, bare, "running", { execution: ALONE });
+  row(h.dir, job, "running", { execution: JOB });
+  row(h.dir, loop, "running", { session: talk, parent: job, execution: JOB });
+  const stamp = logLine("run_stamp", { run: loop, parent: job }, AT);
+  put(h.dir, `sessions/${talk}.jsonl`, jsonl([stamp, logLine("user_message", {}, AT)]));
+  // What used notes ran somewhere else, as its rows say.
+  const used = mintRunId();
+  row(h.dir, used, "running", {
+    session: "sess_00000000000000d5",
+    execution: "run_00000000000000e0",
+  });
+  await touch(h.dir, "sess_00000000000000d5", used);
+  put(h.dir, `tool-results/${bare}/toolu_01.txt`, `${CANARY}\n`);
+  // A line that names no run belongs to each run whose stream reads it.
+  put(
+    h.dir,
+    `run/logs/${ALONE}.events.jsonl`,
+    jsonl([
+      { kind: TRACE_KIND, runId: bare, timestamp: AT, note: CANARY },
+      { kind: TRACE_KIND, timestamp: AT, note: CANARY },
+    ]),
+  );
+  const raw = encodeURIComponent(`.crewhaus/tool-results/${bare}/toolu_01.txt`);
+  const seen = async () => {
+    const shown = async (path: string) => (await get(path)).text.includes(CANARY);
+    const deps = { hangarRoot: scratch(), now: () => clock };
+    const live = liveExecutionShown(deps, undefined, h.id, h.dir, ALONE);
+    const text = await framesOf(
+      `/api/v1/runs/${ALONE}/events?harness=${h.id}`,
+      (sent) => sent.includes('"reason":"withheld"') || sent.includes(TRACE_KIND),
+    );
+    return {
+      alone: [
+        await shown(`/api/h/${h.id}/runs/${ALONE}`),
+        live.prose(),
+        live.event({ runId: bare }),
+        text.includes(TRACE_KIND),
+        (await get(`/api/v1/runs/${bare}/raw?harness=${h.id}`)).status !== 403,
+        await shown(`/api/h/${h.id}/inspect/raw?path=${raw}`),
+        requestShownOf(deps, systemAccess("t"))(h, { id: "appr_00000000000000a1", runId: bare }),
+        (
+          await framesOf(
+            `/api/v1/runs/${bare}/events?harness=${h.id}`,
+            (sent) => sent.includes('"reason":"withheld"') || sent.includes(TRACE_KIND),
+          )
+        ).includes(TRACE_KIND),
+      ],
+      // The loop's conversation is placed, so it goes by that and not by the job's root.
+      loop: (await get(`/api/v1/runs/${loop}/raw?harness=${h.id}`)).status,
+      job: await shown(`/api/h/${h.id}/runs/${JOB}`),
+    };
+  };
+  const all = Array.from({ length: 8 }, () => true);
+  expect(await seen()).toEqual({ alone: all, loop: 200, job: true });
+  const damaged = `{"kind":"run_stamp\n${jsonl([logLine("user_message", {}, AT)])}`;
+  put(h.dir, "sessions/sess_00000000000000d6.jsonl", damaged);
+  const after = await seen();
+  expect([after.alone, after.loop]).toEqual([all.map(() => false), 200]);
+  // What the job itself printed may be of any.
+  expect((await get(`/api/h/${h.id}/runs/${JOB}`)).text).toContain('"proseTail":[]');
+}, 30_000);
 
 describe("what a feed reads", () => {
   test("the touched records are read once while their file is unchanged, and again when a row lands", async () => {
@@ -1211,6 +1992,273 @@ describe("what can't be told is withheld", () => {
     expect(page(plain, { ...said, run: b })).toBe("undetermined");
   });
 
+  /** What the list, the page and a quote of a conversation each say of it. */
+  const alike = (dir: string, of: string, over: Partial<PeopleMarkDeps> = {}) => {
+    const ask = (one: (marks: ReturnType<typeof checkOf>) => unknown) => one(checkOf(dir, over));
+    return [
+      ask((marks) => marks.listRow(of, false)),
+      ask((marks) => marks.sessionWithheld(of)),
+      ask((marks) => marks.quoted(of)),
+    ];
+  };
+
+  test("a run only the touched records tell of started what its stamp says", async () => {
+    const dir = scratch();
+    const [run, starter] = [mintRunId(), mintRunId()];
+    row(dir, run, "running", { session: session(1) });
+    log(dir, session(1), [logLine("run_stamp", { run, parent: starter }, AT)]);
+    // Nothing is left of the conversation that used notes but its row.
+    await touch(dir, session(2), starter);
+    expect(alike(dir, session(1))).toEqual(["touched", "touched", "touched"]);
+  });
+
+  test("so did one whose stamp landed after the touched records were read", async () => {
+    const dir = scratch();
+    const [run, starter] = [mintRunId(), mintRunId()];
+    await touch(dir, session(2), starter);
+    const before = readTouchedSessions(dir);
+    const over = { readTouched: () => before };
+    row(dir, run, "running", { session: session(1) });
+    log(dir, session(1), [logLine("run_stamp", { run, parent: starter }, AT)]);
+    expect(alike(dir, session(1), over)).toEqual(["touched", "touched", "touched"]);
+    // Beside another start of it that nothing tells of, the one that is known is said.
+    for (const first of [mintRunId(), undefined]) {
+      const starts = [
+        { run: mintRunId(), parent: first ?? starter },
+        { run: mintRunId(), parent: first !== undefined ? starter : mintRunId() },
+      ];
+      log(
+        dir,
+        session(1),
+        starts.map((each) => logLine("run_stamp", each, AT)),
+      );
+      expect(checkOf(dir, over).listRow(session(1), false)).toBe("touched");
+    }
+  });
+
+  test("a conversation a cut scan of the logs did not get to goes by its own log, on every door", () => {
+    const cases = [true, false].flatMap((marked) => [
+      { marked, summarized: false },
+      { marked, summarized: true },
+    ]);
+    for (const { marked, summarized } of cases) {
+      const dir = scratch();
+      const kept = keepSomething(dir);
+      const plain = mintRunId();
+      row(dir, plain, "running", { session: session(3) });
+      log(dir, session(3), [logLine("run_stamp", { run: plain }, AT)]);
+      const [first, later, after] = [mintRunId(), mintRunId(), mintRunId()];
+      // A summary saved before the later runs says the first.
+      const stamps = new Map(summarized ? [[first, { sessions: [session(1)], first: true }]] : []);
+      const readStarters: PeopleMarkDeps["readStarters"] = () => ({
+        ...runStartersIn(scratch()),
+        stamps,
+        truncated: true,
+      });
+      row(dir, after, "running", { session: session(1), execution: execution(1) });
+      const lines = [
+        logLine("run_stamp", { run: first }, AT),
+        logLine("user_message", { content: "hello" }, AT),
+        logLine("run_stamp", { run: later, parent: marked ? kept : plain }, AT),
+      ];
+      log(dir, session(1), lines);
+      const why = marked ? "mark" : undefined;
+      const two = () => alike(dir, session(1), { readStarters }).slice(0, 2);
+      expect([marked, summarized, ...two()]).toEqual([marked, summarized, why, why]);
+      const marks = checkOf(dir, { readStarters });
+      expect([marks.ranFor(after, new Map()), marks.why(after), marks.why(execution(1))]).toEqual([
+        why,
+        why,
+        why,
+      ]);
+      if (marked) continue;
+      const file = join(dir, ".crewhaus", "sessions", `${session(1)}.jsonl`);
+      // A start that is no run's id, and a stamp that can't be read.
+      appendFileSync(file, jsonl([logLine("run_stamp", { run: mintRunId(), parent: "x" }, AT)]));
+      expect(two()).toEqual(["undetermined", "undetermined"]);
+      log(dir, session(1), lines);
+      appendFileSync(file, '{"kind":"run_stamp","payl\n');
+      expect(two()).toEqual(["undetermined", "undetermined"]);
+    }
+  });
+
+  test("so does one whose own log has a stamp that can't be read, when that is the only one", () => {
+    const dir = scratch();
+    keepSomething(dir);
+    const run = mintRunId();
+    row(dir, run, "running", { session: session(1), execution: execution(1) });
+    log(dir, session(1), [logLine("run_stamp", { run }, AT), logLine("user_message", {}, AT)]);
+    expect(alike(dir, session(1))).toEqual([undefined, undefined, undefined]);
+    const file = join(dir, ".crewhaus", "sessions", `${session(1)}.jsonl`);
+    appendFileSync(file, '{"kind":"run_stamp","payl\n');
+    expect(alike(dir, session(1))).toEqual(["undetermined", "undetermined", "undetermined"]);
+    const marks = checkOf(dir);
+    expect([marks.why(run), marks.why(execution(1))]).toEqual(["undetermined", "undetermined"]);
+  });
+
+  test("what a run the model let go of ran in is withheld where nothing says which conversation it was", async () => {
+    const dir = scratch();
+    const marked = keepSomething(dir);
+    row(dir, marked, "running", { session: session(1) });
+    log(dir, session(1), [
+      logLine("run_stamp", { run: marked }, AT),
+      logLine("sub_agent_start", { childRunId: mintRunId(), childSessionId: session(2) }, AT),
+    ]);
+    const [carried, plain] = [mintRunId(), mintRunId()];
+    row(dir, carried, "running", { session: session(2), execution: execution(2) });
+    row(dir, plain, "running", { session: session(3), execution: execution(3) });
+    log(dir, session(3), [logLine("run_stamp", { run: plain }, AT)]);
+    const whys = (deps: PeopleMarkDeps) =>
+      [carried, execution(2), plain, execution(3)].map((id) => checkOf(dir, deps).why(id));
+    expect(whys({ hangarRoot: scratch(), now: () => READ_AT })).toEqual([
+      "mark",
+      "mark",
+      undefined,
+      undefined,
+    ]);
+    const gone = await modelOf(dir, (state) => {
+      for (const [n, run] of [
+        [2, carried],
+        [3, plain],
+      ] as const) {
+        pushOut(state, run);
+        state.goneExecutions = { ...state.goneExecutions, [run]: { executions: [execution(n)] } };
+      }
+    });
+    expect(whys(gone)).toEqual(["undetermined", "undetermined", undefined, undefined]);
+  });
+
+  test("a job's root the model let go of goes by the loops whose rows name it", async () => {
+    const dir = scratch();
+    const marked = keepSomething(dir);
+    row(dir, marked, "running", { session: session(1) });
+    const [root, plain, more, alone] = [mintRunId(), mintRunId(), mintRunId(), mintRunId()];
+    row(dir, root, "running", { execution: execution(1) });
+    row(dir, plain, "running", { session: session(2), parent: root, execution: execution(1) });
+    row(dir, alone, "running", { execution: execution(2) });
+    const whys = async () => {
+      const gone = await modelOf(dir, (state) => {
+        for (const [n, run] of [
+          [1, root],
+          [2, alone],
+        ] as const) {
+          pushOut(state, run);
+          state.goneExecutions = { ...state.goneExecutions, [run]: { executions: [execution(n)] } };
+        }
+      });
+      const marks = checkOf(dir, gone);
+      return [root, execution(1), plain, alone, execution(2)].map((id) => marks.why(id));
+    };
+    const none = [undefined, undefined, undefined, "undetermined", "undetermined"] as const;
+    expect(await whys()).toEqual([...none]);
+    // One loop that is kept keeps what the job printed, and no other loop.
+    row(dir, more, "running", { session: session(1), parent: root, execution: execution(1) });
+    expect((await whys()).slice(0, 3)).toEqual(["mark", "mark", undefined]);
+  });
+
+  test("nor is one let go of together with its loops, whose links say the conversations", async () => {
+    const dir = scratch();
+    const marked = keepSomething(dir);
+    row(dir, marked, "running", { session: session(1) });
+    const [root, ...loops] = [mintRunId(), mintRunId(), mintRunId()] as const;
+    row(dir, root, "running", { execution: execution(1) });
+    const why = async (of: readonly string[]) => {
+      const gone = await modelOf(dir, (state) => {
+        const executions = [execution(1)];
+        pushOut(state, root);
+        state.goneExecutions = { [root]: { executions } };
+        state.goneLinks = Object.fromEntries(
+          loops.map((run, i) => [run, { session: of[i] as string, parents: [root] }]),
+        );
+      });
+      const marks = checkOf(dir, gone);
+      return [root, execution(1)].map((id) => marks.why(id));
+    };
+    expect(await why([session(2), session(3)])).toEqual([undefined, undefined]);
+    expect(await why([session(2), session(1)])).toEqual(["mark", "mark"]);
+  });
+
+  test("a job's root is kept beside a conversation that can't be placed, held by the model or let go of", async () => {
+    const dir = scratch();
+    await touch(dir, session(1), mintRunId());
+    const [root, plain] = [mintRunId(), mintRunId()];
+    row(dir, root, "running", { execution: execution(1) });
+    row(dir, plain, "running", { session: session(2), parent: root, execution: execution(1) });
+    log(dir, session(2), [logLine("run_stamp", { run: plain, parent: root }, AT)]);
+    const whys = async (isGone: boolean) => {
+      const deps = await modelOf(dir, (state) => {
+        if (!isGone) return;
+        pushOut(state, root);
+        state.goneExecutions = { [root]: { executions: [execution(1)] } };
+      });
+      return checkOf(dir, deps).why(root);
+    };
+    expect([await whys(false), await whys(true)]).toEqual([undefined, undefined]);
+    log(dir, session(3), [logLine("run_stamp", { run: mintRunId(), parent: "?" }, AT)]);
+    expect([await whys(false), await whys(true)]).toEqual(["undetermined", "undetermined"]);
+  });
+
+  test("where the model may not know of every run, what only a line or a log names is withheld", async () => {
+    const dir = scratch();
+    const old = mintRunId({ now: READ_AT - 3 * 3_600_000 });
+    const marked = keepSomething(dir);
+    row(dir, marked, "running", { session: session(1) });
+    log(dir, session(1), [
+      logLine("run_stamp", { run: old }, AT),
+      logLine("run_stamp", { run: marked }, AT),
+    ]);
+    const plain = mintRunId();
+    row(dir, plain, "running", { session: session(3), execution: execution(3) });
+    log(dir, session(3), [logLine("run_stamp", { run: plain }, AT)]);
+    const asked = async (isMissing: boolean) => {
+      const deps = await modelOf(dir, (state) => {
+        if (isMissing) state.goneMarksSessionless = true;
+      });
+      const marks = checkOf(dir, deps);
+      const line = { runId: mintRunId(), sessionId: session(9) };
+      return [
+        marks.lineTouched(line),
+        marks.lineTouched({ runId: line.runId }),
+        // A run with no rows that is older than any the model has marked may be younger than one
+        // it doesn't know.
+        marks.why(execution(3)),
+      ];
+    };
+    expect(await asked(false)).toEqual([undefined, undefined, undefined]);
+    expect(await asked(true)).toEqual(["mark", undefined, "mark"]);
+  });
+
+  test("a run goes by the conversation whose log says it started it, where nothing says what started that", () => {
+    const dir = scratch();
+    const marked = keepSomething(dir);
+    const run = mintRunId();
+    row(dir, marked, "running", { session: session(1) });
+    row(dir, run, "running", { session: session(2) });
+    log(dir, session(1), [logLine("sub_agent_start", { childRunId: run }, AT)]);
+    log(dir, session(2), [logLine("user_message", { content: "hello" }, AT)]);
+    expect(checkOf(dir).ranFor(run, new Map())).toBe("mark");
+    expect(alike(dir, session(2))).toEqual(["mark", "mark", "mark"]);
+  });
+
+  test("one started by a conversation that used notes says so, also when another start of it can't be told", async () => {
+    const dir = scratch();
+    const [used, run, other] = [mintRunId(), mintRunId(), mintRunId()];
+    row(dir, used, "running", { session: session(1) });
+    await touch(dir, session(1), used);
+    for (const parents of [
+      [used, ""],
+      ["", used],
+    ]) {
+      const stamps = [run, other].map((each, i) => ({ run: each, parent: parents[i] }));
+      log(
+        dir,
+        session(2),
+        stamps.map((each) => logLine("run_stamp", each, AT)),
+      );
+      expect([parents, checkOf(dir).listRow(session(2), false)]).toEqual([parents, "touched"]);
+    }
+  });
+
   test("a run whose conversation is not known is found by its id and state alone", () => {
     const dir = scratch();
     const [held, unknown] = [mintRunId(), mintRunId()];
@@ -1223,6 +2271,31 @@ describe("what can't be told is withheld", () => {
       );
     expect([found(held), found(unknown)]).toEqual([true, "names"]);
   });
+});
+
+test("an execution no run names is withheld while the records can't be read", async () => {
+  if (!FILE_MODES) return;
+  const dir = scratch();
+  const execution = "run_00000000000000e7";
+  const used = mintRunId();
+  await touch(dir, "sess_00000000000000d1", used);
+  // What used notes has a row that says where it ran, so nothing else has a part in it.
+  row(dir, used, "running", {
+    session: "sess_00000000000000d1",
+    execution: "run_00000000000000e8",
+  });
+  const why = () => {
+    const deps = { hangarRoot: scratch(), now: () => Date.parse(AT) };
+    return peopleMarksOf(deps, undefined, HRN, dir).why(execution);
+  };
+  const before = why();
+  const file = join(dir, ".crewhaus", "run", "control", "people", "touched.jsonl");
+  chmodSync(file, 0o000);
+  try {
+    expect([before, why()]).toEqual([undefined, "undetermined"]);
+  } finally {
+    chmodSync(file, 0o600);
+  }
 });
 
 /** Which executions are withheld for a sub-agent that used notes, which has no run row. */
@@ -1320,6 +2393,261 @@ describe("where a touched sub-agent ran", () => {
     expect(withheld(dir)).toEqual([AFTER]);
   });
 
+  test("a run with no rows of a conversation that is kept for a mark, as one of a conversation that used notes", async () => {
+    const dir = harness();
+    const [marked, child, other] = [mintRunId(), mintRunId(), mintRunId()];
+    row(dir, marked, "running", { session: PARENT, execution: AFTER });
+    log(dir, PARENT, [stamp(marked), started(child, CHILD)]);
+    log(dir, CHILD, [stamp(child, marked)]);
+    await mark(dir, marked);
+    // Its sub-agent ran where it did, also beside a log that can't be read.
+    expect(withheld(dir)).toEqual([AFTER]);
+    put(dir, `sessions/${LATER}.jsonl`, '{"kind":"run_stamp","payl\n');
+    expect(withheld(dir)).toEqual([AFTER]);
+    rmSync(join(dir, ".crewhaus", "sessions", `${LATER}.jsonl`));
+    // A line under no run leaves it to the conversation, and another log may say who carried
+    // that on.
+    log(dir, PARENT, [started(child, CHILD)]);
+    log(dir, CHILD, []);
+    expect(withheld(dir)).toEqual([AFTER]);
+    put(dir, `sessions/${LATER}.jsonl`, '{"kind":"run_stamp","payl\n');
+    expect(withheld(dir)).toEqual(SINCE);
+    rmSync(join(dir, ".crewhaus", "sessions", `${LATER}.jsonl`));
+    log(dir, PARENT, [stamp(marked), started(child, CHILD)]);
+    // One that carried the sub-agent's conversation on with no row may have run in any that
+    // had not ended by the time it was minted.
+    log(dir, CHILD, [stamp(child, marked), stamp(other)]);
+    const ended = "run_00000000000005f1";
+    execution(dir, ended, Date.now() - 2 * HOUR, Date.now() - HOUR);
+    row(dir, mintRunId(), "running", { execution: ended });
+    const marks = checkOf(dir);
+    expect([marks.why(other), ...[DURING, UNKNOWN, ended].map(marks.why)]).toEqual([
+      "mark",
+      "mark",
+      "mark",
+      undefined,
+    ]);
+    expect(marks.touched(DURING)).toBeUndefined();
+    row(dir, other, "running", { session: CHILD, execution: AFTER });
+    expect(withheld(dir)).toEqual([AFTER]);
+    // What started the sub-agent is plain, and a marked run carried its conversation on: what
+    // the sub-agent said is in its starter's execution.
+    const own = harness();
+    const [first, next] = [mintRunId(), mintRunId()];
+    row(own, first, "running", { session: PARENT, execution: DURING });
+    log(own, PARENT, [stamp(first), started(child, CHILD)]);
+    log(own, CHILD, [stamp(child, first), stamp(next)]);
+    row(own, next, "running", { session: CHILD, execution: AFTER });
+    expect(withheld(own)).toEqual([]);
+    await mark(own, next);
+    expect(withheld(own)).toEqual([DURING, AFTER]);
+  });
+
+  test("a run with no rows from before its mark holds no execution back", async () => {
+    const dir = harness();
+    const now = Date.now();
+    const [old, marked, later] = [mintRunId({ now: now - 3 * HOUR }), mintRunId(), mintRunId()];
+    const ended = "run_00000000000005f1";
+    execution(dir, ended, now - 2 * HOUR, now - HOUR);
+    row(dir, mintRunId(), "running", { session: LATER, execution: ended });
+    row(dir, marked, "running", { session: PARENT, execution: AFTER });
+    log(dir, PARENT, [stamp(old), stamp(marked)]);
+    await mark(dir, marked);
+    const kept = () => {
+      const marks = checkOf(dir);
+      return [...ALL, ended].filter((id) => marks.why(id) !== undefined);
+    };
+    expect(checkOf(dir).why(old)).toBe("mark");
+    expect(kept()).toEqual([AFTER]);
+    // One that came after it may have run in any that had not ended by then.
+    log(dir, PARENT, [stamp(old), stamp(marked), stamp(later)]);
+    expect(kept()).toEqual(SINCE);
+    // The id of this one doesn't say when it was minted.
+    log(dir, PARENT, [stamp("run_00000000000005c1"), stamp(marked)]);
+    expect(kept()).toEqual([...ALL, ended]);
+  });
+
+  describe("a run with no rows goes by the marks it is kept for, and by no other", () => {
+    const ENDED = "run_00000000000005f1";
+    const [ELSEWHERE, TORN, OWN] = ["a4", "a5", "a6"].map((end) => `sess_00000000000005${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const ago = (hours: number) => mintRunId({ now: Date.now() - hours * HOUR });
+    /** One that ended between three hours ago and two, and a run that is marked now. */
+    const marked = async (parent?: string) => {
+      const dir = harness();
+      execution(dir, ENDED, Date.now() - 3 * HOUR, Date.now() - 2 * HOUR);
+      const plain = mintRunId();
+      row(dir, plain, "running", { session: OWN, execution: ENDED });
+      log(dir, OWN, [stamp(plain)]);
+      const run = mintRunId();
+      const by = parent !== undefined ? { parent } : {};
+      row(dir, run, "running", { session: PARENT, execution: AFTER, ...by });
+      await mark(dir, run);
+      return { dir, run };
+    };
+    /** Home's saved runs model, changed as a longer ledger would have left it. */
+    const modelOf = async (dir: string, change: (state: RunsState) => void) => {
+      const hangarRoot = scratch();
+      const harnesses = [{ id: HRN, dir }];
+      await projectOnce({ hangarRoot, harnesses, now: USED, projections: [RUNS_PROJECTION] });
+      const file = join(hangarRoot, CACHE_INDEX_DIR, projectionRel(HRN, "runs"));
+      const saved = JSON.parse(readFileSync(file, "utf8")) as { state: RunsState };
+      change(saved.state);
+      writeFileSync(file, JSON.stringify(saved));
+      return { hangarRoot };
+    };
+    const kept = (dir: string, over: Partial<PeopleMarkDeps> = {}) => {
+      const marks = checkOf(dir, over);
+      return [...ALL, ENDED].filter((id) => marks.why(id) !== undefined);
+    };
+
+    test("a marked run of another conversation, from before it, counts for nothing", async () => {
+      const { dir, run } = await marked();
+      const first = ago(9);
+      row(dir, first, "running", { session: ELSEWHERE, execution: AFTER });
+      await mark(dir, first);
+      const old = ago(4);
+      log(dir, PARENT, [stamp(old), stamp(run)]);
+      expect([checkOf(dir).why(old), kept(dir)]).toEqual(["mark", [AFTER]]);
+      // It counts where a log that can't be read may say that it started this one.
+      put(dir, `sessions/${TORN}.jsonl`, '{"kind":"run_stamp","payl\n');
+      expect(kept(dir)).toEqual([...SINCE, ENDED]);
+      const gone = await modelOf(dir, (state) => {
+        expect(Reflect.deleteProperty(state.runs, first)).toBe(true);
+        state.goneMarks = { [first]: { marked: "people", session: ELSEWHERE } };
+      });
+      expect(kept(dir, gone)).toEqual([...SINCE, ENDED]);
+      // None of the harness is from before this one.
+      const older = ago(10);
+      log(dir, PARENT, [stamp(older), stamp(run)]);
+      expect(kept(dir)).toEqual([AFTER]);
+    });
+
+    test("nor does the job that the marked run is of, which began before it", async () => {
+      const job = ago(9);
+      const { dir, run } = await marked(job);
+      row(dir, job, "running", { execution: AFTER });
+      await mark(dir, job);
+      log(dir, PARENT, [stamp(ago(4)), stamp(run, job)]);
+      expect(kept(dir)).toEqual([AFTER]);
+    });
+
+    test("one that started its conversation counts, whatever marked run carried that on since", async () => {
+      const { dir, run } = await marked();
+      const [first, child, old] = [ago(9), ago(8), ago(4)];
+      row(dir, first, "running", { session: ELSEWHERE, execution: AFTER });
+      await mark(dir, first);
+      log(dir, ELSEWHERE, [stamp(first), started(child, PARENT)]);
+      log(dir, PARENT, [stamp(child, first), stamp(old), stamp(run)]);
+      expect(kept(dir)).toEqual([...SINCE, ENDED]);
+      // So does one whose sub-agent's conversation that one started.
+      log(dir, ELSEWHERE, [stamp(first), started(child, CHILD)]);
+      log(dir, CHILD, [stamp(child, first), started(ago(7), PARENT)]);
+      log(dir, PARENT, [stamp(old), stamp(run)]);
+      expect(kept(dir)).toEqual([...SINCE, ENDED]);
+    });
+
+    test("a start that a feed reads later counts for what it was asked before", async () => {
+      const { dir, run } = await marked();
+      const first = ago(9);
+      row(dir, first, "running", { session: ELSEWHERE, execution: AFTER });
+      await mark(dir, first);
+      log(dir, PARENT, [stamp(ago(4)), stamp(run)]);
+      let now = USED;
+      const deps = { hangarRoot: scratch(), now: () => now };
+      const live = liveExecutionShown(deps, undefined, HRN, dir, ENDED);
+      expect([live.prose(), live.event({ runId: mintRunId() })]).toEqual([true, true]);
+      now += LIVE_MARKS_REFRESH_MS;
+      expect(live.prose()).toBe(true);
+      log(dir, ELSEWHERE, [stamp(first), started(mintRunId(), PARENT)]);
+      // The line of a run that nothing tells of has the logs read again.
+      expect([live.event({ runId: mintRunId() }), live.prose()]).toEqual([false, false]);
+    });
+
+    test("one that the model remembers counts as one that it holds", async () => {
+      const { dir, run } = await marked();
+      const [first, old] = [ago(5), ago(4)];
+      row(dir, first, "running", { session: PARENT, execution: AFTER });
+      await mark(dir, first);
+      // No log says that it was in the conversation: its rows do, or what is left of them.
+      log(dir, PARENT, [stamp(old), stamp(run)]);
+      const gone = await modelOf(dir, (state) => {
+        expect(Reflect.deleteProperty(state.runs, first)).toBe(true);
+        state.goneMarks = { [first]: { marked: "people", session: PARENT } };
+      });
+      expect([kept(dir), kept(dir, gone)]).toEqual([
+        [...SINCE, ENDED],
+        [...SINCE, ENDED],
+      ]);
+    });
+
+    test("nor does it keep them all where the model let go of what it ran in", async () => {
+      const { dir, run } = await marked();
+      const first = ago(9);
+      row(dir, first, "running", { session: ELSEWHERE, execution: AFTER });
+      await mark(dir, first);
+      const [old, later] = [ago(4), mintRunId()];
+      const gone = await modelOf(dir, (state) => {
+        state.goneExecutionsMax = later;
+      });
+      log(dir, PARENT, [stamp(old), stamp(run)]);
+      expect([checkOf(dir, gone).why(old), kept(dir, gone)]).toEqual(["mark", [AFTER]]);
+      // What ran in it after the mark may have run in any.
+      log(dir, PARENT, [stamp(old), stamp(run), stamp(later)]);
+      expect(kept(dir, gone)).toEqual([...ALL, ENDED]);
+    });
+
+    test("but one from before its mark that used notes does, where it is not known what it ran in", async () => {
+      const { dir, run } = await marked();
+      const [starter, child] = [ago(5), ago(4)];
+      log(dir, PARENT, [stamp(starter), started(child, CHILD), stamp(run)]);
+      log(dir, CHILD, [stamp(child, starter)]);
+      row(dir, child, "running", { session: CHILD, execution: BEFORE });
+      const gone = await modelOf(dir, (state) => {
+        expect(Reflect.deleteProperty(state.runs, child)).toBe(true);
+        state.goneExecutionsMax = child;
+      });
+      expect([checkOf(dir, gone).why(child), kept(dir, gone)]).toEqual(["mark", [AFTER]]);
+      await touch(dir, CHILD, child);
+      expect([checkOf(dir, gone).why(child), kept(dir, gone)]).toEqual(["mark", [...ALL, ENDED]]);
+    });
+
+    test("a sub-agent's run ran where its starter did, which is asked by its own time", async () => {
+      const { dir, run } = await marked();
+      const [starter, child] = [ago(5), ago(4)];
+      log(dir, LATER, [stamp(starter), started(child, PARENT)]);
+      log(dir, PARENT, [stamp(child, starter), stamp(run)]);
+      const gone = await modelOf(dir, (state) => {
+        state.goneExecutionsMax = starter;
+      });
+      expect([checkOf(dir, gone).why(child), kept(dir, gone)]).toEqual(["mark", [AFTER]]);
+      const next = mintRunId();
+      log(dir, LATER, [stamp(starter), started(next, PARENT)]);
+      log(dir, PARENT, [stamp(run), stamp(next, starter)]);
+      expect(kept(dir, gone)).toEqual([...ALL, ENDED]);
+    });
+  });
+
+  test("how many runs a conversation has with no rows adds no more than each of them", async () => {
+    const grows = await growth((turns) => {
+      const dir = scratch();
+      const run = mintRunId();
+      row(dir, run, "running", {
+        session: PARENT,
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      });
+      row(dir, mintRunId(), "running", { execution: AFTER });
+      const old = Array.from({ length: turns }, () => mintRunId({ now: USED - HOUR }));
+      log(dir, PARENT, [...old.map((each) => stamp(each)), stamp(run)]);
+      const marks = checkOf(dir);
+      return () => expect(marks.why(AFTER)).toBeUndefined();
+    }, 60);
+    expect(grows).toBeLessThan(IN_PROPORTION);
+  }, 60_000); // up to two hundred and forty runs in one log
+
   test("a run's own rows decide once they land, in a feed that is open too, whatever its parent", async () => {
     const dir = harness();
     const [first, run] = [mintRunId(), mintRunId()];
@@ -1401,9 +2729,10 @@ describe("where a touched sub-agent ran", () => {
       // A row of its own says where.
       row(dir, quiet, "running", { execution: AFTER });
       expect([parent, all(dir)]).toEqual([parent, [DURING, AFTER]]);
-      // A later stamp that can't be read may be of a run in any of them since the use.
+      // A later stamp that can't be read may be of a run in any of them since the use, and a run
+      // whose rows name no conversation may be of one that can't be placed, whenever it ran.
       const torn = await carriedOn([logLine("run_stamp", { run: "?" }, iso(USED + HOUR))], parent);
-      expect([parent, all(torn)]).toEqual([parent, [...SINCE, BETWEEN]]);
+      expect([parent, all(torn)]).toEqual([parent, [BEFORE, ...SINCE, BETWEEN]]);
     }
     // One that a run with rows started ran where that did.
     const placed = await carriedOn([]);
@@ -1681,9 +3010,12 @@ describe("where a touched sub-agent ran", () => {
     cut = true;
     expect(refreshed()).toEqual([false]);
     expect([count.walks, count.stamps]).toEqual([1, 2 * kids.length]);
-    // For each of them at most itself and its two runs, and its own run, at each of five looks.
+    // At each of five looks, to place each of them at most itself and its two runs, and its own
+    // run; and for the one question each of the runs is asked, those only a log tells of among
+    // them, at most three of it.
+    const runs = 3 * kids.length + 2;
     expect(count.looks).toBeGreaterThan(0);
-    expect(count.looks).toBeLessThanOrEqual(5 * 4 * kids.length);
+    expect(count.looks).toBeLessThanOrEqual(5 * (4 * kids.length + 3 * runs));
   }, 20_000); // two reads of twenty-one logs and their records, on a busy runner
 });
 

@@ -8,6 +8,11 @@
  * - {@link eraseVersions} removes the versions written in the named sessions. An article
  *   whose current version goes rolls back to the newest version left, or goes with it.
  *
+ * A version can say that a conversation wrote it and not which (`writerLost`, or a `createdBy`
+ * whose id is no session's). With `unnamed` it counts as written in one of the named sessions: a
+ * copy of a state directory leaves it out. Without, it is nobody's: an erasure takes only what is
+ * known to be one's, and names the article.
+ *
  * {@link wikiConversations} says which conversations wrote a wiki, and removes nothing.
  * {@link renewIndex} brings `index.json` up to the articles that are there.
  *
@@ -25,6 +30,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { SESSION_ID_RE } from "@crewhaus/control-contract";
 import { type ErasureGrant, erasureTargets } from "@crewhaus/control-contract/knowledge";
 import { openForReadSync, resolveContained, writeFileSafe } from "@crewhaus/tool-safety/fs";
 import {
@@ -192,6 +198,16 @@ function tryParse(text: string | undefined): WikiArticle | undefined {
   }
 }
 
+/** Whether a version says that a conversation wrote it, and not which one. */
+const isUnnamed = ({ createdBy, writerLost }: WikiArticle): boolean =>
+  createdBy === undefined ? writerLost === true : !SESSION_ID_RE.test(createdBy.sessionId);
+
+/** Whether a version was written in one of `sessions`; with `unnamed`, or nobody can say which. */
+const writtenIn =
+  (sessions: ReadonlySet<string>, { unnamed }: { readonly unnamed: boolean }) =>
+  (article: WikiArticle): boolean =>
+    isUnnamed(article) ? unnamed : sessions.has(article.createdBy?.sessionId ?? "");
+
 /** What `index.json` says of the articles that are there. */
 function indexOf(files: Files): { readonly version: 1; readonly articles: object } {
   const articles: Record<string, unknown> = {};
@@ -257,10 +273,13 @@ export async function erase(
   });
 }
 
-/** Remove the versions written in these sessions, rolling an article back where it must be. */
+/**
+ * Remove the versions written in these sessions, and with `unnamed` those nobody can say the
+ * conversation of, rolling an article back where it must be.
+ */
 export async function eraseVersions(
   at: WikiErasureAt,
-  opts: { readonly sessions: readonly string[] },
+  opts: { readonly sessions: readonly string[]; readonly unnamed: boolean },
   grant: ErasureGrant,
 ): Promise<WikiErasure> {
   const targets = targetsOf(at, grant);
@@ -269,11 +288,11 @@ export async function eraseVersions(
       throw new WikiStoreError("this erasure does not name every conversation it was given");
     }
   }
-  const sessions = new Set(opts.sessions);
   const files = filesOf(at);
+  const isTheirs = writtenIn(new Set(opts.sessions), opts);
   const written = (article: WikiArticle | undefined): boolean =>
-    article?.createdBy !== undefined && sessions.has(article.createdBy.sessionId);
-  if (sessions.size === 0 || versionsWrittenIn(at, opts.sessions).length === 0) return NOTHING;
+    article !== undefined && isTheirs(article);
+  if (versionsWrittenIn(at, opts.sessions, opts).length === 0) return NOTHING;
   return locked(files, () => {
     let articles = 0;
     let versions = 0;
@@ -312,17 +331,21 @@ export async function eraseVersions(
   });
 }
 
-/** Every version written in these sessions, the current ones included. Reads only. */
+/**
+ * Every version written in these sessions, the current ones included, and with `unnamed` those
+ * nobody can say the conversation of. Reads only.
+ */
 export function versionsWrittenIn(
   at: WikiErasureAt,
   sessions: readonly string[],
+  options: { readonly unnamed: boolean },
 ): readonly { readonly slug: string; readonly version: number; readonly current: boolean }[] {
-  const wanted = new Set(sessions);
+  const isTheirs = writtenIn(new Set(sessions), options);
   const files = filesOf(at);
   const out: { slug: string; version: number; current: boolean }[] = [];
   const note = (slug: string, text: string | undefined, current: boolean): void => {
     const article = tryParse(text);
-    if (article?.createdBy === undefined || !wanted.has(article.createdBy.sessionId)) return;
+    if (article === undefined || !isTheirs(article)) return;
     out.push({ slug, version: article.version, current });
   };
   for (const slug of slugsIn(files)) {
@@ -374,6 +397,8 @@ export function renewIndex(at: WikiErasureAt): Promise<boolean> {
 export type WikiConversations = {
   /** Every conversation that wrote a version, current ones included, sorted. */
   readonly sessions: readonly string[];
+  /** The articles with a version that says a conversation wrote it and not which, by slug, sorted. */
+  readonly unnamed: readonly string[];
   /**
    * How many articles and versions are there and can't be told apart by who wrote them: one
    * that does not parse or is too large. An `index.json` that is no index is one too; one of
@@ -388,26 +413,31 @@ export type WikiConversations = {
  * Which conversations wrote this wiki. Reads only, and throws what a file it may not open
  * throws. A link in the store's folders is not followed and not counted here.
  *
- * First consumer: the erasure door's filter for a copy of a state directory, which leaves out
- * what any conversation wrote when it can't be told which of them used a person's profile.
+ * First consumers: the erasure door's filter for a copy of a state directory, which leaves out
+ * what any conversation wrote when it can't be told which of them used a person's profile, and
+ * the door itself, which names the articles nobody can say the writer of.
  */
 export function wikiConversations(at: WikiErasureAt): WikiConversations {
   const files = filesOf(at);
   const sessions = new Set<string>();
+  const unnamed = new Set<string>();
   let unread = 0;
-  const note = (rel: string): void => {
+  const note = (slug: string, rel: string): void => {
     const article = tryParse(files.read(rel));
     if (article === undefined) unread += 1;
+    else if (isUnnamed(article)) unnamed.add(slug);
     else if (article.createdBy !== undefined) sessions.add(article.createdBy.sessionId);
   };
   const slugs = slugsIn(files);
   for (const slug of slugs) {
-    note(articleRel(slug));
+    note(slug, articleRel(slug));
     const dir = versionsRel(slug);
-    for (const name of files.names(dir)) if (VERSION_FILE_RE.test(name)) note(join(dir, name));
+    for (const name of files.names(dir)) {
+      if (VERSION_FILE_RE.test(name)) note(slug, join(dir, name));
+    }
   }
   const known = new Set(slugs);
   const orphans = files.dirs("versions").filter((name) => !known.has(name));
   if (indexIn(files) === undefined) unread += 1;
-  return { sessions: [...sessions].sort(), unread, orphans };
+  return { sessions: [...sessions].sort(), unnamed: [...unnamed].sort(), unread, orphans };
 }

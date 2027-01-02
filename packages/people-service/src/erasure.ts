@@ -466,6 +466,7 @@ function doorResidue(plan: ErasurePlan, hrn: string): ErasureResidue[] {
       code: left.code as ErasureResidue["code"],
       hrn,
       ...(left.harness !== undefined ? { harness: left.harness } : {}),
+      ...(left.articles !== undefined ? { articles: left.articles } : {}),
     });
   }
   return out;
@@ -779,6 +780,7 @@ export async function planPersonErasure(
       r.harness ?? null,
       r.at ?? null,
       r.sessions ?? null,
+      r.articles ?? null,
     ]),
   ]);
   return {

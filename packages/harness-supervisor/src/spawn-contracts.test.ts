@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUN_CONTROL_SHAPES, mintId, mintRunId } from "@crewhaus/control-contract";
+import { argvWithoutWords } from "@crewhaus/control-records";
 import { createDedupStore } from "@crewhaus/durable-state";
 import { durabilityItems } from "@crewhaus/preflight";
 import { mergedSpawnEnv } from "./env-file";
@@ -11,7 +12,9 @@ import {
   API_RUN_SHAPES,
   DAEMON_ENTRY_TARGETS,
   DEDUP_STORE_ENV,
+  type RunOptions,
   SpawnPlanError,
+  type SpawnPlanInput,
   buildSpawnEnv,
   buildSpawnPlan,
   cliTwin,
@@ -769,6 +772,69 @@ describe("shared fleet env files (manager.envFiles)", () => {
     expect(plan.env["OVERRIDDEN"]).toBe("process");
     expect(plan.envFiles).toEqual(["../.env"]);
     expect(plan.envFileRefs.map((r) => r.scope)).toEqual(["shared"]);
+  });
+});
+
+describe("what of a plan's command line names nothing a person said", () => {
+  test("all of it but the prompt and a decision, in every plan there is", () => {
+    const WORDS = ["what did Pat say?", "yes, send it to Pat"];
+    const [withCli, compiled, daemon] = [
+      tempHarness(),
+      tempHarness({ bundle: "agent.ts" }),
+      tempHarness({ bundle: "daemon.ts" }),
+    ] as [string, string, string];
+    const crewhausBin = "/bin/crewhaus";
+    const [prompt, decision] = WORDS as [string, string];
+    // Every option of a run, so that a new one is given here and decided.
+    const options: Required<RunOptions> = {
+      model: "sonnet",
+      prompt,
+      budgetUsd: 2.5,
+      permissionMode: "default",
+      askMode: "park",
+      trace: "full",
+      streaming: true,
+      resumeSessionId: "sess_0123456789abcdef",
+    };
+    const runId = mintRunId();
+    const resume = { grun: "grun_0123456789abcdef", ckpt: "ckpt_0123456789abcdef", decision };
+    const base = { processEnv: {}, crewhausBin } as const;
+    const inputs: readonly SpawnPlanInput[] = [
+      { ...base, harnessDir: withCli, target: "cli", options },
+      ...Object.keys(options).map((key) => ({
+        ...base,
+        harnessDir: withCli,
+        target: "cli",
+        options: { [key]: options[key as keyof RunOptions] },
+      })),
+      { ...base, harnessDir: withCli, target: "cli", runClass: "mcp-server" },
+      {
+        ...base,
+        ...{ harnessDir: withCli, target: "cli", runClass: "mcp-server" as const },
+        ...{ mcpSse: true, ports: { port: 8080 } },
+      },
+      {
+        ...base,
+        ...{ harnessDir: withCli, target: "cli", apiRun: { runId, inputFile: "/tmp/in.json" } },
+      },
+      { processEnv: {}, harnessDir: compiled, target: "cli", options },
+      { ...base, harnessDir: compiled, target: "workflow" },
+      { ...base, harnessDir: compiled, target: "graph", apiRun: { runId, graphResume: resume } },
+      { ...base, harnessDir: daemon, target: "channel", ports: { port: 3000 } },
+      { ...base, harnessDir: daemon, target: "crew", briefFile: "/tmp/brief.md" },
+    ];
+    const gone = new Map<string, readonly string[]>();
+    for (const input of inputs) {
+      const { argv } = buildSpawnPlan(input);
+      const at = argv.findIndex((word) => WORDS.includes(word));
+      const expected =
+        at === -1
+          ? argv
+          : argv.filter((_, i) => i !== at && !(argv[at - 1] === "--prompt" && i === at - 1));
+      expect([argv, argvWithoutWords(argv)]).toEqual([argv, expected]);
+      if (at !== -1) gone.set(argv[at] as string, argv);
+    }
+    expect([...gone.keys()].sort()).toEqual([...WORDS].sort());
   });
 });
 

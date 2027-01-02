@@ -883,7 +883,8 @@ describe("the row of an execution kept from the caller", () => {
       for (const [i, rows] of left.entries()) {
         expect(JSON.stringify(rows)).not.toContain(SESSION);
         expect(rows.find((each) => each["runId"] === EXECUTION)).toMatchObject({
-          argv: ["crewhaus", "run", "crewhaus.yaml", "--verbose"],
+          // No start is given that flag, so nobody knows what it or a word after it says.
+          argv: ["crewhaus", "run", "crewhaus.yaml"],
           exitCode: 0,
           endedAt: AT,
           hidden: ["people"],

@@ -33,6 +33,7 @@ import {
   readTouchedSessions,
   runStartersIn,
   startedByNothing,
+  starterFilesIn,
   subAgentsStartedBy,
   summaryRunsOf,
   touchedAnswerOf,
@@ -1079,6 +1080,41 @@ describe("runStartersIn: a conversation whose log is gone, by its saved summary"
     return dir;
   };
 
+  test("the files it is read from are the same until one is added, removed or changed, and none is opened", () => {
+    const [logs, second, index] = [tempDir(), tempDir(), saved({ [CHILD]: { runs: [] } })];
+    writeFileSync(join(logs, `${S1}.jsonl`), "{}\n");
+    const opened: string[] = [];
+    _setIoTapForTest({ open: (path) => opened.push(path) });
+    try {
+      const files = () => starterFilesIn([logs, second], { summaries: [index] });
+      const seen = [files()];
+      const changes: readonly (() => void)[] = [
+        () => appendFileSync(join(logs, `${S1}.jsonl`), "{}\n"),
+        () => writeFileSync(join(logs, `${CHILD}.jsonl`), ""),
+        () => writeFileSync(join(second, `${S1}.jsonl`), ""),
+        () => appendFileSync(join(index, `${CHILD}.json`), " "),
+        () => writeFileSync(join(index, `${S1}.json`), "{}"),
+        () => rmSync(join(index, `${CHILD}.json`)),
+        () => rmSync(join(logs, `${S1}.jsonl`)),
+        () => rmSync(second, { recursive: true }),
+        // A file where a folder was can't be listed.
+        () => writeFileSync(second, ""),
+      ];
+      for (const change of changes) {
+        change();
+        seen.push(files());
+        expect(files()).toBe(seen.at(-1) as string);
+      }
+      // A file of another name is none of them.
+      writeFileSync(join(logs, "notes.txt"), "");
+      expect(files()).toBe(seen.at(-1) as string);
+      expect([new Set(seen).size, opened]).toEqual([1 + changes.length, []]);
+      expect(starterFilesIn([logs, second])).not.toBe(files());
+    } finally {
+      _setIoTapForTest(undefined);
+    }
+  });
+
   test("answers as the stamps of that log would", () => {
     const runs = [{ run: KID, parent: RUN }, { run: RUN }];
     const found = runStartersIn(tempDir(), { summaries: saved({ [CHILD]: { runs } }) });
@@ -1159,7 +1195,7 @@ describe("runStartersIn: a conversation whose log is gone, by its saved summary"
     } finally {
       removeTempDirs();
     }
-  }, 60_000); // reads 128 MiB
+  }, 60_000); // reads 64 MiB
 
   test("one that can't be read whole counts, and one that names no runs doesn't", () => {
     const outside = join(tempDir(), "summary.json");
@@ -1864,6 +1900,137 @@ describe("what a touched run started, by the logs that are left", () => {
     expect(readTouchedSessions(root).sessions).toEqual([S1, CHILD].sort());
   });
 
+  describe("who ran in such a conversation, by the line of whichever log started that run", () => {
+    const [T, U] = [S2, UNTOUCHED];
+    const [T_RUN, A, U_RUN, B, C] = [PARENT_RUN, CHILD_RUN, OTHER_RUN, GRANDCHILD_RUN, ROOT];
+    const USED = Date.parse("2026-11-20T00:00:00.000Z");
+    const [EARLIER, LATER] = [USED - 60_000, USED + 60_000];
+    const start = (session: string, run: string, ts: unknown = LATER) => ({
+      kind: "sub_agent_start",
+      ts,
+      payload: { name: "helper", childSessionId: session, childRunId: run },
+    });
+    /** One touched, which started S1. Another conversation carried S1 on, and that run started CHILD. */
+    const logs = {
+      [T]: [stamp(T_RUN, undefined, LATER), start(S1, A)],
+      [U]: [stamp(U_RUN, undefined, LATER), start(S1, B)],
+      [CHILD]: [stamp(C, B, LATER)],
+    };
+    const used = row(T, { run: T_RUN });
+    const parentsOf = (root: string, run: string) =>
+      readTouchedSessions(root).rowless.find(({ id }) => id === run)?.parents;
+
+    test("with no log of its own; what that run started goes too, and who started it does not", () => {
+      const root = withLogs(logs, used);
+      const read = readTouchedSessions(root);
+      expect(read.runs).toEqual([T_RUN, A, B, C].sort());
+      expect(read.sessions).toEqual([S1, T, CHILD].sort());
+      expect(read.startedBy).toEqual([U_RUN]);
+      expect([read.unread, read.truncated, read.untold]).toEqual([0, false, undefined]);
+      expect(parentsOf(root, B)).toEqual([U_RUN]);
+      expect(read.lastUsed.get(CHILD)).toBe(LATER);
+      // The same of a state folder by itself.
+      const state = readTouchedSessions(join(root, ".crewhaus"), { layout: "state" });
+      expect(state).toEqual(read);
+    });
+
+    test("said by the run's own stamp too, it is said once", () => {
+      const own = { [S1]: [stamp(A, T_RUN, LATER), stamp(B, U_RUN, LATER)] };
+      const root = withLogs({ ...logs, ...own }, used);
+      expect(readTouchedSessions(root).runs).toEqual([T_RUN, A, B, C].sort());
+      expect(parentsOf(root, B)).toEqual([U_RUN]);
+      // And by its saved summary.
+      const saved = tempDir();
+      const runs = [{ run: B, parent: U_RUN }];
+      writeFileSync(join(saved, `${S1}.json`), JSON.stringify({ runs }));
+      const read = readTouchedSessions(withLogs(logs, used), { summaries: () => [saved] });
+      expect(read.runs).toEqual([T_RUN, A, B, C].sort());
+      expect(read.rowless.find(({ id }) => id === B)?.parents).toEqual([U_RUN]);
+    });
+
+    test("one with no run above it says the run, and takes no start from it that a record names", () => {
+      const bare = { ...logs, [U]: [start(S1, B)] };
+      expect(readTouchedSessions(withLogs(bare, used)).sessions).toEqual([S1, T, CHILD].sort());
+      expect(parentsOf(withLogs(bare, used), B)).toBeUndefined();
+      const root = withLogs({ ...logs, [T]: [start(S1, A)] }, used);
+      touched(root, [used, row(S1, { run: A, parent: T_RUN })]);
+      expect(parentsOf(root, A)).toEqual([T_RUN]);
+      // Nor does one below a stamp that can't be read.
+      writeFileSync(
+        join(root, ".crewhaus", "sessions", `${T}.jsonl`),
+        `${JSON.stringify(stamp(T_RUN))}\n{"kind":"run_stamp",\n${JSON.stringify(start(S1, A))}\n`,
+      );
+      expect(parentsOf(root, A)).toEqual([T_RUN]);
+    });
+
+    test("one from before the conversation's first use says nothing of it; one with no time does", () => {
+      // S1 used a profile itself, and nothing touched started it.
+      const only = (...lines: unknown[]) =>
+        readTouchedSessions(withLogs({ [U]: [stamp(U_RUN), ...lines] }, row(S1, { run: A }))).runs;
+      expect(only(start(S1, B, EARLIER))).toEqual([A]);
+      for (const ts of [USED, LATER, undefined]) expect(only(start(S1, B, ts))).toEqual([A, B]);
+      // The newest of its lines says when.
+      expect(only(start(S1, B, LATER), start(S1, B, EARLIER))).toEqual([A, B]);
+      expect(only(start(S1, B, undefined), start(S1, B, EARLIER))).toEqual([A, B]);
+    });
+
+    test("a damaged line counts in the log of a touched conversation alone", () => {
+      const damaged = (session: string) => {
+        const root = withLogs(logs, used);
+        appendFileSync(
+          join(root, ".crewhaus", "sessions", `${session}.jsonl`),
+          '{"kind":"sub_agent_start","payl\n',
+        );
+        return readTouchedSessions(root).unread;
+      };
+      expect([damaged(T), damaged(U)]).toEqual([1, 0]);
+    });
+
+    test("goes with what another state directory brings in", async () => {
+      const [from, to] = [withLogs(logs, used), tempDir()];
+      expect(await appendTouchedFrom(to, join(from, ".crewhaus"))).toBe(true);
+      const read = readTouchedSessions(to);
+      expect(read.sessions).toEqual([S1, T, CHILD].sort());
+      expect(read.runs).toEqual([T_RUN, A, B, C].sort());
+      const rows = readFileSync(join(to, controlPaths(to).peopleTouchedFile), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(rows).toContainEqual(expect.objectContaining({ session: S1, run: B, parent: U_RUN }));
+    });
+  });
+
+  test("each log is read once over the whole walk, also one a round comes back to", () => {
+    const [A, B, C] = [PARENT_RUN, CHILD_RUN, OTHER_RUN];
+    const root = withLogs(
+      { [S1]: [started(CHILD, B)], [CHILD]: [stamp(B, A)], [GRANDCHILD]: [stamp(C, B)] },
+      row(S1, { run: A }),
+    );
+    appendFileSync(
+      join(root, ".crewhaus", "sessions", `${S1}.jsonl`),
+      '{"kind":"sub_agent_start"\n',
+    );
+    append(runsLedger(root), { id: C, state: "running", session: GRANDCHILD, parent: B });
+    const read = readTouchedSessions(root);
+    expect(read.sessions).toEqual([S1, CHILD, GRANDCHILD].sort());
+    expect(read.unread).toBe(1);
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "opens only the logs that are there, in a folder that can be listed and not entered",
+    () => {
+      const root = withLogs({ [UNTOUCHED]: [stamp(OTHER_RUN)] });
+      touched(root, [row(S1), row(S2)]);
+      const folder = join(root, ".crewhaus", "sessions");
+      chmodSync(folder, 0o444);
+      try {
+        expect(readTouchedSessions(root).unread).toBe(1);
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+    },
+  );
+
   test("a chain of stamps that is still growing at the depth cap is truncated", () => {
     const chain = Array.from({ length: 12 }, (_, n) => ({
       run: `run_00000000000001${n.toString(16).padStart(2, "0")}`,
@@ -1914,6 +2081,36 @@ describe("a log is read once until it changes", () => {
     read = readTouchedSessions(root, { grants: [OTHER_GRANT] });
     expect(read.sessions).toEqual([CHILD]);
     expect(readTouchedSessions(root, { grants: [GRANT] }).sessions).toEqual([S1, S2, CHILD].sort());
+  });
+
+  test("nor is a log asked how it began, until it changes", () => {
+    const root = tempDir();
+    const run = mintRunId();
+    const stamp = (parent?: string) => ({ kind: "run_stamp", payload: { run, parent } });
+    const file = log(root, S1, [stamp()]);
+    const asked = () => {
+      let said: boolean | undefined;
+      const opened = logsOpened(() => {
+        said = startedByNothing(dirname(file), S1);
+      });
+      return [said, opened];
+    };
+    expect([asked(), asked(), asked()]).toEqual([
+      [true, [S1]],
+      [true, []],
+      [true, []],
+    ]);
+    log(root, S1, [stamp(mintRunId())]);
+    expect([asked(), asked()]).toEqual([
+      [false, [S1]],
+      [false, []],
+    ]);
+    // A line above the stamp that can't be read stays one.
+    writeFileSync(file, `{\n${JSON.stringify(stamp())}\n`);
+    expect([asked(), asked()]).toEqual([
+      [false, [S1]],
+      [false, []],
+    ]);
   });
 
   test("another file at the name, and a change that kept its size and time, are read again", async () => {
@@ -2375,6 +2572,31 @@ describe("the mark in a session folder", () => {
       writeFileSync(join(index, `${first}.json`), "");
       expect(ask()).toMatchObject({ opened: [first], read: { sessions: [S1, third] } });
       expect(ask()).toMatchObject({ opened: [], read: { untold: [first], unread: 0 } });
+    });
+
+    test("who started each run is told from what is kept of them too", () => {
+      const { index, save } = harness();
+      const logs = tempDir();
+      const ask = () => {
+        const opened: string[] = [];
+        _setIoTapForTest({ open: (given) => opened.push(given) });
+        try {
+          const { stamps, unread } = runStartersIn(logs, { summaries: index });
+          return { opened, runs: [...stamps.keys()].sort(), unread };
+        } finally {
+          _setIoTapForTest(undefined);
+        }
+      };
+      const [first, second] = ids as [string, string];
+      const all = [0, 1, 2, 3, 4].map((n) => `run_00000000000000d${n}`);
+      const files = ids.map((id) => `${id}.json`);
+      expect(ask()).toEqual({ opened: files, runs: all, unread: 0 });
+      expect(ask()).toEqual({ opened: [], runs: all, unread: 0 });
+      save(first, [{ run: "run_00000000000000d9" }]);
+      writeFileSync(join(index, `${second}.json`), "");
+      const runs = [...all.slice(2), "run_00000000000000d9"];
+      expect(ask()).toEqual({ opened: files.slice(0, 2), runs, unread: 1 });
+      expect(ask()).toEqual({ opened: [], runs, unread: 1 });
     });
 
     test("one that a question did not get to is untold by its id, and the next goes on there", () => {

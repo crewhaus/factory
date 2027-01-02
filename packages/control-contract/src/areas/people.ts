@@ -129,6 +129,7 @@ export const ERASURE_RESIDUE = deepFreeze([
   "origin-harness",
   "dream-reports",
   "unread-stores",
+  "unnamed-writers",
   "shared-elsewhere",
   "shared-unconfirmed",
   "pulled-unconfirmed",
@@ -361,6 +362,11 @@ export type ErasureResidue = {
   readonly harness?: string;
   /** The conversations that are not where their harness keeps its own, by id (`sess_…`). */
   readonly sessions?: readonly string[];
+  /**
+   * The articles with a version that says a conversation wrote it and not which, by slug: in the
+   * dry run and in the answer of the run that followed it, and in no record that is kept.
+   */
+  readonly articles?: readonly string[];
 };
 
 export type ErasureCounts = {

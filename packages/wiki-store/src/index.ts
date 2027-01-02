@@ -254,6 +254,11 @@ export type WikiFrontmatter = {
   /** The version number this one superseded (absent on version 1). */
   readonly supersedes?: number;
   readonly createdBy?: WikiCreatedBy;
+  /**
+   * The file says that a conversation wrote this version and not which: its `createdBy` names
+   * no session. Kept when the article is written again, as a `createdBy` is. Absent otherwise.
+   */
+  readonly writerLost?: true;
   /** Set when a person wrote this version; never inherited by the next one. */
   readonly author?: WikiAuthor;
   readonly status: WikiArticleStatus;
@@ -489,7 +494,9 @@ export function serializeArticle(article: WikiArticle): string {
               : {}),
           },
         }
-      : {}),
+      : frontmatter.writerLost === true
+        ? { createdBy: {} }
+        : {}),
     ...(frontmatter.author !== undefined
       ? {
           author: {
@@ -564,7 +571,11 @@ export function parseArticle(raw: string): WikiArticle {
     version: v["version"],
     sources: strArr(v["sources"]),
     ...(typeof v["supersedes"] === "number" ? { supersedes: v["supersedes"] } : {}),
-    ...(createdBy !== undefined ? { createdBy } : {}),
+    ...(createdBy !== undefined
+      ? { createdBy }
+      : Object.hasOwn(v, "createdBy")
+        ? { writerLost: true as const }
+        : {}),
     ...(author !== undefined ? { author } : {}),
     status,
     createdAt: isoTimestampOr(v["createdAt"]),
@@ -1165,7 +1176,9 @@ export function createWikiStore(opts: WikiStoreOptions): WikiStore {
               ? { createdBy: input.createdBy }
               : existing.createdBy !== undefined && input.author === undefined
                 ? { createdBy: existing.createdBy }
-                : {}),
+                : existing.writerLost === true && input.author === undefined
+                  ? { writerLost: true as const }
+                  : {}),
             ...(input.author !== undefined ? { author: input.author } : {}),
             status: input.status ?? existing.status,
             createdAt: existing.createdAt,

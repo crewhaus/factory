@@ -786,9 +786,9 @@ these on: they reach every harness that uses what each one names.
   stays with everyone who wrote it until it is cleared or emptied, a restore and a
   merge bring the notes along, and the note of the files stays out of such a copy.
   `crewhaus state restore --merge` also notes which conversations of the archive
-  used a profile before it brings a file in; where an archive can't say that for
-  certain, as one made with `--include-people` and without a record a copy goes
-  by, a restore and a merge note and say that it can't be told. In every
+  used a profile before it brings a file in; where an archive made with
+  `--include-people` lacks a record a copy goes by, a restore and a merge note
+  and say that it can't be told. In every
   harness, `--merge all` brings standing rules in only with the archive's
   `settings.json`, and leaves out settings that allow a call for good when the
   archive has no record of its standing rules; the command says how to take the

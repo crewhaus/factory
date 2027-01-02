@@ -1499,6 +1499,62 @@ describe("copies a push rewrote, and copies other harnesses keep", () => {
 });
 
 describe("a person's erasure", () => {
+  test("names an article with a version nobody can say the writer of, and removes nothing of it", async () => {
+    const s = await scene();
+    const articles = wiki(s.dir);
+    const fileOf = (...rel: string[]) => join(articles.path(), ...rel);
+    const loseWriter = (path: string): void => {
+      const text = readFileSync(path, "utf8");
+      writeFileSync(path, text.replace(/createdBy:\n {2}sessionId: .*/, "createdBy:"));
+      expect(readFileSync(path, "utf8")).not.toBe(text);
+    };
+    const other = { createdBy: { sessionId: "sess_00000000000000ee" } };
+    await articles.write({ slug: "nobody", title: "N", body: "left here", ...other });
+    loseWriter(fileOf("articles", "nobody.md"));
+    // Theirs goes back to one that doesn't say either.
+    await articles.write({ slug: "back", title: "B", body: "the one before", ...other });
+    await articles.write({
+      slug: "back",
+      title: "B",
+      body: `${PERSON} again`,
+      expectedVersion: 1,
+      createdBy: { sessionId: TALK },
+    });
+    loseWriter(fileOf("versions", "back", "1.md"));
+    const request: ErasureRequest = {
+      ...s.request,
+      items: [],
+      includeSources: true,
+      basis: { kind: "person", person: "psn_01jc0000000000000000000001", sessions: [TALK] },
+    };
+    const line = { code: "unnamed-writers", articles: ["back", "nobody"] } as const;
+    expect((await planErasure(request)).residue).toContainEqual(line);
+    const { receipt, residue, failed } = await run(request);
+    expect(failed).toEqual([]);
+    expect(residue).toContainEqual(line);
+    // The record that is kept says that there are some, and names none.
+    expect(receipt.residue).toContainEqual({ code: "unnamed-writers" });
+    expect(JSON.stringify(receipts(s.dir))).not.toContain("nobody");
+    expect((await articles.get("nobody"))?.body).toBe("left here");
+    expect((await articles.get("back"))?.body).toBe("the one before");
+    // One with a writer of its own on every version says nothing.
+    const other_ = await scene();
+    const residueOf = async (includeSources: boolean) =>
+      (await planErasure({ ...other_.request, includeSources })).residue;
+    const named = (residue: Awaited<ReturnType<typeof residueOf>>) =>
+      residue.filter(({ code }) => code === "unnamed-writers");
+    expect(named(await residueOf(true))).toEqual([]);
+    // Any erasure of what conversations left names them, on a harness with no people records too.
+    await wiki(other_.dir).write({ slug: "nobody", title: "N", body: "left here", ...other });
+    const file = join(wiki(other_.dir).path(), "articles", "nobody.md");
+    loseWriter(file);
+    expect(existsSync(join(other_.dir, ".crewhaus", "run", "control", "people"))).toBe(false);
+    expect(named(await residueOf(true))).toEqual([
+      { code: "unnamed-writers", articles: ["nobody"] },
+    ]);
+    expect(named(await residueOf(false))).toEqual([]);
+  }, 20_000); // two harnesses, and an erasure
+
   test("removes what their conversations left, the facts captured in them unmarked included", async () => {
     const s = await scene();
     const request: ErasureRequest = {

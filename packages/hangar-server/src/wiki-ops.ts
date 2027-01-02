@@ -228,10 +228,6 @@ export function headingTitle(body: string, fallback: string): string {
   return fallback;
 }
 
-/** The front matter of an article that parsed: what is above its body. */
-const frontmatterOf = (text: string): string => text.slice(0, text.indexOf("\n---", 4));
-const NAMES_WRITER_RE = /^["']?createdBy["']?\s*:/m;
-
 /**
  * Read one article file tolerantly. Nothing is written.
  *
@@ -278,10 +274,7 @@ function readArticleFile(
             },
       authorKind: parsed.author?.kind ?? null,
       malformed: false,
-      writerLost:
-        parsed.createdBy === undefined
-          ? NAMES_WRITER_RE.test(frontmatterOf(text))
-          : !SESSION_ID_RE.test(parsed.createdBy.sessionId),
+      writerLost: parsed.writerLost === true,
       truncated,
     };
   } catch {
@@ -548,10 +541,10 @@ function keptVersions(ctx: M3Context): (snapshot: ArticleRead) => boolean {
     hrn: ctx.entry?.id ?? UNREGISTERED_HRN,
   });
   return ({ createdBy, writerLost }) =>
-    writerLost
-      ? read.touchedSessions().any
-      : createdBy !== null &&
-        writtenWithProfile(read, { createdBy: { sessionId: createdBy.sessionId } });
+    writtenWithProfile(read, {
+      ...(createdBy !== null ? { createdBy: { sessionId: createdBy.sessionId } } : {}),
+      ...(writerLost ? { writerLost } : {}),
+    });
 }
 
 /**

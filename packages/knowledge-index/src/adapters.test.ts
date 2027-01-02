@@ -1,5 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
 import { isKnowledgeStore, parseKnowledgeId } from "@crewhaus/control-contract/knowledge";
@@ -719,6 +728,32 @@ describe("history", () => {
     expect(await facts()).toEqual([false]);
   });
 
+  test("a conversation started by a later run of a touched one's sub-agent is one, by the log that says who ran there", async () => {
+    const dir = tempDir();
+    const [later, next] = [mintRunId(), mintRunId()];
+    const started = (childRunId: string) => ({
+      kind: "sub_agent_start",
+      payload: { childSessionId: GONE_SESS, childRunId },
+    });
+    const STARTER = "sess_00000000000001ab";
+    const log = (session: string, line: unknown) =>
+      write(dir, `.crewhaus/sessions/${session}.jsonl`, `${JSON.stringify(line)}\n`);
+    log(SESS, started(mintRunId()));
+    log(STARTER, started(later));
+    log(OTHER_SESS, { kind: "run_stamp", payload: { run: next, parent: later } });
+    const planted = marker("later");
+    await ensureDigestKey(dir);
+    await memories(dir).remember(`${planted} pays late`, [], {
+      provenance: { sessionId: OTHER_SESS },
+    });
+    const listed = async () => JSON.stringify(await readItems({ ...reader(dir), limit: 50 }));
+    expect(await listed()).toContain(planted);
+    await touchedSession(dir, SESS);
+    const { has } = readOf(dir).touchedSessions();
+    expect([SESS, GONE_SESS, OTHER_SESS, STARTER].map(has)).toEqual([true, true, true, false]);
+    expect(await listed()).not.toContain(planted);
+  });
+
   test("which conversations used a profile is read where the harness keeps its session logs", async () => {
     const start = (child: string) =>
       `${JSON.stringify({ kind: "sub_agent_start", payload: { childSessionId: child } })}\n`;
@@ -793,6 +828,55 @@ describe("history", () => {
     expect((await offer())?.cliTwin).toContain("--to 3 ");
     await touchedSession(dir, SESS);
     expect((await offer())?.cliTwin).toContain("--to 2 ");
+  });
+
+  test("a version that names no conversation that wrote it counts as written with one, where one was used", async () => {
+    for (const writer of [
+      "createdBy:\n  sessionId: 7",
+      "createdBy:",
+      "createdBy:\n  sessionId: x",
+    ]) {
+      const dir = tempDir();
+      const articles = wiki(dir);
+      const id = "wiki~bot~-~terms";
+      const planted = marker("lost");
+      await articles.write({
+        slug: "terms",
+        title: "Terms",
+        body: `${planted} pays late`,
+        createdBy: { sessionId: SESS },
+      });
+      const current = join(articles.path(), "articles", "terms.md");
+      const text = readFileSync(current, "utf8");
+      writeFileSync(current, text.replace(`createdBy:\n  sessionId: ${SESS}`, writer));
+      expect(readFileSync(current, "utf8")).not.toBe(text);
+      const seen = async () => JSON.stringify(await readItem(reader(dir), id));
+      expect([writer, (await seen()).includes(planted)]).toEqual([writer, true]);
+      // Written over once: the version before still says that a conversation wrote it.
+      const later = async () => {
+        await articles.write({
+          slug: "terms",
+          title: "Terms",
+          body: "Thirty days.",
+          expectedVersion: 1,
+          author: { kind: "operator", via: "cli" },
+        });
+      };
+      const look = async () => {
+        const item = (await readItem(reader(dir), id))?.item;
+        const offered = item?.operations.find(({ op }) => op === "rollback")?.supported;
+        return [offered, (await readHistory(reader(dir), id)).map(({ version }) => version)];
+      };
+      const other = tempDir();
+      cpSync(dir, other, { recursive: true });
+      await touchedSession(other, OTHER_SESS);
+      const there = JSON.stringify(await readItems({ ...reader(other), limit: 50 }));
+      expect([writer, there.includes(planted)]).toEqual([writer, false]);
+      await later();
+      expect([writer, await look()]).toEqual([writer, [true, [1, 2]]]);
+      await touchedSession(dir, OTHER_SESS);
+      expect([writer, await look()]).toEqual([writer, [false, [2]]]);
+    }
   });
 
   test("a store that keeps none answers none", async () => {

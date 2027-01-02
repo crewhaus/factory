@@ -892,20 +892,29 @@ function notManaged(): V1Error {
   });
 }
 
+/** What stays, one line a code. The articles are this harness's own, as its wiki lists them. */
+function residueView(left: ErasurePlan["residue"]): KnowledgeErasePlan["residue"] {
+  const byCode = new Map<string, KnowledgeErasePlan["residue"][number]>();
+  for (const { code, until, articles } of left) {
+    byCode.set(code, {
+      ...byCode.get(code),
+      code,
+      ...(until !== undefined ? { until } : {}),
+      ...(articles !== undefined ? { articles } : {}),
+    });
+  }
+  return [...byCode.values()];
+}
+
 /** The plan as a person sees it: stores, counts and codes. No text, no folder, no harness. */
 function erasureView(plan: ErasurePlan): KnowledgeErasePlan {
   const targets = new Map<string, number>();
   for (const { store, copies } of plan.targets) {
     targets.set(store, (targets.get(store) ?? 0) + copies);
   }
-  const residue = new Map<string, string | undefined>();
-  for (const { code, until } of plan.residue) residue.set(code, until ?? residue.get(code));
   return {
     targets: [...targets].map(([store, count]) => ({ store, count })),
-    residue: [...residue].map(([code, until]) => ({
-      code,
-      ...(until !== undefined ? { until } : {}),
-    })),
+    residue: residueView(plan.residue),
     refusals: plan.refusals.map(({ item, reason }) => ({ item, reason })),
     digest: plan.digest,
   };
@@ -979,7 +988,7 @@ const erase: V1Handler = async (ctx) => {
         return {
           effects: done.receipt.effects,
           failed: done.failed.length > 0,
-          answer: { removed: done.receipt.counts },
+          answer: { removed: done.receipt.counts, residue: residueView(done.residue) },
         };
       };
     },

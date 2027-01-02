@@ -613,6 +613,7 @@ export {
   type KnowledgeCorrectRequest,
   type KnowledgeErasePlan,
   type KnowledgeErasePlanRequest,
+  type KnowledgeEraseResidue,
   type KnowledgeEraseRequest,
   type KnowledgeForgetRequest,
   type KnowledgeFreshness,

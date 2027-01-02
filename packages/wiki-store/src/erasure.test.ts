@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErasureGrant } from "@crewhaus/control-contract/knowledge";
-import { erase, eraseVersions, versionsWrittenIn } from "./erasure";
+import { erase, eraseVersions, versionsWrittenIn, wikiConversations } from "./erasure";
 import { createWikiStore } from "./index";
 
 let root: string;
@@ -117,6 +117,70 @@ describe("erase", () => {
   });
 });
 
+describe("a version that doesn't say which conversation wrote it", () => {
+  /** Make one file of an article say so, in each way there is. */
+  const loseWriter = (rel: string, how = "createdBy:"): void => {
+    const text = readFileSync(path(rel), "utf8");
+    writeFileSync(path(rel), text.replace(/createdBy:\n {2}sessionId: .*/, how));
+    expect(readFileSync(path(rel), "utf8")).not.toBe(text);
+  };
+  const LOST = [
+    "createdBy:",
+    "createdBy: {}",
+    "createdBy:\n  sessionId: 7",
+    "createdBy:\n  sessionId: x",
+  ];
+
+  test("counts as written in one of the conversations asked for where that is asked, and is no session's id", async () => {
+    for (const [i, how] of LOST.entries()) {
+      const slug = `notes-${i}`;
+      await article(slug, [
+        ["v1 stays", B],
+        ["v2 nobody's", B],
+        ["v3 nobody's", B],
+      ]);
+      loseWriter(join("versions", slug, "2.md"), how);
+      loseWriter(join("articles", `${slug}.md`), how);
+      await article(`alone-${i}`, [["nobody's", B]]);
+      loseWriter(join("articles", `alone-${i}.md`), how);
+      expect([how, wikiConversations(at())]).toMatchObject([
+        how,
+        { sessions: [B], unnamed: [`alone-${i}`, slug], unread: 0 },
+      ]);
+      const before = snapshot();
+      const no = { unnamed: false } as const;
+      expect(versionsWrittenIn(at(), [A], no)).toEqual([]);
+      const none = { articles: 0, versions: 0, rolledBack: 0 };
+      expect(await eraseVersions(at(), { sessions: [A], ...no }, grantFor([A]))).toEqual(none);
+      expect(snapshot()).toEqual(before);
+      // With no conversation to ask for too.
+      for (const sessions of [[A], []]) {
+        expect(versionsWrittenIn(at(), sessions, { unnamed: true })).toHaveLength(3);
+      }
+      expect(await eraseVersions(at(), { sessions: [], unnamed: true }, grantFor([]))).toEqual({
+        articles: 1,
+        versions: 3,
+        rolledBack: 1,
+      });
+      expect((await store().get(slug))?.body).toBe("v1 stays");
+      expect(await store().get(`alone-${i}`)).toBeNull();
+      expect(wikiConversations(at()).unnamed).toEqual([]);
+      expect(bytes()).not.toContain("nobody's");
+    }
+  });
+
+  test("is what an article goes back to when it is not asked for, and keeps saying so", async () => {
+    await article("notes", [
+      ["v1", B],
+      [`v2 ${MARKER}`, A],
+    ]);
+    loseWriter(join("versions", "notes", "1.md"));
+    await eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A]));
+    expect(await store().get("notes")).toMatchObject({ body: "v1", writerLost: true });
+    expect(wikiConversations(at()).unnamed).toEqual(["notes"]);
+  });
+});
+
 describe("eraseVersions", () => {
   test("rolls an article back to its newest remaining version", async () => {
     await article("notes", [
@@ -125,11 +189,11 @@ describe("eraseVersions", () => {
       ["v3 stays", B],
       [`v4 ${MARKER}`, A],
     ]);
-    expect(versionsWrittenIn(at(), [A])).toEqual([
+    expect(versionsWrittenIn(at(), [A], { unnamed: false })).toEqual([
       { slug: "notes", version: 4, current: true },
       { slug: "notes", version: 2, current: false },
     ]);
-    expect(await eraseVersions(at(), { sessions: [A] }, grantFor([A]))).toEqual({
+    expect(await eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A]))).toEqual({
       articles: 0,
       versions: 2,
       rolledBack: 1,
@@ -155,7 +219,7 @@ describe("eraseVersions", () => {
       [`${MARKER} one`, A],
       [`${MARKER} two`, A],
     ]);
-    expect(await eraseVersions(at(), { sessions: [A] }, grantFor([A]))).toEqual({
+    expect(await eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A]))).toEqual({
       articles: 1,
       versions: 2,
       rolledBack: 0,
@@ -168,7 +232,7 @@ describe("eraseVersions", () => {
 
   test("a kept current version keeps its place; a person's version is never one of a conversation's", async () => {
     await article("notes", [[`v1 ${MARKER}`, A], ["v2 by a person"]]);
-    expect(await eraseVersions(at(), { sessions: [A] }, grantFor([A]))).toEqual({
+    expect(await eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A]))).toEqual({
       articles: 0,
       versions: 1,
       rolledBack: 0,
@@ -181,7 +245,7 @@ describe("eraseVersions", () => {
   test("a re-run changes nothing, and a conversation that wrote nothing takes no lock", async () => {
     await article("notes", [["v1", B]]);
     const before = snapshot();
-    expect(await eraseVersions(at(), { sessions: [A] }, grantFor([A]))).toEqual({
+    expect(await eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A]))).toEqual({
       articles: 0,
       versions: 0,
       rolledBack: 0,
@@ -202,15 +266,15 @@ describe("an erasure acts only on its own grant", () => {
         grantFor(["jane", A], { store: "memory" }),
       ]) {
         await expect(erase(at(), "jane", grant)).rejects.toThrow("does not cover");
-        await expect(eraseVersions(at(), { sessions: [A] }, grant)).rejects.toThrow(
+        await expect(eraseVersions(at(), { sessions: [A], unnamed: false }, grant)).rejects.toThrow(
           "does not cover",
         );
       }
       await expect(erase(at(), "jane", grantFor([A]))).rejects.toThrow("does not name");
       await expect(erase(at(), "../jane", grantFor(["../jane"]))).rejects.toThrow("does not name");
-      await expect(eraseVersions(at(), { sessions: [A, B] }, grantFor([A]))).rejects.toThrow(
-        "does not name every conversation",
-      );
+      await expect(
+        eraseVersions(at(), { sessions: [A, B], unnamed: false }, grantFor([A])),
+      ).rejects.toThrow("does not name every conversation");
       await expect(
         erase({ rootDir: root, specName: ".." }, "jane", grantFor(["jane"], { spec: ".." })),
       ).rejects.toThrow("invalid specName");
@@ -231,7 +295,9 @@ describe("an erasure acts only on its own grant", () => {
       rmSync(path("versions"), { recursive: true });
       symlinkSync(outside, path("versions"));
       await expect(erase(at(), "jane", grantFor(["jane"]))).rejects.toThrow("refusing to erase");
-      await expect(eraseVersions(at(), { sessions: [A] }, grantFor([A]))).rejects.toThrow();
+      await expect(
+        eraseVersions(at(), { sessions: [A], unnamed: false }, grantFor([A])),
+      ).rejects.toThrow();
       expect(readFileSync(join(outside, "1.md"), "utf8")).toBe("theirs");
       expect(readFileSync(path("articles", "jane.md"), "utf8")).toContain(MARKER);
     } finally {

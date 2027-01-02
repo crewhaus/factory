@@ -994,6 +994,60 @@ describe("what an erasure reaches in a harness", () => {
     await expectErased(s);
   }, 30_000);
 
+  test("so is what a later run of that sub-agent's conversation started, by the log that says who ran there", async () => {
+    const s = await fleet();
+    const [CHILD, NEXT, STARTER] = ["c4", "c5", "c6"].map((end) => `sess_00000000000000${end}`) as [
+      string,
+      string,
+      string,
+    ];
+    const logOf = (id: string) => join(s.sessions, `${id}.jsonl`);
+    const start = (childRunId: string) => ({
+      kind: "sub_agent_start",
+      payload: { name: "helper", childSessionId: CHILD, childRunId },
+    });
+    const later = mintId("run");
+    writeFileSync(
+      logOf(S1),
+      `${readFileSync(logOf(S1), "utf8")}${JSON.stringify(start(mintId("run")))}\n`,
+    );
+    jsonl(logOf(STARTER), [start(later)]);
+    jsonl(logOf(NEXT), [
+      { kind: "run_stamp", payload: { run: mintId("run"), parent: later } },
+      { kind: "user_message", payload: { content: `${MARKER} passed on` } },
+    ]);
+    const plan = ok(await s.admin.planErasure(s.sam));
+    // Nothing is left of the one between: its log is gone.
+    expect(plan.stores["conversations"]).toBe(2);
+    ok(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" }));
+    expect([NEXT, STARTER].map((id) => existsSync(logOf(id)))).toEqual([false, true]);
+    await expectErased(s);
+  }, 30_000); // a grant's keys, and an erasure
+
+  test("an article that doesn't say which conversation wrote it stays, and is named to who asks and in no record", async () => {
+    const s = await fleet();
+    const store = createWikiStore({ specName: "bot", rootDir: join(s.crewhaus, "wiki") });
+    await store.write({
+      slug: "about-sam",
+      title: "T",
+      body: "left here",
+      createdBy: { sessionId: S1 },
+    });
+    const file = join(store.path(), "articles", "about-sam.md");
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace(/createdBy:\n {2}sessionId: .*/, "createdBy:"),
+    );
+    const line = { code: "unnamed-writers", hrn: s.A, articles: ["about-sam"] } as const;
+    const plan = ok(await s.admin.planErasure(s.sam));
+    expect(plan.residue).toContainEqual(line);
+    const done = ok(await s.admin.runErasure(s.sam, { nonce: plan.nonce, confirm: "Sam" }));
+    expect(done.residue).toContainEqual(line);
+    expect((await store.get("about-sam"))?.body).toBe("left here");
+    const kept = JSON.stringify(s.vault.readErasures());
+    expect([kept.includes("unnamed-writers"), kept.includes("about-sam")]).toEqual([true, false]);
+  }, 30_000); // a grant's keys, and an erasure
+
   test("a run whose cancel did not succeed stops the erasure, and it finishes once the run stopped", async () => {
     const s = await fleet();
     const cancel = s.ports.cancelRun;

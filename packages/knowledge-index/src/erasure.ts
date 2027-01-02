@@ -202,6 +202,7 @@ export type ErasureResidue = {
     | "dream-reports"
     | "unread-stores"
     | "unread-here"
+    | "unnamed-writers"
     | "shared-elsewhere"
     | "shared-unconfirmed"
     | "pulled-unconfirmed"
@@ -209,6 +210,11 @@ export type ErasureResidue = {
   readonly until?: string;
   /** The other harness it is in, or names, by name: never a path. */
   readonly harness?: string;
+  /**
+   * The articles of this harness with a version that says a conversation wrote it and not which,
+   * by slug. Said to who asks, and in no receipt: an article may be named for a person.
+   */
+  readonly articles?: readonly string[];
 };
 
 export type ErasureRefusal = { readonly item: string; readonly reason: string };
@@ -491,6 +497,8 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
   const scopes: ErasureScope[] = [];
   const steps: Step[] = [];
   const covered: unknown[] = [];
+  /** The articles with a version nobody can name the writer of. */
+  const unnamed = new Set<string>();
   /** One line per store and harness, however many places they keep it in. */
   const line = (
     store: ErasureTargetStore,
@@ -527,7 +535,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
       noteEntries(at, captured);
     }
     for (const base of [...bases].sort()) {
-      for (const left of leftBehind(read, base, sessions, couldNotLook)) {
+      for (const left of leftBehind(read, base, sessions, couldNotLook, unnamed)) {
         line(left.store, left.copies);
         covered.push([left.store, base, left.covers]);
         scopes.push(left.scope);
@@ -563,6 +571,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
   legacyShared(home, read, hashes);
   // After everything that reads a store here, so each thing it passed over is known.
   ownUnread(read, sessions.length > 0, couldNotLook);
+  if (unnamed.size > 0) covered.push(["unnamed", [...unnamed].sort()]);
   covered.push(["unread", [...unseen].sort(([a], [b]) => (a < b ? -1 : 1))]);
   // A shared line is removed only for a harness this erasure reaches, whose owner's check
   // applies: the one asked about, and each that pulled a copy. A line names its harness by
@@ -661,6 +670,7 @@ async function inventory(request: ErasureRequest): Promise<Inventory> {
     shared,
     unread,
     unseen: unseen.size > 0,
+    unnamed: [...unnamed].sort(),
     elsewhere,
     unconfirmed,
     person: person !== undefined && sessions.length > 0,
@@ -755,13 +765,15 @@ function ownUnread(read: HarnessRead, ofConversations: boolean, couldNotLook: Co
 
 /**
  * The summaries, wiki versions, working state and trash these conversations left in one
- * place. What is there and could not be looked in is told apart from what is not there.
+ * place. What is there and could not be looked in is told apart from what is not there, and the
+ * articles with a version nobody can name the writer of are added to `unnamed`.
  */
 function leftBehind(
   read: HarnessRead,
   base: string,
   sessions: readonly string[],
   couldNotLook: CouldNotLook,
+  unnamed: Set<string>,
 ): LeftBehind[] {
   const root = read.directory(base, "harness");
   if (root === undefined) return [];
@@ -788,7 +800,13 @@ function leftBehind(
   }
   for (const place of storePlaces(read, "wiki").filter((p) => p.root.base === base)) {
     const at = { rootDir: place.rootDir, specName: place.name };
-    const versions = held("wiki-versions", () => versionsWrittenIn(at, sessions), []);
+    // Nobody can say that a version is theirs which doesn't name its writer: it stays, and the
+    // article is named, also where the version another is rolled back to is such a one.
+    const theirs = { unnamed: false } as const;
+    const versions = held("wiki-versions", () => versionsWrittenIn(at, sessions, theirs), []);
+    for (const slug of held("wiki-versions", () => wikiConversations(at).unnamed, [])) {
+      unnamed.add(slug);
+    }
     for (const rel of [
       relOf(place.rel, "articles"),
       relOf(place.rel, "versions"),
@@ -804,7 +822,7 @@ function leftBehind(
       copies: versions.length,
       covers: [place.rel, versions],
       scope: { store: "wiki", root: at.rootDir, spec: at.specName, targets: sessions },
-      run: async (grant) => (await eraseVersions(at, { sessions }, grant)).versions,
+      run: async (grant) => (await eraseVersions(at, { sessions, ...theirs }, grant)).versions,
     });
   }
   for (const place of storePlaces(read, "state").filter((p) => p.root.base === base)) {
@@ -988,6 +1006,8 @@ function residueOf(at: {
   readonly unread: number;
   /** Whether a store of this harness could not be looked in whole. */
   readonly unseen: boolean;
+  /** The articles with a version that doesn't say which conversation wrote it. */
+  readonly unnamed: readonly string[];
   readonly elsewhere: boolean;
   readonly unconfirmed: number;
   /** A person's erasure, whose conversations it removes itself: computed from them. */
@@ -1034,6 +1054,7 @@ function residueOf(at: {
   );
   if (quoted) out.push({ code: "dream-reports" });
   if (at.unseen) out.push({ code: "unread-here" });
+  if (at.unnamed.length > 0) out.push({ code: "unnamed-writers", articles: at.unnamed });
   if (at.unread > 0) out.push({ code: "unread-stores" });
   if (at.elsewhere) out.push({ code: "shared-elsewhere" });
   if (at.unconfirmed > 0) out.push({ code: "shared-unconfirmed" });
@@ -1175,7 +1196,13 @@ export type ErasureReceipt = {
 };
 
 export type ErasureAnswer =
-  | { readonly ok: true; readonly receipt: ErasureReceipt; readonly failed: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly receipt: ErasureReceipt;
+      /** What stays, with the articles by name that the receipt only says there are. */
+      readonly residue: readonly ErasureResidue[];
+      readonly failed: readonly string[];
+    }
   | {
       readonly ok: false;
       readonly code: "unknown-grant" | "changed" | "receipt";
@@ -1282,7 +1309,7 @@ export async function executeErasure(
     ...(by !== undefined ? { by } : {}),
     ...(opts.cmd !== undefined ? { cmd: opts.cmd } : {}),
     counts,
-    residue: inv.residue,
+    residue: inv.residue.map(({ articles: _, ...left }) => left),
     effects,
   };
   const ledger = harnessLedger(request.harnessDir, {
@@ -1299,6 +1326,7 @@ export async function executeErasure(
   return {
     ok: true,
     receipt,
+    residue: inv.residue,
     failed,
   };
 }
@@ -1641,7 +1669,8 @@ class StateCopy {
 
   /**
    * Take the lines out of a record file that are not `own`, the kinds its writer has: a torn
-   * one, or another writer's, says no conversation. `edit` is asked of each that stays.
+   * one, or another writer's, says no conversation. `edit` is asked of each that stays. What is
+   * left ends its last line, so the next record is one of its own.
    */
   private editLines(
     rel: string,
@@ -1664,8 +1693,10 @@ class StateCopy {
       const left = edit(value);
       return [left === value ? line : JSON.stringify(left)];
     });
-    if (kept.length < lines.length) this.notRead(rel);
-    const next = kept.join("\n");
+    const isShorter = kept.length < lines.length;
+    if (isShorter) this.notRead(rel);
+    const left = kept.join("\n");
+    const next = isShorter && left !== "" && !left.endsWith("\n") ? `${left}\n` : left;
     if (this.writes && next !== text) this.write(rel, next);
   }
 
@@ -1710,10 +1741,11 @@ class StateCopy {
         // Versions whose article is gone are a part of their own, and the rest is read.
         for (const slug of orphans) this.drop(relOf(versions, slug));
         const from = this.touched.undetermined ? sessions : this.named;
-        const written = versionsWrittenIn(at, from).length;
+        // A version whose writer nobody can name goes with theirs.
+        const written = versionsWrittenIn(at, from, { unnamed: true }).length;
         if (this.writes && written > 0) {
           const scope = { store: "wiki" as const, root: rootDir, spec: name, targets: from };
-          await eraseVersions(at, { sessions: from }, this.grantFor(scope));
+          await eraseVersions(at, { sessions: from, unnamed: true }, this.grantFor(scope));
         }
         if (this.writes) await renewIndex(at);
         this.counts.wikiVersions += written;

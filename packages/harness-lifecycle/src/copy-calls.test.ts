@@ -239,6 +239,112 @@ describe("what a harness keeps of its calls and questions, in a copy", () => {
     }
   });
 
+  test("goes by what the text says, however it is written, and the rest keeps every letter", () => {
+    const [theirs, other] = [call("中文 é SECRET"), call("中é mine")];
+    /** As another writer may have: each letter past ASCII as an escape. */
+    const escaped = (value: unknown) =>
+      JSON.stringify(value).replace(
+        /[^ -~]/g,
+        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      );
+    put("sessions/approvals.jsonl", lines({ id: "appr_used", sessionId: USED, input: {} }));
+    put(RULES, lines({ ...rule("rule_used", "", { derivedFrom: "appr_used" }), pattern: theirs }));
+    const settings = {
+      hooks: { a: "é中" },
+      permissions: {
+        rules: [theirs, other].map((pattern) => ({ type: "alwaysAllow", pattern })),
+      },
+    };
+    const kept = { ...settings, permissions: { rules: settings.permissions.rules.slice(1) } };
+    for (const text of [JSON.stringify(settings), escaped(settings)]) {
+      put("settings.json", text);
+      const { rules, damaged } = callsLeftOut(dir, usedBy);
+      expect([rules, damaged]).toEqual([1, []]);
+      const copy = mkdtempSync(join(tmpdir(), "copy-calls-text-"));
+      cpSync(dir, copy, { recursive: true });
+      leaveOutConversationLines(copy, usedBy);
+      const left = readFileSync(join(copy, "settings.json"), "utf8");
+      rmSync(copy, { recursive: true });
+      expect(JSON.parse(left)).toEqual(kept);
+      expect(left).toContain("é中");
+    }
+    // The same of a rule's record, and of a start's command.
+    put(
+      RULES,
+      `${escaped({ ...rule("rule_used", "", { derivedFrom: "appr_used" }), pattern: theirs })}\n`,
+    );
+    put("settings.json", JSON.stringify(settings));
+    const argv = ["crewhaus", "run", "é中.yaml", "--prompt", "SECRET"];
+    put("run/runs.jsonl", lines({ runId: "exec_1", sessionId: USED, argv }));
+    leaveOutConversationLines(dir, usedBy);
+    expect([holding("SECRET"), JSON.parse(read("settings.json"))]).toEqual([[], kept]);
+    expect(JSON.parse(read("run/runs.jsonl")).argv).toEqual(argv.slice(0, 3));
+  });
+
+  test("goes where its bytes are no text, which is named, and a line beside it keeps its own", () => {
+    seed();
+    const no = Buffer.from([0xff, 0xfe]);
+    const cut = (text: string) => {
+      const [before, after] = text.split("@") as [string, string];
+      return Buffer.concat([Buffer.from(before), no, Buffer.from(after)]);
+    };
+    const settings = { permissions: { rules: [{ type: "alwaysAllow", pattern: call("@") }] } };
+    writeFileSync(join(dir, "settings.json"), cut(JSON.stringify(settings)));
+    const row = { runId: "exec_9", argv: ["crewhaus", "--prompt", "@"] };
+    const plain = lines({ runId: "exec_2", argv: ["crewhaus", "é中"], sessionId: PLAIN });
+    writeFileSync(
+      join(dir, "run/runs.jsonl"),
+      Buffer.concat([cut(`${JSON.stringify(row)}\n`), Buffer.from(plain)]),
+    );
+    expect(leaveOutConversationLines(dir, usedBy).damaged).toEqual([
+      "run/runs.jsonl",
+      "settings.json",
+    ]);
+    expect(existsSync(join(dir, "settings.json"))).toBe(false);
+    expect(read("run/runs.jsonl")).toBe(plain);
+  });
+
+  test("a start of theirs keeps what it was started with, and no word a person wrote", () => {
+    const G = "grun_00000000000000a1";
+    const program = ["bun", "--no-env-file", "dist/agent.ts"];
+    const cases: readonly (readonly [unknown, unknown])[] = [
+      [
+        [...program, "--resume", G, "SECRET"],
+        [...program, "--resume", G],
+      ],
+      [[...program, "--verbose", "SECRET", "--trace", "x"], program],
+      ["crewhaus run --prompt SECRET", []],
+    ];
+    const rows = cases.map(([argv], i) => ({ runId: `exec_${i}`, argv, sessionId: USED }));
+    const whole = { runId: "exec_9", argv: [...program, "--streaming"], sessionId: USED };
+    const other = { runId: "exec_8", argv: [...program, "--verbose", "mine"], sessionId: PLAIN };
+    put("run/runs.jsonl", lines(...rows, whole, other));
+    expect(leaveOutConversationLines(dir, usedBy)).toMatchObject({ questions: 3, damaged: [] });
+    const left = read("run/runs.jsonl")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).argv);
+    expect(left).toEqual([...cases.map(([, kept]) => kept), whole.argv, other.argv]);
+    // A line that can't be read may hold any word, whatever it has the look of.
+    for (const line of [
+      '{"runId":"exec_7","argv":["crewhaus","SECRET',
+      'run","c.yaml","--model","m","--prompt","SECRET"]}',
+      ',"run","c.yaml","--resume","grun_00000000000000a1","SECRET"],"startedAt":"x"}',
+      '{"runId":"exec_7","\\u0061rgv":["--prompt","SECRET',
+      'SECRET"],"startedAt":"x"}',
+      '{"runId":"exec_7","exitCode":',
+    ]) {
+      for (const text of [`${line}\n${lines(other, whole)}`, `${lines(other, whole)}${line}`]) {
+        put("run/runs.jsonl", text);
+        expect([line, leaveOutConversationLines(dir, usedBy).damaged]).toEqual([
+          line,
+          ["run/runs.jsonl"],
+        ]);
+        expect(read("run/runs.jsonl")).toBe(lines(other, whole));
+      }
+    }
+  });
+
   /** The patterns the settings at `root` still allow. */
   const allowedIn = (root: string): string[] =>
     JSON.parse(readFileSync(join(root, "settings.json"), "utf8"))

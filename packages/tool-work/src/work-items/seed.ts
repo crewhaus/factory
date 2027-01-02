@@ -10,11 +10,10 @@
  * field at its own origin. A harness whose spec lists no Work tool cannot read it, so such
  * an item cannot be started that way (`work_tools_absent`).
  */
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { UNNAMED_SESSION, createContinuityStore, writersOf } from "@crewhaus/continuity-store";
 import {
-  PEOPLE_MARKER,
+  mayBeMarkedFolder,
   mayHaveLostRecords,
   peopleHeldInHarness,
   touchedInHarness,
@@ -81,20 +80,23 @@ export function workSeed(
  * goals. Where nobody is on record for them and that may be lost, it is one nobody can name.
  * `logFolders` answers every folder the harness keeps session logs in, by its settings too, or
  * `undefined` when that can't be told, which counts as lost where the harness holds people
- * records, as in a copy of it; it is asked only then. Reads take no lock and create nothing.
+ * records, as in a copy of it. Whether it does is asked of `logPlaces` too, the folders its
+ * settings name, there or not: one that can't be looked in may be marked. Both are asked only
+ * then. Reads take no lock and create nothing.
  */
 export function continuityGoalSource(
   harnessDir: string,
   specName: string | undefined,
   goalId: string,
   logFolders: () => readonly string[] | undefined,
+  logPlaces: () => readonly string[],
 ): AdoptRead {
   const isLost = (): boolean => {
     const folders = logFolders();
     if (folders !== undefined) return mayHaveLostRecords(touchedInHarness(harnessDir, folders));
     // Every use marks the usual folder too, which may be a link that no walk of the state follows.
     const usual = join(harnessDir, ".crewhaus", "sessions");
-    return peopleHeldInHarness(harnessDir, []) || existsSync(join(usual, PEOPLE_MARKER));
+    return peopleHeldInHarness(harnessDir, []) || [usual, ...logPlaces()].some(mayBeMarkedFolder);
   };
   return async () => {
     const missing: WorkRefusal = {
