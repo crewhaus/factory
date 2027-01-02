@@ -49,10 +49,13 @@ export type ItemUse = {
   readonly tool?: string;
 };
 
-/** An item's uses, newest first, and how many saw a version older than the current one. */
+/** An item's uses, newest first, and the runs that saw a version older than the current one. */
 export type ItemUsage = KnowledgeUsage & {
   readonly uses: readonly ItemUse[];
-  /** Runs that used it after it was corrected: they recorded a version before the current one. */
+  /**
+   * Runs whose recorded version is below today's, from before the change as well as after it: the
+   * order of the two is not on record.
+   */
   readonly olderRuns: readonly string[];
 };
 

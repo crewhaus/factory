@@ -223,7 +223,12 @@ function identity(at = dir, hrn = HRN): void {
 function register(at = dir): string {
   return openHangarRegistry({ env }).upsert({ dir: at, specName: "bot", target: "cli" }).id;
 }
-async function used(run: string, localId: string, over: object = {}): Promise<void> {
+async function used(
+  run: string,
+  localId: string,
+  over: object = {},
+  store: "fact" | "wiki" = "fact",
+): Promise<void> {
   const key = await ensureDigestKey(dir);
   if (key.state !== "present") throw new Error(key.reason);
   append(harnessLedger(dir, { dir: controlPaths(dir).knowledgeUsageDir }), {
@@ -231,8 +236,8 @@ async function used(run: string, localId: string, over: object = {}): Promise<vo
     at: "2026-10-30T10:00:00.000Z",
     run,
     session: SESS,
-    item: await itemDigest(key.hmac, { store: "fact", backend: "local", spec: "bot", localId }),
-    store: "fact",
+    item: await itemDigest(key.hmac, { store, backend: "local", spec: "bot", localId }),
+    store,
     backend: "local",
     via: "recall",
     status: "included",
@@ -607,6 +612,16 @@ describe("usage", () => {
     expect(await run("usage run_zzz")).toBe(
       "No line names this run, so what it used isn't recorded.",
     );
+  });
+
+  test("the runs that saw an earlier version are named as that", async () => {
+    await seed();
+    await used("run_a", "billing-faq", { version: 1 }, "wiki");
+    await used("run_b", "billing-faq", { version: 2 }, "wiki");
+    const lines = (await run("usage wiki~bot~-~billing-faq")).split("\n");
+    expect(lines.filter((line) => line.includes("earlier") || line.includes("corrected"))).toEqual([
+      "  Used an earlier version: run_a",
+    ]);
   });
 });
 

@@ -13,12 +13,23 @@
  */
 import { createHash } from "node:crypto";
 import {
+  KNOWLEDGE_DECISIONS_MAX,
+  KNOWLEDGE_USES_MAX,
+  type KnowledgeItemUsage,
   type KnowledgeItemsQuery,
   type KnowledgeSummary,
   canonicalJson,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { foldUsage, readHistory, readItem, readItems, whyOf } from "@crewhaus/knowledge-index";
+import {
+  type ItemUse,
+  type UsageFold,
+  foldUsage,
+  readHistory,
+  readItem,
+  readItems,
+  whyOf,
+} from "@crewhaus/knowledge-index";
 import { backendsOf, fallbacksOf } from "../knowledge-backends";
 import { peopleMarksOf } from "../people-marks";
 import { liveSpecName, wikiAuthorityOf } from "../store-layout";
@@ -95,7 +106,7 @@ async function savedHere(
 }
 
 /** The query fields that choose which items a list holds. */
-const FILTERS = ["type", "status", "scope", "backend", "tag"] as const;
+const FILTERS = ["type", "status", "scope", "backend", "tag", "used"] as const;
 
 const itemsList: V1Handler = async (ctx) => {
   const entry = harnessOf(ctx);
@@ -126,7 +137,7 @@ const itemsList: V1Handler = async (ctx) => {
       message: `That is not a ${FILTERS.find((each) => each === name) ?? "filter"} this list knows.`,
     });
   }
-  const { type, status, scope, backend, tag } = filter.data as KnowledgeItemsQuery;
+  const { type, status, scope, backend, tag, used } = filter.data as KnowledgeItemsQuery;
   const asked = FILTERS.filter((name) => ctx.query[name] !== undefined);
   const page = (offset: number) =>
     readItems({
@@ -137,6 +148,7 @@ const itemsList: V1Handler = async (ctx) => {
         ...(scope !== undefined ? { scope } : {}),
         ...(backend !== undefined ? { backend } : {}),
         ...(tag !== undefined ? { tag } : {}),
+        ...(used !== undefined ? { used } : {}),
       },
       offset,
       limit,
@@ -172,9 +184,11 @@ const itemsList: V1Handler = async (ctx) => {
       freshness: read.freshness,
       notes: read.notes,
       ...(read.truncated !== undefined ? { truncated: read.truncated } : {}),
-      ...(asked.length > 0
-        ? emptyOf(read.items, "filtered", "Nothing here matches. Remove a filter to see more.")
-        : emptyOf(read.items, "no-data", "This harness hasn't kept anything yet.")),
+      ...(used !== undefined && !read.usageRecorded
+        ? emptyOf(read.items, "unsupported", "Which runs used what isn't recorded here yet.")
+        : asked.length > 0
+          ? emptyOf(read.items, "filtered", "Nothing here matches. Remove a filter to see more.")
+          : emptyOf(read.items, "no-data", "This harness hasn't kept anything yet.")),
     },
     scrubDir: dir,
   };
@@ -212,10 +226,40 @@ const NOT_RECORDED = "Which runs used this isn't recorded. That doesn't mean non
 const THREDZ_RECALL =
   "Only lines a run recalled from Thredz on its own are recorded, not what an agent looked up there.";
 
+/**
+ * What an answer names of the uses its caller may see: each one, the runs that saw an earlier
+ * version, and the decisions made in those runs. Everything comes from `shown`, so a run left
+ * out of it is in none of the three. A decision is named by its id, never by its tool.
+ */
+function namedUses(
+  fold: UsageFold,
+  shown: readonly ItemUse[],
+  olderRuns: readonly string[],
+): Pick<KnowledgeItemUsage, "uses" | "older" | "decisions" | "truncated"> {
+  const runs = new Set(shown.map((use) => use.run));
+  const decisions = fold.decisionsIn([...runs]);
+  const cut = shown.length > KNOWLEDGE_USES_MAX || decisions.length > KNOWLEDGE_DECISIONS_MAX;
+  return {
+    uses: shown.slice(0, KNOWLEDGE_USES_MAX).map(({ run, at, via, status, version }) => ({
+      run,
+      at,
+      via,
+      status,
+      ...(version !== undefined ? { version } : {}),
+    })),
+    older: olderRuns.filter((run) => runs.has(run)),
+    decisions: decisions
+      .slice(0, KNOWLEDGE_DECISIONS_MAX)
+      .map(({ decision, run, at }) => ({ decision, run, at })),
+    ...(cut ? { truncated: true } : {}),
+  };
+}
+
 const itemsUsage: V1Handler = async (ctx) => {
   const at = knowledgeAt(ctx);
   const found = await itemAt(ctx, at);
-  const used = await (await foldUsage(at.dir)).usageOf(found);
+  const fold = await foldUsage(at.dir);
+  const used = await fold.usageOf(found);
   const marks = peopleMarksOf(ctx.deps, ctx.access, at.entry.id, at.dir);
   const shown = used.uses.filter((use) => marks.listed(use.run));
   const last = shown[0]?.at;
@@ -227,6 +271,7 @@ const itemsUsage: V1Handler = async (ctx) => {
       recorded: used.recorded,
       runs: [...new Set(shown.map((use) => use.run))],
       ...(last !== undefined ? { lastUsedAt: last } : {}),
+      ...(used.recorded ? namedUses(fold, shown, used.olderRuns) : {}),
       // Which class was left out, never how many.
       ...(shown.length < used.uses.length ? { hidden: ["people"] } : {}),
       ...(!used.recorded ? { note: NOT_RECORDED } : thredz ? { note: THREDZ_RECALL } : {}),

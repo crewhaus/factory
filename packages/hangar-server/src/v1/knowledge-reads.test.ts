@@ -480,8 +480,201 @@ describe("which runs used an item", () => {
     expect(JSON.stringify(after.body)).not.toContain(people);
   });
 
+  describe("each use, the runs at an earlier version, and the decisions made in them", () => {
+    let own: { id: string; dir: string };
+    let base: string;
+    let path: string;
+    const [plain, people] = [mintRunId(), mintRunId()];
+    const at = (minute: number) => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString();
+    const digest = async () => {
+      const key = await ensureDigestKey(own.dir);
+      if (key.state !== "present") throw new Error(key.reason);
+      return itemDigest(key.hmac, {
+        store: "wiki",
+        backend: "local",
+        spec: "named",
+        localId: "hours",
+      });
+    };
+    const line = async (run: string, minute: number, version: number, status = "included") =>
+      append(harnessLedger(own.dir, { dir: controlPaths(own.dir).knowledgeUsageDir }), {
+        v: 1,
+        run,
+        at: at(minute),
+        session: SESSION,
+        item: await digest(),
+        store: "wiki",
+        backend: "local",
+        version,
+        via: "tool",
+        tool: "WikiGet",
+        status,
+      });
+    const decided = (rows: readonly (readonly [string, string])[]) => {
+      const dir = join(own.dir, ".crewhaus", "sessions", "approvals.d", "decisions");
+      mkdirSync(dir, { recursive: true });
+      const lines = rows.map(([decision, run], n) =>
+        JSON.stringify({
+          v: 1,
+          at: at(n),
+          event: "decide",
+          decision,
+          sessionId: SESSION,
+          runId: run,
+          tool: "SendMoney",
+          inputDigest: "a".repeat(64),
+          placesDigest: "b".repeat(64),
+          surface: "single-turn",
+        }),
+      );
+      writeFileSync(join(dir, "000001.jsonl"), `${lines.join("\n")}\n`);
+    };
+    const usage = async () => (await get("knowledge.items.usage", path)).body;
+
+    beforeAll(async () => {
+      own = await home.harness("named", {});
+      base = `/api/v1/harnesses/${own.id}/knowledge`;
+      path = `${base}/items/wiki~named~-~hours/usage`;
+      const articles = createWikiStore({
+        specName: "named",
+        rootDir: join(own.dir, ".crewhaus", "wiki"),
+      });
+      const article = { slug: "hours", title: "Hours" };
+      await articles.write({ ...article, body: "We open at eight." });
+      await articles.write({ ...article, body: "We open at nine.", expectedVersion: 1 });
+      for (const run of [plain, people]) {
+        const row = { id: run, state: "running", at: at(0), trigger: { kind: "api" } };
+        append(runsLedger(own.dir), row);
+      }
+      await line(plain, 1, 1);
+      await line(people, 2, 1);
+      await line(plain, 3, 2, "redacted");
+      decided([
+        ["appr_00000000000000a1", plain],
+        ["appr_00000000000000a2", people],
+      ]);
+    });
+
+    test("newest first, with how it got there; a decision by its id and never by its tool", async () => {
+      expect(await usage()).toEqual({
+        item: "wiki~named~-~hours",
+        recorded: true,
+        runs: [plain, people],
+        lastUsedAt: at(3),
+        uses: [
+          { run: plain, at: at(3), via: "tool", status: "redacted", version: 2 },
+          { run: people, at: at(2), via: "tool", status: "included", version: 1 },
+          { run: plain, at: at(1), via: "tool", status: "included", version: 1 },
+        ],
+        older: [plain, people].sort(),
+        decisions: [
+          { decision: "appr_00000000000000a2", run: people, at: at(1) },
+          { decision: "appr_00000000000000a1", run: plain, at: at(0) },
+        ],
+      });
+    });
+
+    test("a list by use: its words, its own page, and nothing new in a list without one", async () => {
+      const listed = async (query: string) =>
+        await get("knowledge.items.list", `${base}/items${query}`);
+      const older = await listed("?used=older");
+      expect((older.body["items"] as Row[]).map((row) => [row.id, row["usage"]])).toEqual([
+        ["wiki~named~-~hours", { runs: 2, lastUsedAt: at(3), recorded: true, older: 2 }],
+      ]);
+      const all = (await listed("")).body["items"] as Row[];
+      expect(all.map((row) => row["usage"])).toEqual([
+        { runs: 2, lastUsedAt: at(3), recorded: true },
+      ]);
+      expect((await home.call("GET", `${base}/items?used=least`)).status).toBe(400);
+      // Nothing recorded is its own answer, not a filter that hides everything.
+      const none = await get("knowledge.items.list", `${K}/items?used=most`);
+      expect(none.body).toMatchObject({
+        items: [],
+        total: 0,
+        empty: { reason: "unsupported", remedy: "Which runs used what isn't recorded here yet." },
+      });
+    });
+
+    test("a place in one list by use is a place in no other list", async () => {
+      const articles = createWikiStore({
+        specName: "named",
+        rootDir: join(own.dir, ".crewhaus", "wiki"),
+      });
+      await articles.write({ slug: "address", title: "Address", body: "In Leeds." });
+      const key = await ensureDigestKey(own.dir);
+      if (key.state !== "present") throw new Error(key.reason);
+      const record = {
+        store: "wiki",
+        backend: "local",
+        spec: "named",
+        localId: "address",
+      } as const;
+      append(harnessLedger(own.dir, { dir: controlPaths(own.dir).knowledgeUsageDir }), {
+        v: 1,
+        run: plain,
+        at: at(1),
+        session: SESSION,
+        item: await itemDigest(key.hmac, record),
+        store: "wiki",
+        backend: "local",
+        version: 1,
+        via: "recall",
+        status: "included",
+      });
+      const first = await get("knowledge.items.list", `${base}/items?used=most&limit=1`);
+      const ids = (body: Record<string, unknown>) => (body["items"] as Row[]).map((row) => row.id);
+      expect([first.body["total"], ids(first.body)]).toEqual([2, ["wiki~named~-~hours"]]);
+      const cursor = String(first.body["next"]);
+      const second = await get(
+        "knowledge.items.list",
+        `${base}/items?used=most&limit=1&cursor=${cursor}`,
+      );
+      expect(ids(second.body)).toEqual(["wiki~named~-~address"]);
+      // Taken to the plain list, which holds as many rows: it starts again.
+      const plainList = await get("knowledge.items.list", `${base}/items?limit=1&cursor=${cursor}`);
+      expect(plainList.body["next"]).toBeDefined();
+      const whole = await get("knowledge.items.list", `${base}/items?limit=1`);
+      expect(ids(plainList.body)).toEqual(ids(whole.body));
+    });
+
+    test("a run about a person is in none of them", async () => {
+      await recordRunSensitivity(own.dir, people, {
+        peopleProjection: [`home/person/${mintId("psn")}`],
+      });
+      const body = await usage();
+      expect(JSON.stringify(body)).not.toContain(people);
+      expect(body).toMatchObject({ runs: [plain], older: [plain], hidden: ["people"] });
+      expect((body["uses"] as unknown[]).length).toBe(2);
+      expect(body["decisions"]).toEqual([
+        { decision: "appr_00000000000000a1", run: plain, at: at(0) },
+      ]);
+    });
+
+    test("cut at its most, and says so", async () => {
+      for (let n = 0; n < 98; n++) await line(plain, 10 + n, 2);
+      const full = await usage();
+      expect([(full["uses"] as unknown[]).length, full["truncated"]]).toEqual([100, undefined]);
+      await line(plain, 200, 2);
+      const cut = await usage();
+      expect([(cut["uses"] as unknown[]).length, cut["truncated"]]).toEqual([100, true]);
+      expect((cut["uses"] as Row[])[0]).toMatchObject({ at: at(200) });
+    });
+
+    test("so are the decisions", async () => {
+      decided(Array.from({ length: 51 }, (_, n) => [`appr_${String(n).padStart(16, "0")}`, plain]));
+      const body = await usage();
+      const named = body["decisions"] as { decision: string }[];
+      expect([named.length, named[0]?.decision, body["truncated"]]).toEqual([
+        50,
+        "appr_0000000000000050",
+        true,
+      ]);
+    });
+  });
+
   test("nothing recorded is said, and is not a use of none", async () => {
     const res = await get("knowledge.items.usage", `${K}/items/${ids.fact}/usage`);
+    expect(Object.keys(res.body).sort()).toEqual(["item", "note", "recorded", "runs"]);
     expect(res.body).toMatchObject({ recorded: false, runs: [] });
     expect(String(res.body["note"])).toContain("isn't recorded");
   });
@@ -566,6 +759,7 @@ describe("reading", () => {
       K,
       `${K}/items`,
       `${K}/items?type=facts&limit=1`,
+      ...["most", "idle", "older"].map((used) => `${K}/items?used=${used}`),
       ...["", "/history", "/why", "/usage"].flatMap((tail) => [
         `${K}/items/${ids.fact}${tail}`,
         `${K}/items/wiki~reads~-~${ids.article}${tail}`,
