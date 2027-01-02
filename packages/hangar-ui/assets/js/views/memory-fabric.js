@@ -5,8 +5,8 @@
  * watchme analytics and the synthesize review, the learning panel, and
  * knowledge sync.
  *
- * The M1 reads (`views/memory.js`: facts/wiki/state/dream/watchme cards)
- * stay where they are and are rendered above this.
+ * The list of what a harness knows is the Memory page (`knowledge-items.js`), which links here:
+ * these are the tools that work on one store at a time.
  *
  * THE INVARIANT THIS SCREEN EXISTS TO MAKE VISIBLE: nothing here deletes.
  * Forgetting a fact writes a supersede tombstone with the operator's reason,
@@ -47,6 +47,7 @@ import { bindDraft, draftKey } from "../ui/draft.js";
 import { panelNav } from "../ui/panels.js";
 import { fmtCount, fmtPct, fmtRelativeTime, fmtUsd, usdFromMicros } from "../util.js";
 import { writeTwin } from "./control.js";
+import { jobButton } from "./jobs.js";
 import { openConflict } from "./spec-edit.js";
 
 const PANELS = [
@@ -58,6 +59,9 @@ const PANELS = [
   ["learning", "Learning"],
   ["knowledge", "Knowledge"],
 ];
+
+/** The panels' ids: `knowledge/memory/<id>` opens one. */
+export const PANEL_IDS = Object.freeze(PANELS.map(([id]) => id));
 
 // ---------------------------------------------------------------------------
 // pure helpers (unit-tested in hangar-ui/src/memory-fabric.test.ts)
@@ -1653,10 +1657,8 @@ async function dreamPanel(host, ctx) {
               ]),
             ),
           ),
-      el("p", {
-        class: "muted",
-        text: "Run now lives on the Memory tab's dream card above: it goes through the job queue, which is window-idempotent and run.lock-serialized, so it can never double-fire against the daemon's janitor.",
-      }),
+      // Through the job queue, as the schedule does: it never runs twice at once.
+      jobButton("Run now", ctx.id, "dream-run", undefined, undefined, ctx.dir),
     ]),
   );
 

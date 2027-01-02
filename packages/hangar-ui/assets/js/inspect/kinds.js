@@ -10,6 +10,7 @@
  */
 
 import { hrefFleet, hrefHarness } from "../router.js";
+import { idParts, knowledgeTitle } from "./knowledge-names.js";
 
 /** The tabs an object can have. Summary and Technical are every object's. */
 const SUMMARY = Object.freeze({ id: "summary", label: "Summary" });
@@ -35,6 +36,15 @@ export const CANONICAL_RUN_TABS = Object.freeze([
   TECHNICAL,
 ]);
 
+/** One thing a harness knows: what it says and why, where it was used, and what it was before. */
+export const KNOWLEDGE_TABS = Object.freeze([
+  Object.freeze({ id: "summary", label: "What it says" }),
+  Object.freeze({ id: "why", label: "Why it believes this" }),
+  Object.freeze({ id: "used", label: "Where it was used" }),
+  Object.freeze({ id: "history", label: "History" }),
+  TECHNICAL,
+]);
+
 /** The harness a ref is about: its id for a harness ref, else its scope. */
 export function harnessOfRef(ref) {
   if (ref === null || typeof ref !== "object") return null;
@@ -47,7 +57,8 @@ export function harnessOfRef(ref) {
  * tabs. `run` and `exec` open on Work › Runs: a run with its inspection views
  * (Summary, Timeline, Why did this happen?, Context used, Raw records, Live
  * events), an execution with the run view as its Timeline. A decision opens on
- * Overview › Needs you; a conversation and a work item list their runs.
+ * Overview › Needs you; a conversation and a work item list their runs. `title(ref)`, when a
+ * kind has one, is what the heading calls the object, from its id alone.
  */
 export const INSPECT_KINDS = Object.freeze({
   harness: {
@@ -110,6 +121,13 @@ export const INSPECT_KINDS = Object.freeze({
     noun: "Source",
     homeRoute: (ref) => hrefHarness(ref.scope, "work", "sources", ref.id),
     tabs: BASE_TABS,
+  },
+  knowledge: {
+    noun: "Knowledge item",
+    title: knowledgeTitle,
+    homeRoute: (ref) =>
+      hrefHarness(ref.scope, "knowledge", idParts(ref.id).store === "wiki" ? "wiki" : "memory"),
+    tabs: KNOWLEDGE_TABS,
   },
 });
 

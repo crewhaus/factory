@@ -384,7 +384,13 @@ describe("factCountLabel", () => {
 
 describe("the memory screens name only commands that run", () => {
   const VIEWS = join(import.meta.dir, "..", "assets", "js", "views");
-  const source = ["memory.js", "memory-fabric.js", "overview.js"]
+  const source = [
+    "knowledge-items.js",
+    "knowledge-summary.js",
+    "knowledge-wiki.js",
+    "memory-fabric.js",
+    "overview.js",
+  ]
     .map((name) => readFileSync(join(VIEWS, name), "utf8"))
     .join("\n");
 
@@ -409,7 +415,8 @@ describe("the memory screens name only commands that run", () => {
   });
 
   test("the scan read the real views", () => {
-    expect(source.split("crewhaus dream run crewhaus.yaml").length - 1).toBe(1);
-    expect(source.split("crewhaus watchme start").length - 1).toBeGreaterThan(0);
+    expect(source.split("crewhaus wiki write <slug>").length - 1).toBe(1);
+    expect(source).toContain('jobButton("Run now", ctx.id, "dream-run"');
+    expect(source.split('cliTwin("crewhaus compile")').length - 1).toBe(1);
   });
 });

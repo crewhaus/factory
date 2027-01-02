@@ -155,7 +155,8 @@ export const NOT_UPDATED = "This page could not be updated. Reload it to see wha
  * that can change it. Answers `{show, refresh, find}`: `refresh({focus})` is for what the
  * reader asked for, so it draws at once and puts focus on `focus` (a selector), else the
  * heading. It answers false when Home gave nothing to draw, and so does `ended`: what is on
- * screen is then older than what the reader just did, and the caller says so.
+ * screen is then older than what the reader just did, and the caller says so. A page whose
+ * read holds more stamps of its own than `snapshotAt` gives a `key` that leaves them out.
  *
  * An action of the page calls `began(name, words)` and then `ended(name, {redraw, from,
  * focus})`. While one runs nothing is redrawn, so what it says stays in front of the reader;
@@ -163,7 +164,17 @@ export const NOT_UPDATED = "This page could not be updated. Reload it to see wha
  * that ended draws at once, as `refresh` does, only where the reader still is: on `from`, its
  * button, or nowhere. A reader who has moved on is offered the change like any other.
  */
-export function livePage({ ctx, heading, body, read, draw, wants, words, stream = openRunStream }) {
+export function livePage({
+  ctx,
+  heading,
+  body,
+  read,
+  draw,
+  wants,
+  words,
+  key = keyOf,
+  stream = openRunStream,
+}) {
   const notice = el("div", { class: "project-notice" });
   body.before(notice);
   let shown = null;
@@ -180,7 +191,7 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
     // A read that began before the one on screen is older than it.
     if (turn < drawn) return;
     drawn = turn;
-    shown = keyOf(answer);
+    shown = key(answer);
     offered = false;
     clear(notice);
     draw(clear(body), answer, page);
@@ -236,7 +247,7 @@ export function livePage({ ctx, heading, body, read, draw, wants, words, stream 
           continue;
         }
         const held = holdsDraft(body) || notice.contains(active());
-        const what = changeOf({ shown, next: keyOf(answer), held });
+        const what = changeOf({ shown, next: key(answer), held });
         if (what === "offer") offer();
         if (what === "draw") {
           paint(turn, answer);

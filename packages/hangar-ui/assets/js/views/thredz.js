@@ -46,9 +46,13 @@ import {
 import { hrefHarness } from "../router.js";
 import { confirmAction } from "../ui/dialog.js";
 import { emptyFor } from "../ui/empty.js";
+import { announce } from "../ui/live.js";
 import { panelNav } from "../ui/panels.js";
+import { setPressed, toggleBtn } from "../ui/toggle.js";
 import { clampText, fmtRelativeTime } from "../util.js";
-import { twinGroup, writeTwin } from "./control.js";
+import { call, createAction, wasMade, whyNotMade } from "../v1.js";
+import { noteTwin, twinGroup, writeTwin } from "./control.js";
+import { identityModel, leftOutWords } from "./knowledge-models.js";
 
 /** The sub-tabs of the Thredz tab, in display order. */
 const PANELS = [
@@ -263,6 +267,72 @@ async function write(fn, okMessage) {
 }
 
 // ---------------------------------------------------------------------------
+// keys and what they reach
+// ---------------------------------------------------------------------------
+
+/**
+ * Each key a harness uses with Thredz: whose it is, where its value comes from (never the
+ * value), and what it can read and change. What it can't is a word and the reason, in Thredz's
+ * own terms: nothing here is a control that does nothing.
+ */
+export function keysView(status) {
+  if (status.declared !== true) {
+    return [el("p", { text: str(status.note, "This harness has no Thredz workspace.") })];
+  }
+  const keys = list(status, "identities").map(identityModel);
+  const left = leftOutWords(status.leftOut);
+  return [
+    ...keys.map((key) =>
+      el("section", { class: "know-key", "aria-label": key.name }, [
+        el("h4", { text: key.name }),
+        el("p", {}, [
+          dot(key.reachable ? "ok" : "warn", key.reach),
+          el("span", { class: "muted", text: ` · ${key.space} · ${key.source}` }),
+        ]),
+        key.note === null ? null : el("p", { text: key.note }),
+        key.objects.length === 0
+          ? null
+          : table(
+              ["What", "Read", "Change", "Why not"],
+              key.objects.map((o) =>
+                el("tr", null, [
+                  el("th", { scope: "row", text: o.object }),
+                  el("td", { text: o.read }),
+                  el("td", { text: o.write }),
+                  el("td", { text: o.reason }),
+                ]),
+              ),
+              `What ${key.name.charAt(0).toLowerCase()}${key.name.slice(1)} can do`,
+            ),
+      ]),
+    ),
+    left === null ? null : el("p", { text: left }),
+  ];
+}
+
+/** Read one harness's keys into `host`. Answers what Home said, or null when it said nothing. */
+async function readKeys(host, harness) {
+  host.replaceChildren(
+    el("p", { class: "muted", role: "status", text: "Asking Thredz what each key can do…" }),
+  );
+  const answer = await call("knowledge.thredz.status", { params: { h: harness } });
+  if (!answer.ok) {
+    host.replaceChildren(
+      el("p", { role: "status", text: answer.error?.message ?? "Home could not answer." }),
+    );
+    return null;
+  }
+  host.replaceChildren(...keysView(answer.body).filter((node) => node !== null));
+  return answer.body;
+}
+
+function keysCard(ctx) {
+  const host = el("div", {});
+  void readKeys(host, ctx.id);
+  return card("Keys and what they reach", [host]);
+}
+
+// ---------------------------------------------------------------------------
 // the per-harness tab
 // ---------------------------------------------------------------------------
 
@@ -272,6 +342,9 @@ export async function renderThredz(root, ctx) {
   const status = await callProxy(() => api.thredzStatus({ id: ctx.id }));
   clear(root);
   root.appendChild(statusCard(status, ctx));
+  if (status?.spec?.declared === true || status?.keyPresent === true) {
+    root.appendChild(keysCard(ctx));
+  }
   if (!status || status.keyPresent !== true) {
     root.appendChild(wiringCard(status));
     return;
@@ -279,10 +352,14 @@ export async function renderThredz(root, ctx) {
   const host = el("div", { class: "tab-section" });
   // `knowledge/thredz/<panel>` opens that panel; an unknown one opens the Wiki.
   const asked = ctx.route?.rest?.[0];
-  const state = { panel: PANELS.some(([id]) => id === asked) ? asked : "wiki" };
+  const state = {
+    panel: PANELS.some(([id]) => id === asked) ? asked : "wiki",
+    // `knowledge/thredz/wiki/<slug>` opens that article.
+    slug: asked === "wiki" ? (ctx.route?.rest?.[1] ?? null) : null,
+  };
   const paint = () => {
     clear(host).appendChild(skeleton(4));
-    void renderPanel(host, ctx, state.panel);
+    void renderPanel(host, ctx, state.panel, state.slug);
   };
   // The panel buttons update in place, so the one pressed keeps focus.
   const nav = panelNav({
@@ -291,6 +368,7 @@ export async function renderThredz(root, ctx) {
     current: state.panel,
     onSelect: (key) => {
       state.panel = key;
+      state.slug = null;
       ctx.setSub?.([key]);
       paint();
     },
@@ -300,8 +378,10 @@ export async function renderThredz(root, ctx) {
   paint();
 }
 
-function renderPanel(host, ctx, panel) {
-  if (panel === "wiki") return renderWikiPanel(host, ctx);
+function renderPanel(host, ctx, panel, slug = null) {
+  if (panel === "wiki") {
+    return renderWikiPanel(host, ctx, { q: "", semantic: false, slug });
+  }
   if (panel === "records") return renderRecordsPanel(host, ctx);
   if (panel === "plan") return renderPlanPanel(host, ctx);
   if (panel === "boards") return renderBoardsPanel(host, ctx);
@@ -524,7 +604,10 @@ async function renderArticle(host, ctx, state) {
     class: "btn btn-ghost",
     type: "button",
     text: "← all articles",
-    onClick: () => void renderWikiPanel(host, ctx, { ...state, slug: null }),
+    onClick: () => {
+      ctx.setSub?.(["wiki"]);
+      void renderWikiPanel(host, ctx, { ...state, slug: null });
+    },
   });
   const article = payload?.article && typeof payload.article === "object" ? payload.article : null;
   if (!article) {
@@ -897,6 +980,23 @@ function recordCreateCard(ctx, schemas, reload) {
   ]);
 }
 
+/** One record type's fields: what each holds, and what its value must be. */
+function fieldsTable(name, fields) {
+  if (fields.length === 0) return el("p", { class: "muted", text: "It has no fields of its own." });
+  return table(
+    ["Field", "Type", "Required", "Must be"],
+    fields.map((f) =>
+      el("tr", null, [
+        el("th", { scope: "row", text: str(f?.field, "—") }),
+        el("td", { text: str(f?.type, "any") }),
+        el("td", { text: f?.required === true ? "Yes" : "No" }),
+        el("td", { text: str(f?.constraint, "") }),
+      ]),
+    ),
+    `Fields of ${name}`,
+  );
+}
+
 function schemasCard(payload) {
   const schemas = list(payload, "schemas");
   return card(
@@ -913,16 +1013,19 @@ function schemasCard(payload) {
         : el(
             "ul",
             { class: "fact-list" },
-            schemas.map((s) =>
-              el("li", { class: "fact" }, [
-                el("div", { text: str(s.type, str(s.name, "—")) }),
-                el(
-                  "div",
-                  { class: "fact-meta" },
-                  chips(Object.keys(s.fields ?? s.properties ?? {})),
-                ),
-              ]),
-            ),
+            schemas.map((s) => {
+              const name = str(s.type, str(s.name, "—"));
+              return el("li", { class: "fact" }, [
+                el("div", { text: name }),
+                Array.isArray(s.readable)
+                  ? fieldsTable(name, s.readable)
+                  : el(
+                      "div",
+                      { class: "fact-meta" },
+                      chips(Object.keys(s.fields ?? s.properties ?? {})),
+                    ),
+              ]);
+            }),
           ),
     ],
     fetchedChip(payload),
@@ -1632,7 +1735,18 @@ async function renderGraphPanel(host, ctx) {
                   ]),
                 ),
               ),
-          el("p", { class: "muted", text: `${list(body, "edges").length} edges` }),
+          Array.isArray(body.rows) && body.rows.length > 0
+            ? el(
+                "ul",
+                { class: "fact-list", "aria-label": "What leads to what" },
+                body.rows.map((r) =>
+                  el("li", {
+                    class: "fact",
+                    text: `${str(r?.from, "—")} — ${str(r?.relation, "informs")} → ${str(r?.to, "—")}`,
+                  }),
+                ),
+              )
+            : el("p", { class: "muted", text: `${list(body, "edges").length} edges` }),
         ],
         fetchedChip(body),
       ),
@@ -1820,6 +1934,99 @@ function renderRotate(host, ctx, key, reload) {
 // the global explorer
 // ---------------------------------------------------------------------------
 
+/**
+ * Home's own setting: whether search finds what is kept in Thredz by its name. It is shown once
+ * Home has said how it is set, and a person who can't change it reads how it is set.
+ */
+function namesSwitch(host) {
+  const status = el("span", { class: "muted", role: "status" });
+  let enabled = false;
+  const words = "Let search find article and record names kept in Thredz";
+  const toggle = toggleBtn({
+    label: words,
+    pressed: false,
+    onToggle: async (next) => {
+      if (toggle.getAttribute("aria-disabled") === "true") return setPressed(toggle, enabled);
+      toggle.setAttribute("aria-disabled", "true");
+      const answer = await createAction("knowledge.thredz.index", {
+        body: { enabled: next },
+      }).run();
+      toggle.removeAttribute("aria-disabled");
+      if (!wasMade(answer)) {
+        setPressed(toggle, enabled);
+        status.textContent = ` ${whyNotMade(answer) ?? "It was not changed."}`;
+        return undefined;
+      }
+      enabled = next;
+      status.textContent = "";
+      announce(next ? "Search finds these names." : "Search leaves these names out.");
+      return undefined;
+    },
+  });
+  return {
+    async show(index) {
+      enabled = index?.enabled === true;
+      setPressed(toggle, enabled);
+      if (host.children.length > 0) return;
+      const me = await call("me.get");
+      if (host.children.length > 0) return;
+      const may = me.ok && me.body?.can?.["home.settings.manage"] === true;
+      host.append(
+        ...(may
+          ? [
+              el("p", {}, [toggle, status]),
+              noteTwin(
+                "`crewhaus api knowledge.thredz.index --body-file <file>` sends the same request.",
+              ),
+            ]
+          : [
+              el("p", {
+                text: enabled
+                  ? "Search finds article and record names kept in Thredz. An owner can change this."
+                  : "Search leaves out article and record names kept in Thredz. An owner can change this.",
+              }),
+            ]),
+      );
+    },
+  };
+}
+
+/** Each wired harness's keys, asked about only when a person opens that harness's line. */
+function checkKeysCard(harnesses) {
+  const wired = harnesses.filter((h) => h?.declared === true && str(h.id, "") !== "");
+  if (wired.length === 0) return null;
+  const index = el("div", {});
+  const names = namesSwitch(index);
+  return card("Keys and search", [
+    el("p", {
+      class: "muted",
+      text: "Opening one asks Thredz, with that harness's own key, what the key can do.",
+    }),
+    ...wired.map((h) => {
+      const body = el("div", { class: "fold-body" });
+      const fold = el("details", { class: "fold" }, [
+        el("summary", { class: "fold-summary" }, [
+          "Check keys",
+          el("span", { class: "muted", text: `: ${str(h.specName, h.id)}` }),
+        ]),
+        body,
+      ]);
+      let asked = false;
+      fold.addEventListener("toggle", () => {
+        if (!fold.open || asked) return;
+        asked = true;
+        void readKeys(body, h.id).then((answer) => {
+          // One that could not be read is asked again the next time it is opened.
+          if (answer === null) asked = false;
+          else void names.show(answer.index);
+        });
+      });
+      return fold;
+    }),
+    index,
+  ]);
+}
+
 /** The harness-less global explorer (`#/thredz`). */
 export async function renderThredzGlobal(root) {
   clear(root).appendChild(skeleton(5));
@@ -1897,4 +2104,6 @@ export async function renderThredzGlobal(root) {
           ),
     ]),
   );
+  const keys = checkKeysCard(harnesses);
+  if (keys !== null) root.appendChild(keys);
 }

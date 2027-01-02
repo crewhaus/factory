@@ -96,7 +96,6 @@ import jobsViewJs from "../../assets/js/views/jobs.js" with { type: "text" };
 import libraryGroupViewJs from "../../assets/js/views/library-group.js" with { type: "text" };
 import libraryViewJs from "../../assets/js/views/library.js" with { type: "text" };
 import memoryFabricViewJs from "../../assets/js/views/memory-fabric.js" with { type: "text" };
-import memoryViewJs from "../../assets/js/views/memory.js" with { type: "text" };
 import modelsViewJs from "../../assets/js/views/models.js" with { type: "text" };
 import needsYouViewJs from "../../assets/js/views/needs-you.js" with { type: "text" };
 import onboardingViewJs from "../../assets/js/views/onboarding.js" with { type: "text" };
@@ -209,7 +208,6 @@ export const homeAssets: Readonly<Record<string, HangarAsset>> = {
   "/assets/js/views/jobs.js": asset(jobsViewJs, "jobs.js"),
   "/assets/js/views/library.js": asset(libraryViewJs, "library.js"),
   "/assets/js/views/memory-fabric.js": asset(memoryFabricViewJs, "memory-fabric.js"),
-  "/assets/js/views/memory.js": asset(memoryViewJs, "memory.js"),
   "/assets/js/views/models.js": asset(modelsViewJs, "models.js"),
   "/assets/js/views/needs-you.js": asset(needsYouViewJs, "needs-you.js"),
   "/assets/js/views/onboarding.js": asset(onboardingViewJs, "onboarding.js"),

@@ -10,7 +10,11 @@ export class FakeNode {
   readonly listeners: Record<string, Array<(event: unknown) => unknown>> = {};
   readonly dataset: Record<string, string> = {};
   readonly style = { setProperty: (): void => undefined };
-  readonly classList = { add: (): void => undefined, remove: (): void => undefined };
+  readonly classList = {
+    add: (): void => undefined,
+    remove: (): void => undefined,
+    toggle: (): void => undefined,
+  };
   className = "";
   ownText = "";
   value = "";
@@ -118,9 +122,22 @@ export class FakeNode {
   querySelectorAll(tagName: string): readonly FakeNode[] {
     return under(this).filter((n) => n.tagName === tagName.toUpperCase());
   }
-  /** The first field under it: all a dialog looks for. */
-  querySelector(): FakeNode | null {
+  /**
+   * The first field under it, which is all a dialog looks for; or the first node a selector
+   * names by its tag alone or by one `data-` value.
+   */
+  querySelector(selector = "input"): FakeNode | null {
+    const named = /^\[data-([a-z]+)="(.*)"\]$/.exec(selector);
+    if (named !== null) {
+      return under(this).find((n) => n.dataset[named[1] as string] === named[2]) ?? null;
+    }
+    if (/^(?:a|button|h[1-6]|tbody|form)$/.test(selector)) {
+      return under(this).find((n) => n.tag === selector) ?? null;
+    }
     return under(this).find((n) => ["input", "select", "textarea"].includes(n.tag)) ?? null;
+  }
+  before(...nodes: FakeNode[]): void {
+    for (const node of nodes) this.parentNode?.insertBefore(node, this);
   }
   focus(): void {
     if (this.isConnected) fakeDocument.activeElement = this;

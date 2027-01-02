@@ -155,7 +155,8 @@ describe("unknown addresses are notfound, never a throw", () => {
       `#/h/${ID}/work/bogus`,
       `#/h/${ID}/setup/spec/extra`,
       `#/h/${ID}/work/runs/run_1/extra`,
-      `#/h/${ID}/knowledge/wiki`,
+      `#/h/${ID}/knowledge/wiki/notes/extra`,
+      `#/h/${ID}/knowledge/search/words`,
     ]) {
       expect(`${hash}:${parseRoute(hash).view}`).toBe(`${hash}:notfound`);
     }
@@ -191,9 +192,13 @@ describe("ROUTE_TEMPLATES", () => {
     // Setup › Delegations is the twenty-eighth; Work › Work items and an item's page
     // follow, then Setup › Access, then Setup › Authority, then Quality's Criteria,
     // Graders and Proof evidence, then Work › Sources and Work › Reports, each with its
-    // own page. One run's proof evidence is reached from the Proof evidence page's own
-    // list, so its captured form is not a template of its own.
-    expect(harnessTemplates.length).toBe(39);
+    // own page, and last Knowledge › Wiki, Search and Usage. One run's proof evidence is
+    // reached from the Proof evidence page's own list, so its captured form is not a
+    // template of its own.
+    expect(harnessTemplates.length).toBe(42);
+    for (const page of ["memory", "wiki", "wiki/:slug", "thredz", "search", "usage"]) {
+      expect(ROUTE_TEMPLATES).toContain(`#/h/:id/knowledge/${page}`);
+    }
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/criteria");
     expect(ROUTE_TEMPLATES).toContain("#/h/:id/quality/proof");
     expect(ROUTE_TEMPLATES).not.toContain("#/h/:id/quality/proof/:run");
@@ -223,8 +228,7 @@ describe("ROUTE_TEMPLATES", () => {
     ]) {
       expect(ROUTE_TEMPLATES).toContain(t);
     }
-    // The wiki article has no address without its slug, and the Overview has one address.
-    expect(ROUTE_TEMPLATES).not.toContain("#/h/:id/knowledge/wiki");
+    // The Overview has one address.
     expect(ROUTE_TEMPLATES).not.toContain("#/h/:id/overview");
   });
 

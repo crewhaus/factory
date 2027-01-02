@@ -88,12 +88,21 @@ let navigatedBefore = false;
 /** The address of the page on screen, without its `?inspect=`, once it has drawn. */
 let drawnPage = null;
 
+/** The address of the page being drawn, until it has drawn. */
+let drawingPage = null;
+
 /** The current address without its `?inspect=`. */
 const pageOf = () => withoutInspect(window.location.hash || "#/");
 
+/** The page on screen wrote its own query in the address: it is still the one that is there. */
+function pageMoved() {
+  if (drawnPage === null) drawingPage = pageOf();
+  else drawnPage = pageOf();
+}
+
 function dispatch(route) {
-  const page = pageOf();
   drawnPage = null;
+  drawingPage = pageOf();
   drawNav(route);
   // The screens that bind `?` for their own inbox sheet. Tracked here rather
   // than sniffed from the DOM so the ownership rule stays a pure input to the
@@ -103,7 +112,7 @@ function dispatch(route) {
   return navigator.navigate(route).then((outcome) => {
     if (outcome === "done") {
       navigatedBefore = true;
-      if (page === pageOf()) drawnPage = page;
+      if (drawingPage === pageOf()) drawnPage = drawingPage;
     }
     // `?inspect=<ref>` opens the inspector over the page it drew; no inspect, none open.
     if (outcome === "done" && route.view !== "inspect-ref") {
@@ -320,6 +329,7 @@ async function boot() {
       openSheet: () => openSheet(),
       installKeyboard: () => installKeyboard(),
       redispatch: () => dispatch(parseRoute(window.location.hash)),
+      pageMoved: () => pageMoved(),
       isSigningIn: () => signInShowing,
     });
     onUnauthorized((info) => {

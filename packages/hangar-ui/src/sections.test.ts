@@ -73,6 +73,11 @@ const UNIVERSAL = [
   "deployment",
   "files",
   "tools",
+  // What a harness knows is more than its memory: every shape can have datasets and documents.
+  "memory",
+  "wiki",
+  "search",
+  "usage",
   "plugins",
 ];
 
@@ -143,10 +148,21 @@ describe("the sections", () => {
     expect(subViewGroups(work).map((g) => g.group)).toEqual([null]);
   });
 
-  test("a hidden row is reachable by its link but never listed", () => {
-    expect(LISTED).not.toContain("wiki");
-    expect(rows("cli").map((r) => r.id)).not.toContain("wiki");
-    expect(router.parseRoute("#/h/x/knowledge/wiki/notes")["sub"]).toBe("wiki");
+  test("Knowledge lists its pages in order; the wiki's list and one article share a row", () => {
+    const knowledge = SECTIONS.find((s) => s.id === "knowledge") as Section;
+    expect(knowledge.views.map((r) => r.id)).toEqual([
+      "memory",
+      "wiki",
+      "thredz",
+      "search",
+      "usage",
+    ]);
+    expect(LISTED).toContain("wiki");
+    expect(router.parseRoute("#/h/x/knowledge/wiki")).toMatchObject({ sub: "wiki", rest: [] });
+    expect(router.parseRoute("#/h/x/knowledge/wiki/notes")).toMatchObject({
+      sub: "wiki",
+      wikiSlug: "notes",
+    });
   });
 });
 
@@ -167,7 +183,7 @@ describe("the matrix table itself", () => {
     expect(SHAPE_GATED_TABS).toEqual(fromRows);
     expect(router.SHAPE_GATED_TABS).toBe(SHAPE_GATED_TABS);
     expect(Object.keys(SHAPE_GATED_TABS).sort()).toEqual(
-      ["channels", "feedback", "memory", "schedule", "thredz"].sort(),
+      ["channels", "feedback", "schedule", "thredz"].sort(),
     );
     expect(Object.isFrozen(SHAPE_GATED_TABS)).toBe(true);
   });
@@ -210,23 +226,21 @@ describe("what each shape shows", () => {
   });
 
   test("an eval harness loses every screen whose block its schema cannot declare", () => {
-    expect(off("eval").sort()).toEqual(
-      ["channels", "feedback", "memory", "schedule", "thredz"].sort(),
-    );
+    expect(off("eval").sort()).toEqual(["channels", "feedback", "schedule", "thredz"].sort());
     // …while the screens an eval spec is actually about stay live.
     expect(on("eval")).toContain("datasets");
     expect(on("eval")).toContain("results");
   });
 
-  test("graph and the onchain shapes lose the same five", () => {
+  test("graph and the onchain shapes lose the same four", () => {
     for (const target of ["graph", "onchain", "onchain-game", "pipeline"]) {
       expect(`${target}:${off(target).sort().join(",")}`).toBe(
-        `${target}:channels,feedback,memory,schedule,thredz`,
+        `${target}:channels,feedback,schedule,thredz`,
       );
     }
   });
 
-  test("workflow keeps Memory for its continuity block but has no feedback loop", () => {
+  test("workflow has Memory as every shape has, and no feedback loop", () => {
     expect(on("workflow")).toContain("memory");
     expect(off("workflow")).toContain("feedback");
     expect(off("workflow")).toContain("schedule");
@@ -241,7 +255,7 @@ describe("what each shape shows", () => {
     }
   });
 
-  test("voice and browser keep the fabric they can declare and lose the rest", () => {
+  test("voice and browser lose only what they cannot declare", () => {
     expect(on("voice")).toContain("memory");
     expect(off("voice").sort()).toEqual(["channels", "feedback", "thredz"].sort());
     expect(off("browser").sort()).toEqual(["channels", "feedback", "schedule", "thredz"].sort());
@@ -279,7 +293,7 @@ describe("the gate fails open, and never silently", () => {
         gates += 1;
       }
     }
-    expect(gates).toBe(5);
+    expect(gates).toBe(4);
   });
 
   test("a disabled sub-view shows its row's plain sentence; a live one shows none", () => {
