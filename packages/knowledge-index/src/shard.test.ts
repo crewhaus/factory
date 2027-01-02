@@ -326,7 +326,12 @@ describe("what an index never holds", () => {
     const home = tempDir();
     const leaked = ["sk", "live", "a1B2".repeat(6)].join("_");
     await wiki(dir).write({ slug: "ops", title: `Ops ${leaked}`, body: `key ${leaked} here` });
+    // And one with a character nobody sees in it.
+    const piece = ["sk", "ant", "a1B2".repeat(3)].join("-");
+    const tail = "c3D4".repeat(6);
+    await wiki(dir).write({ slug: "split", title: "Split", body: `${piece}\u200B${tail} here` });
     await built(dir, home);
+    expect([holding(home, tail), holding(home, tail.toLowerCase())]).toEqual([[], []]);
     expect(holding(home, leaked)).toEqual([]);
     expect(holding(home, leaked.toLowerCase())).toEqual([]);
   });

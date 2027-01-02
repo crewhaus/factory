@@ -25,7 +25,8 @@ import {
   seeded,
   writtenBy,
 } from "./__test__/written-json";
-import { credentialStretches, maskText, queryPairs } from "./mask-text";
+import { maskCredentialTokens } from "./index";
+import { credentialStretches, maskText, maskTokens, queryPairs } from "./mask-text";
 
 describe("maskText", () => {
   const { chars } = seeded(7);
@@ -582,6 +583,75 @@ describe("queryPairs", () => {
       const most = 8 * text.length;
       const { work } = scanWork(most, () => [...queryPairs(text)].length);
       expect([unit, work <= most, work >= text.length]).toEqual([unit, true, true]);
+    }
+  });
+});
+
+describe("a credential with a character in it that nobody sees", () => {
+  const secret = ["sk", "ant", "api03", "qwertzuiop1234567890ASDF"].join("-");
+
+  test("is masked whole, wherever it is cut, and the rest of the text stays as it came", () => {
+    for (const unseen of ["\u200B", "\u00AD\u2060", String.fromCodePoint(0xe0041)]) {
+      for (let at = 1; at < secret.length; at += 1) {
+        const split = `${secret.slice(0, at)}${unseen}${secret.slice(at)}`;
+        const text = `\u200Ea${unseen}b ${split}${unseen} c\u200D`;
+        expect([at, maskText(text)]).toEqual([at, `\u200Ea${unseen}b ***${unseen} c\u200D`]);
+        expect([at, maskTokens(text)]).toEqual([at, maskText(text)]);
+      }
+    }
+  });
+
+  test("is masked whole when a JSON or YAML writer wrote that character as an escape", () => {
+    const spellings = ["\\u200B", "\\u200b\\u2060", "\\uDB40\\uDC41", "\\ud800", "\\ufe0f"];
+    spellings.push("\\U0000200B", "\\U000E0041", "\\x1b", "\\x07", "\\\\u200b", "\\\\\\\\x1B");
+    spellings.push(...[..."0abefrvNLP"].map((letter) => `\\${letter}`), "\u200B\\e\u200B");
+    for (const written of spellings) {
+      for (let at = 1; at < secret.length; at += 1) {
+        const text = `a: "${secret.slice(0, at)}${written}${secret.slice(at)}${written}" # b`;
+        const shown = `a: "***${written}" # b`;
+        expect([written, at, maskText(text)]).toEqual([written, at, shown]);
+        expect([written, at, maskCredentialTokens(text)]).toEqual([written, at, shown]);
+      }
+    }
+    // A password in a URL, and a value behind a flag and a name.
+    const opaque = "Qw3rTz8uIoP4aSdF6gHjK1yXcV5bNm7qWe";
+    for (const text of [
+      'u: "https://ada:hun\\eter\\u200B2@x.test/a"',
+      `f: "--api\\x1b-key ${opaque.slice(0, 9)}\\u200B${opaque.slice(9)}"`,
+      `n: "botTo\\eken: ${opaque.slice(0, 9)}\\e${opaque.slice(9)}"`,
+    ]) {
+      expect(maskText(text)).not.toMatch(/hun|ter|2@|Qw3|aSdF/);
+    }
+  });
+
+  test("a text with escapes and no credential comes back as it came", () => {
+    for (const text of [
+      'a: "caf\\u00e9 \\U0001F600 \\x41"',
+      "C:\\bin\\app\\x86\\New",
+      "one\\r\\ntwo \\e[1mbold\\e[0m",
+      "\\".repeat(99),
+      "\\UFFFFFFFF \\uD83D \\u{1}",
+    ]) {
+      expect(maskText(text)).toBe(text);
+    }
+  });
+
+  test("is found behind a name and a flag that are split too", () => {
+    const opaque = "Qw3rTz8uIoP4aSdF6gHjK1yXcV5bNm7qWe";
+    for (const text of [`botTo\u200Bken: ${opaque}`, `--api\u2060-key ${opaque}`]) {
+      expect(maskText(text)).not.toContain(opaque);
+    }
+  });
+
+  test("what is found only while the character is there is masked as well", () => {
+    // Without the mark between them the two words are one, and no token begins in a word.
+    const text = `x\u200B${secret} and ${secret.slice(0, 9)}\u200B${secret.slice(9)}`;
+    expect(maskText(text)).toBe("x\u200B*** and ***");
+  });
+
+  test("a text with such characters and no credential comes back as it came", () => {
+    for (const text of ["a\u200Bb", "\u{1F468}\u200D\u{1F469}", "\uD800x\uDC00", "\u200B"]) {
+      expect(maskText(text)).toBe(text);
     }
   });
 });

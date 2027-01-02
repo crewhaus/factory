@@ -22,6 +22,7 @@ import {
   APPROVAL_GONE,
   approvalStillStands,
   authorizerFor,
+  mayManage,
   resolveToolApproval,
 } from "./approval-resolve";
 import { NOW, park, plantProjection, removeTempDirs, rig, settingsOf } from "./test-helpers";
@@ -412,7 +413,7 @@ describe("a standing rule is made only while the approval it comes from stands",
         await supersede(r.harness, p.id);
         return `local:#${"a".repeat(64)}`;
       }),
-      { now: () => NOW },
+      { now: () => NOW, ownsHome: () => true },
     );
     expect(answer.outcome).toBe("decided");
     expect(answer.rule).toBeUndefined();
@@ -425,7 +426,7 @@ describe("a standing rule is made only while the approval it comes from stands",
     const p = await park(r.harness, "Write", { path: "notes/a.md" });
     const answer = await resolveToolApproval(
       grant(r.harness, p.id, async () => `local:#${"a".repeat(64)}`),
-      { now: () => NOW },
+      { now: () => NOW, ownsHome: () => true },
       {
         ruleCommand: async (run) => {
           await supersede(r.harness, p.id);
@@ -443,7 +444,7 @@ describe("a standing rule is made only while the approval it comes from stands",
     const p = await park(r.harness, "Write", { path: "notes/a.md" });
     const answer = await resolveToolApproval(
       grant(r.harness, p.id, async () => `local:#${"a".repeat(64)}`),
-      { now: () => NOW },
+      { now: () => NOW, ownsHome: () => true },
     );
     expect(answer.rule?.derivedFrom).toBe(p.id);
     expect(approvalStillStands(sessions(r.harness), p.id)).toBeUndefined();
@@ -481,5 +482,43 @@ describe("a standing rule is made only while the approval it comes from stands",
     }
     await supersede(r.harness, granted.id);
     expect(approvalStillStands(root, granted.id)).toBe(APPROVAL_GONE);
+  });
+});
+
+describe("who makes a standing rule on a harness with no list of who may approve", () => {
+  const ask = async (who: { principal?: string; service?: true }, ownsHome?: () => boolean) => {
+    const r = rig();
+    const p = await park(r.harness, "Write", { path: "notes/a.md" });
+    const answer = await resolveToolApproval(
+      {
+        harnessDir: r.harness,
+        rootDir: join(r.harness, ".crewhaus", "sessions"),
+        ref: p.id,
+        choice: "grant",
+        who,
+        storeActor: who,
+        storedBy: async () => who.principal ?? `local:#${"a".repeat(64)}`,
+        via: "cli",
+        always: true,
+      },
+      { now: () => NOW, ...(ownsHome !== undefined ? { ownsHome } : {}) },
+    );
+    return [answer.outcome, answer.rule !== undefined, answer.proposal !== undefined];
+  };
+
+  test("the owner of the Home does; anyone else allows the call once and asks the owner", async () => {
+    expect(await ask({}, () => true)).toEqual(["decided", true, false]);
+    for (const ownsHome of [() => false, undefined]) {
+      expect(await ask({}, ownsHome)).toEqual(["decided", false, true]);
+      expect(await ask({ principal: mintId("prn") }, ownsHome)).toEqual(["decided", false, true]);
+    }
+  });
+
+  test("a service never does, whatever is said of it", async () => {
+    const judged = { approvers: readApproverProjection, now: () => NOW, ownsHome: () => true };
+    const r = rig();
+    expect(mayManage(r.harness, { principal: mintId("prn"), service: true }, judged)).toBe(false);
+    expect(mayManage(r.harness, {}, judged)).toBe(true);
+    expect(mayManage(undefined, {}, judged)).toBe(false);
   });
 });

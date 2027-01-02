@@ -57,7 +57,9 @@ export function calibrationApplyRefusal(
 ): string | undefined {
   const why = calibrationNeedsOwner(target);
   if (why === undefined) return undefined;
-  const owner = ownerCheck(target.harnessDir, undefined, target.env);
+  const owner = ownerCheck(target.harnessDir, undefined, target.env, {
+    jobKind: "judge calibrate",
+  });
   if (owner.ok) return undefined;
   return `judge calibrate --apply needs this harness's owner, because ${why} (${owner.reason}); nothing was written to .crewhaus/judge-calibration.json`;
 }

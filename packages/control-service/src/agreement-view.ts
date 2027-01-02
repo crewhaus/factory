@@ -33,7 +33,7 @@ import {
   escalationFor,
   isBoundedTree,
   isCredentialKey,
-  maskCredentialTokens,
+  maskText,
   securityChangesBetween,
   surfaceFor,
 } from "@crewhaus/spec-patch";
@@ -327,7 +327,7 @@ function asWritten(path: string, value: unknown): string {
       : JSON.stringify(sorted(value), (key, inner) =>
           isCredentialKey(key) && inner !== null ? "[redacted]" : inner,
         );
-  return `${path}: ${maskCredentialTokens(text)}`;
+  return `${path}: ${maskText(text)}`;
 }
 
 /** What a row kept as the spec has it is called: this, and the setting's own place. */

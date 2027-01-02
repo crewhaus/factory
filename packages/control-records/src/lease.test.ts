@@ -384,6 +384,26 @@ describe("readMutatingLease", () => {
     plain.release();
   });
 
+  test("that Home decided the owner's part is recorded and read back, and is absent otherwise", async () => {
+    const root = tempDir();
+    const held = await acquireMutatingLease(root, { ...WHO, owner: true }, {});
+    if (!held.ok) throw new Error("not taken");
+    expect(held.lease.owner).toBe(true);
+    expect(readMutatingLease(root)).toMatchObject({ state: "present", lease: { owner: true } });
+    held.release();
+    const plain = await acquireMutatingLease(root, WHO, {});
+    if (!plain.ok) throw new Error("not taken");
+    expect(readFileSync(leaseFile(root), "utf8")).not.toContain("owner");
+    plain.release();
+    for (const owner of [false, "true", 1, null]) {
+      const other = tempDir();
+      plant(leaseFile(other), jsonLine({ ...holder(), owner }));
+      const read = readMutatingLease(other);
+      if (read.state !== "present") throw new Error(read.state);
+      expect(Object.keys(read.lease)).not.toContain("owner");
+    }
+  });
+
   test("a receipt or a class that is not one says nothing, and the lease is still held", () => {
     for (const change of [
       { cmd: 1, decider: "admin" },

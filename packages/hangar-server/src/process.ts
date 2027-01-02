@@ -118,6 +118,7 @@ import {
   BUILD_JOB_KIND,
   HOME_JOB_COMMAND_ENV,
   HOME_JOB_DECIDER_ENV,
+  HOME_JOB_OWNER_ENV,
   INSTALL_JOB_KIND,
   JobArgumentError,
   LEASE_REF_ENV,
@@ -474,7 +475,7 @@ export function defaultJobRunner(
   };
 }
 
-/** What the lease records of a job: its receipt and its class, as `homeJobEnv` tells them. */
+/** What the lease records of a job: its receipt, its class and whether it carries the owner's part, as `homeJobEnv` tells them. */
 function leaseJobOf(job: HarnessJob): LeaseJob {
   const told = homeJobEnv(job, undefined);
   const cmd = told[HOME_JOB_COMMAND_ENV];
@@ -482,6 +483,7 @@ function leaseJobOf(job: HarnessJob): LeaseJob {
   return {
     ...(cmd !== undefined && cmd !== "" ? { cmd } : {}),
     ...(decider === "maintainer" || decider === "owner" ? { decider } : {}),
+    ...(told[HOME_JOB_OWNER_ENV] === "1" ? { owner: true } : {}),
   };
 }
 

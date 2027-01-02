@@ -11,6 +11,11 @@
  *    same way, because the person who asked is not the local user it runs as, unless Home set
  *    `CREWHAUS_HOME_JOB_OWNER` to `"1"`, as it does only for a job whose owner's
  *    part it decided before queueing it;
+ *  - such a job, where the command says which kind of job it may be (`jobKind`), under the
+ *    lease Home holds on this harness for a job of that kind: allowed, because the lease
+ *    records that Home decided the owner's part of it ({@link homeDecidedOwner}).
+ *    No list and no local user is asked, and no principal is named: the job's receipt
+ *    holds who asked;
  *  - the harness is governed by the nearest approver projection
  *    (`.crewhaus/run/control/approvers.json`) in its directory or any
  *    directory above it, links resolved, so a directory inside a governed
@@ -43,9 +48,14 @@ import {
   homeOwnership,
 } from "@crewhaus/control-service";
 import { resolveHangarRoot } from "@crewhaus/harness-registry";
-import { HOME_JOB_ENV, HOME_JOB_OWNER_ENV } from "@crewhaus/harness-supervisor/job-kinds";
+import {
+  HOME_JOB_COMMAND_ENV,
+  HOME_JOB_ENV,
+  HOME_JOB_OWNER_ENV,
+} from "@crewhaus/harness-supervisor/job-kinds";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { directControl } from "./daemon-cmd";
+import { homeLeaseOf } from "./mutating-lease";
 
 export type OwnerCheck =
   | { readonly ok: true; readonly principal?: string }
@@ -57,6 +67,11 @@ export type OwnerCheckDeps = {
   readonly control?: Pick<ControlService, "decisions">;
   /** The local user; defaults to this process's OS user. */
   readonly identity?: LocalIdentity;
+  /**
+   * The kind of job this command is when Home runs it for the owner (`judge calibrate`).
+   * Absent: no job of Home's carries the owner's part here.
+   */
+  readonly jobKind?: string;
 };
 
 /** Why a local user who is not the harness's owner is refused. */
@@ -78,6 +93,30 @@ export function notAPerson(env: Readonly<Record<string, string | undefined>>): s
     return "this command was run by Home for someone it did not decide is the owner; the owner makes this change";
   }
   return undefined;
+}
+
+/**
+ * Whether this command is a job of Home's that carries the owner's part on the harness in
+ * `harnessDir`: Home told it so, and the lease Home holds there now ({@link homeLeaseOf})
+ * records the same, for a job of the kind the command names and for the very receipt it
+ * carries out. What the command is told alone gives nothing, and neither does a command an
+ * agent's tool started.
+ */
+function homeDecidedOwner(
+  harnessDir: string,
+  env: Readonly<Record<string, string | undefined>>,
+  jobKind: string | undefined,
+): boolean {
+  if (jobKind === undefined) return false;
+  if ((env[AGENT_TOOL_ENV] ?? "") !== "" || (env[HOME_JOB_ENV] ?? "") === "") return false;
+  if (env[HOME_JOB_OWNER_ENV] !== "1") return false;
+  const lease = homeLeaseOf(harnessDir, env);
+  return (
+    lease?.owner === true &&
+    lease.kind === jobKind &&
+    lease.cmd !== undefined &&
+    lease.cmd === env[HOME_JOB_COMMAND_ENV]
+  );
 }
 
 /** Why a local user who does not own this Home is refused. */
@@ -136,6 +175,7 @@ export function specOwnerCheck(
   deps: OwnerCheckDeps & { readonly env?: Readonly<Record<string, string | undefined>> } = {},
 ): OwnerCheck & { readonly principal?: string } {
   const env = deps.env ?? process.env;
+  if (homeDecidedOwner(harnessDir, env, deps.jobKind)) return { ok: true };
   const identity = deps.identity ?? currentLocalIdentity();
   const governing = governingProjection(harnessDir, readApproverProjection);
   if (governing === undefined) {
@@ -169,6 +209,7 @@ export function ownerCheck(
   env: Readonly<Record<string, string | undefined>> = process.env,
   deps: OwnerCheckDeps = {},
 ): OwnerCheck {
+  if (homeDecidedOwner(harnessDir, env, deps.jobKind)) return { ok: true };
   const refused = notAPerson(env);
   if (refused !== undefined) return { ok: false, reason: refused };
   const governing = governingProjection(harnessDir, reader);

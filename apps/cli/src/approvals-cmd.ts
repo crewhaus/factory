@@ -1243,20 +1243,19 @@ async function revoke(args: ParsedArgs, harnessDir: string, deps: ApprovalsDeps)
 }
 
 /**
- * Whether the local user may change what a harness's settings file allows: always on
- * a harness with no approver list, and otherwise only for its owner, as the Home that
- * wrote the list knows them. `undefined` when allowed, else why not.
+ * Whether the local user may change what a harness's settings file allows: only its
+ * owner, as the Home that wrote its approver list knows them, or, on a harness with no
+ * list, as this Home's own records do. `undefined` when allowed, else why not.
  */
 export function settingsWriteRefusal(
   harnessDir: string,
   deps: Pick<ApprovalsDeps, "control" | "identity">,
 ): string | undefined {
   const read = readApproverProjection(harnessDir);
-  if (read.state === "absent") return undefined;
   if (read.state === "unreadable") {
     return `this harness's list of who may approve cannot be read (${read.reason}); rewrite it with \`crewhaus access sync\``;
   }
-  if (read.projection.accessRoot === undefined) {
+  if (read.state === "present" && read.projection.accessRoot === undefined) {
     return "this harness's list of who may approve does not say which Home wrote it; rewrite it with `crewhaus access sync`";
   }
   return deps.control.decisions.mayManageRules(harnessDir, {

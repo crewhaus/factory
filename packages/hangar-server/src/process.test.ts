@@ -1494,6 +1494,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
         expect([lease["cmd"], lease["decider"]]).toEqual(
           decider !== undefined ? [CMD, decider] : [undefined, undefined],
         );
+        // Whether it carries the owner's part, exactly as the command is told.
+        expect(lease["owner"]).toBe(owner === "1" ? true : undefined);
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
       }

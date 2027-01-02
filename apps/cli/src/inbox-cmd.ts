@@ -190,14 +190,22 @@ type Reader = {
   readonly facts: HarnessFacts;
   readonly projection: ReturnType<typeof attentionProjection>;
   readonly identity: LocalIdentity;
+  /** Whether this person makes standing rules on the harness in a folder, as the decision service says. */
+  readonly mayManageRules: (dir: string) => boolean;
 };
 
 function readerOf(
   env: Readonly<Record<string, string | undefined>>,
   harnesses: readonly Harness[],
   identity: LocalIdentity,
+  deps: InboxDeps,
 ) {
   const hangarRoot = resolveHangarRoot(env);
+  let control: ControlService | undefined;
+  const mayManageRules = (dir: string): boolean => {
+    control ??= deps.control?.() ?? directControl({ env, identity });
+    return control.decisions.mayManageRules(dir, { kind: "local", identity });
+  };
   const byDir = new Map(harnesses.map((h) => [h.dir, h.id]));
   const envFacts = harnessEnvFacts(env);
   const facts = {
@@ -215,6 +223,7 @@ function readerOf(
     facts,
     projection: attentionProjection(envFacts),
     identity,
+    mayManageRules,
   } satisfies Reader;
 }
 
@@ -354,13 +363,19 @@ function standingLines(item: AttentionItem, who: Who): string[] {
 }
 
 /**
- * Whether this person may make a lasting permission in a harness, as its list of who
- * decides says: anyone where it has none (its own machine's user), else its owner.
- * `undefined` where the list can't be read.
+ * Whether this person may make a lasting permission in a harness: its owner, as its list of
+ * who decides says, or, where it has none, as the decision service answers by this Home's
+ * records (its own machine's user, while those name no owner). `undefined` where the list
+ * can't be read.
  */
-function ownsHarness(dir: string, viewer: string | undefined, now: number): boolean | undefined {
+function ownsHarness(
+  reader: Reader,
+  dir: string,
+  viewer: string | undefined,
+  now: number,
+): boolean | undefined {
   const read = createApproverReader()(dir);
-  if (read.state === "absent") return true;
+  if (read.state === "absent") return reader.mayManageRules(dir);
   if (read.state !== "present") return undefined;
   return viewer !== undefined && memberMayDecide(read.projection, viewer, "owner", now);
 }
@@ -369,12 +384,13 @@ function ownsHarness(dir: string, viewer: string | undefined, now: number): bool
 type Owns = ReadonlyMap<string, boolean | undefined>;
 
 function ownsOf(
+  reader: Reader,
   reads: readonly HarnessAttention[],
   harnesses: readonly Harness[],
   now: number,
 ): Owns {
   const viewers = new Map(reads.map((r) => [r.harness, r.viewer]));
-  return new Map(harnesses.map((h) => [h.id, ownsHarness(h.dir, viewers.get(h.id), now)]));
+  return new Map(harnesses.map((h) => [h.id, ownsHarness(reader, h.dir, viewers.get(h.id), now)]));
 }
 
 /** An item's choices as this person has them: allowing from now on, or asking the owner to. */
@@ -466,7 +482,7 @@ async function wholeInbox(reader: Reader, harnesses: readonly Harness[], now: nu
   const me = new Set(reads.flatMap((h) => (h.viewer === undefined ? [] : [h.viewer])));
   return {
     ...assembleInbox(reads, now, { state: "all" }),
-    owns: ownsOf(reads, harnesses, now),
+    owns: ownsOf(reader, reads, harnesses, now),
     who: whoOf(reader.hangarRoot, me),
   };
 }
@@ -557,7 +573,7 @@ async function actCommand(
     return fail("not_found", `${label}: no harness "${only}". Run \`crewhaus harness list\`.`);
   }
   const identity = deps.identity ?? currentLocalIdentity();
-  const reader = readerOf(env, all, identity);
+  const reader = readerOf(env, all, identity, deps);
   const inbox = await wholeInbox(reader, all, now());
   const item = inbox.all.find((candidate) => candidate.ref === attentionRef(id));
   if (item === undefined) return unknownItem(label, id);
@@ -670,7 +686,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
   if (verb === "show") {
     const id = attentionIdOf(args.positional[0]);
     if (id === undefined) return fail("invalid", SHOW_NEEDS_ONE);
-    const inbox = await wholeInbox(readerOf(env, all, identity), all, now);
+    const inbox = await wholeInbox(readerOf(env, all, identity, deps), all, now);
     const item = inbox.all.find((candidate) => candidate.ref === attentionRef(id));
     if (item === undefined) return unknownItem("inbox show", id);
     if (args.booleans.has("messages")) return showMessages(item, all, now, json, inbox.who);
@@ -702,7 +718,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
       `inbox ${verb}: no harness "${value("harness")}". Run \`crewhaus harness list\`.`,
     );
   }
-  const reader = readerOf(env, all, identity);
+  const reader = readerOf(env, all, identity, deps);
   const perHarness = await Promise.all(scoped.map((h) => readHarness(reader, h, now)));
 
   if (verb === "stats") {
@@ -772,7 +788,7 @@ async function inboxCommand(argv: readonly string[], deps: InboxDeps): Promise<O
   );
   if (json) return { lines: [JSON.stringify(body, null, 2)], exitCode: 0 };
   const lines: string[] = [];
-  const owns = ownsOf(perHarness, scoped, now);
+  const owns = ownsOf(reader, perHarness, scoped, now);
   for (const b of ATTENTION_BANDS) {
     const inBand = body.items.filter((item) => item.band === b);
     if (inBand.length === 0) continue;

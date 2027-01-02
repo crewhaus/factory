@@ -64,6 +64,7 @@ import { runApprovalsCommand } from "../apps/cli/src/approvals-cmd";
 import { assertOutDirNotLinked, writeBundleFile } from "../apps/cli/src/bundle-writer";
 import { emitCfWorkerBundle } from "../apps/cli/src/cf-worker-emit";
 import { directControl, runDaemonCommand } from "../apps/cli/src/daemon-cmd";
+import { harnessFile, readHarnessFile, writeHarnessFile } from "../apps/cli/src/harness-file";
 import { LEASE_BUSY_EXIT } from "../apps/cli/src/mutating-lease";
 import { prepareBridgedCandidate } from "../apps/cli/src/optimize-stages";
 import {
@@ -73,6 +74,7 @@ import {
   serveRequestRefusal,
 } from "../apps/cli/src/serve-mcp";
 import { discloseSurfaceChange } from "../apps/cli/src/surface-disclosure";
+import { ensureAccessSetUp, localActorOf } from "../packages/access-control/src/index";
 import {
   acceptInbound,
   createApprovalActions,
@@ -114,7 +116,7 @@ import {
   ROOT_BUNDLE_UNRECORDED_MESSAGE,
   admitExplicitStart,
 } from "../packages/control-service/src/deployments";
-import { commandsLedgerOf } from "../packages/control-service/src/index";
+import { commandsLedgerOf, createDecisions } from "../packages/control-service/src/index";
 import { decideApproval } from "../packages/deployment-controller/src/approval-gate";
 import { classifyEgress } from "../packages/egress-classifier/src/index";
 import { EXIT_CODES, ProviderAuthError } from "../packages/errors/src/index";
@@ -160,7 +162,7 @@ import {
   jobCrewhausBin,
 } from "../packages/hangar-server/src/process";
 import { maskedPlaceholderPaths } from "../packages/hangar-server/src/spec-edit";
-import { createTestProcessOps } from "../packages/hangar-server/src/testkit";
+import { bootTestServer, createTestProcessOps } from "../packages/hangar-server/src/testkit";
 import { openHangarRegistry } from "../packages/harness-registry/src/index";
 import {
   ARTIFACTS_DIR,
@@ -11073,6 +11075,158 @@ describe("the release notes say what a request of `services setup` settles for i
       "whatever the environment says",
       "prints nothing of what it sends",
       "export `NODE_EXTRA_CA_CERTS`",
+    ]) {
+      expect(bullet).toContain(named);
+    }
+  });
+});
+
+/** The bullet of a later list that holds `words`, on one line. */
+const laterBullet = (words: string): string =>
+  (defaultOnBullets(changelog, LATER_HEADINGS).find((b) => b.includes(words)) ?? "").replace(
+    /\s+/g,
+    " ",
+  );
+
+describe("the release notes say what a confirm of advice from Home writes", () => {
+  test("the change that was previewed, or nothing, and the list says what a confirm sends", async () => {
+    const t = bootTestServer({});
+    try {
+      const dir = join(t.harnessesRoot, "advised");
+      mkdirSync(join(dir, ".crewhaus", "advice"), { recursive: true });
+      const spec = join(dir, "crewhaus.yaml");
+      writeFileSync(
+        spec,
+        "name: advised\ntarget: cli\nagent:\n  model: anthropic/claude-sonnet-4\n  instructions: Hi.\n",
+      );
+      const suggest = (value: string): void => {
+        const patch = { target: "cli", path: ["agent", "instructions"], op: "replace", value };
+        writeFileSync(
+          join(dir, ".crewhaus", "advice", "suggestions.json"),
+          JSON.stringify({ suggestions: [{ findingId: "one", summary: "s", patch }] }),
+        );
+      };
+      suggest("Hello.");
+      const added = await t.api("/api/harnesses", {
+        method: "POST",
+        body: JSON.stringify({ dir }),
+      });
+      const { id } = added.body["entry"] as { id: string };
+      const apply = (body: unknown) =>
+        t.api(`/api/h/${id}/feedback/advice/one/apply`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+      const { body: seen } = await apply({});
+      const confirm = { confirm: true, expectedRev: seen["rev"], proposalRev: seen["proposalRev"] };
+      const before = readFileSync(spec, "utf8");
+      suggest("Goodbye.");
+      expect((await apply(confirm)).status).toBe(412);
+      suggest("Hello.");
+      expect((await apply({ ...confirm, proposalRev: undefined })).status).toBe(428);
+      expect(readFileSync(spec, "utf8")).toBe(before);
+      expect((await apply(confirm)).body["applied"]).toBe(true);
+      expect(readFileSync(spec, "utf8")).toContain("Hello.");
+    } finally {
+      await t.stop();
+    }
+    const bullet = laterBullet("writes the change you previewed");
+    for (const named of ["`proposalRev`", "`expectedRev`", "412 and writes nothing", "428"]) {
+      expect(bullet).toContain(named);
+    }
+  }, 20_000); // boots a Home
+});
+
+describe("the release notes say where what a harness learned is kept", () => {
+  test.skipIf(process.platform === "win32")(
+    "a link in the place of such a file is refused, and the list names each command",
+    () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "default-on-learned-")));
+      try {
+        const harness = join(root, "harness");
+        mkdirSync(harness);
+        writeFileSync(join(root, "kept"), "kept");
+        symlinkSync(join(root, "kept"), join(harness, "LESSONS.md"));
+        const at = harnessFile(harness, "LESSONS.md");
+        expect(readHarnessFile(at)).toEqual({
+          refused: expect.stringContaining("link") as unknown as string,
+        });
+        expect(writeHarnessFile(at, "new")).toContain("link");
+        expect(readFileSync(join(root, "kept"), "utf8")).toBe("kept");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+      // Every module that writes through it is one of a command the bullet names.
+      const src = join(ROOT, "apps", "cli", "src");
+      const through = readdirSync(src).filter(
+        (name) =>
+          name.endsWith(".ts") &&
+          !name.endsWith(".test.ts") &&
+          /from "\.\/harness-file"/.test(readFileSync(join(src, name), "utf8")),
+      );
+      expect(through.sort()).toEqual([
+        "eval-leaderboard.ts",
+        "hoist-models.ts",
+        "index.ts",
+        "knowledge-edit-cmd.ts",
+        "memory-cli.ts",
+        "route.ts",
+        "slo-sink.ts",
+        "watchme-report.ts",
+      ]);
+      const kept = readFileSync(join(src, "index.ts"), "utf8").match(/\bkeepFile\(\s*"[^"]+"/g);
+      const commands = new Set((kept ?? []).map((call) => /"([^"]+)"/.exec(call)?.[1] as string));
+      expect(commands.size).toBeGreaterThan(7);
+      const bullet = laterBullet("Files that hold what a harness learned");
+      for (const command of [
+        ...commands,
+        "lessons retire",
+        "optimize --few-shot",
+        "route propose",
+        "upgrade --hoist-models",
+        "migrate memories",
+        "eval leaderboard --export-priors",
+        "watchme report",
+        "mcp doctor",
+      ]) {
+        expect(bullet).toContain(`\`crewhaus ${command}`);
+      }
+      for (const named of ["exits 1", "`-o`", "intake pause", "left as it is", "64 MiB"]) {
+        expect(bullet).toContain(named);
+      }
+    },
+  );
+});
+
+describe("the release notes say whose standing rules are", () => {
+  test("the owner's, on a harness with no list too, and the list says so", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "default-on-rules-")));
+    try {
+      const harness = join(root, "harness");
+      mkdirSync(join(harness, ".crewhaus"), { recursive: true });
+      const hangarRoot = join(root, "hangar");
+      const user = (username: string) =>
+        ({ kind: "local", identity: { username, hostname: "laptop" } }) as const;
+      const may = (username: string): boolean =>
+        createDecisions({ hangarRoot, now: Date.now }).mayManageRules(harness, user(username));
+      // With no owner on record nothing changes.
+      expect([may("ana"), may("rae")]).toEqual([true, true]);
+      const made = await ensureAccessSetUp(hangarRoot, {
+        localActor: localActorOf(user("ana").identity),
+      });
+      expect(made.ok).toBe(true);
+      expect([may("ana"), may("rae")]).toEqual([true, false]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    const bullet = laterBullet("Standing rules are the owner's");
+    for (const named of [
+      "no list of who may approve",
+      "asks the owner",
+      "`crewhaus approvals grant` with `--always` or `--pattern`",
+      "`crewhaus permissions suggest --apply`",
+      "With no owner on record",
+      "can't be read give nobody",
     ]) {
       expect(bullet).toContain(named);
     }

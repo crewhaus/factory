@@ -84,6 +84,7 @@ import {
   requireExpectedRev,
   requireSpecEditAuthority,
   requireWholeSpec,
+  scrubberOf,
 } from "./spec-edit";
 
 const START_VERB = "crewhaus watchme start";
@@ -638,7 +639,7 @@ async function applyOrPropose(
   const next = preview.yaml;
   // `diffSpecYaml` redacts credential-carrying values itself — this is the
   // interstitial's data source, and it must never quote a secret.
-  const diff = diffSpecYaml(spec.text, next);
+  const diff = diffSpecYaml(spec.text, next, { scrub: scrubberOf(ctx) });
   const rev = specRev(spec.text);
   if (!opts.confirmed) {
     return {
@@ -772,7 +773,7 @@ function proposalEdits(
   const target = specTarget(ctx);
   let diff: ReturnType<typeof diffSpecYaml>;
   try {
-    diff = diffSpecYaml(liveText, proposalYaml);
+    diff = diffSpecYaml(liveText, proposalYaml, { scrub: scrubberOf(ctx) });
   } catch (err) {
     return { edits: [], error: describeFailure(ctx, err) };
   }

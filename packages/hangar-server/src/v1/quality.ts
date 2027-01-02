@@ -136,7 +136,7 @@ import { evalArgv, launchOffers } from "../eval-inputs";
 import { isRunId } from "../evals";
 import { HttpError } from "../http";
 import { readJsonCapped, readTextCapped, readTextTail } from "../jsonl";
-import { placeOfHit } from "../masked-values";
+import { ownMarksWords, placeOfHit } from "../masked-values";
 import { sessionWithheld } from "../people-marks";
 import { MAX_PROOF_BYTES, type ProofHarness, proofTenants, proofView } from "../proofs";
 import { resolveContained, resolveInside } from "../safety";
@@ -1368,7 +1368,7 @@ const criteriaSave: V1Handler = async (ctx) => {
       message: said(
         ctx,
         dir,
-        `Nothing was saved: ${hit.mark} at ${placeOfHit(hit)} could stand for a value Home does not show. Type the value in full, make this edit from the command line, or take the hidden entry out in a save of its own.`,
+        `Nothing was saved: ${hit.mark} at ${placeOfHit(hit)} could stand for a value Home does not show. Type the value in full, make this edit from the command line, or take the hidden entry out in a save of its own.${ownMarksWords(hit, "eval/graders.yaml")}`,
       ),
       verb: CRITERIA_APPLY_CMD,
     });

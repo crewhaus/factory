@@ -202,7 +202,8 @@ describe("every spec write sends the revision it loaded", () => {
 
     const feedback = await viewSource("feedback.js");
     const fabric = await viewSource("memory-fabric.js");
-    expect(feedback).toContain('{ confirm: true, expectedRev: String(data.rev ?? "") }');
+    expect(feedback).toContain('expectedRev: String(data.rev ?? ""), proposalRev }');
+    expect(feedback).toContain("expectedRev: rev,\n          proposalRev,");
     for (const call of [...callsOf(fabric, "watchmeToggle"), ...callsOf(fabric, "watchmeApply")]) {
       expect(call).toContain("expectedRev");
     }
