@@ -21,9 +21,10 @@
  * The provider and its credential names come from the spec's model, through the same helpers
  * the preflight uses.
  */
-import { closeSync, readSync } from "node:fs";
+import { closeSync, readSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { CauseKind } from "@crewhaus/control-contract";
-import { extractSpecModel, modelCredentialGroups, selectedProvider } from "@crewhaus/preflight";
+import { modelCredentialGroups, readSpecModel, selectedProvider } from "@crewhaus/preflight";
 import { openForReadFd } from "@crewhaus/tool-safety/fs";
 import { digestPrefix } from "./ids";
 import type { HarnessFacts, RunFact } from "./types";
@@ -34,6 +35,8 @@ export type CredentialFacts = {
   readonly envName: string;
   /** `@<16 hex>` of the env file that assigns the name, or `@<hrn>` when none does. */
   readonly source: string;
+  /** No spec that parses was found, so the provider and the name are not known. */
+  readonly specUnread?: true;
 };
 
 /** Everything `causeOf` needs besides the row: names and digests only. */
@@ -144,12 +147,19 @@ export function causeOf(row: RunFact, facts: CauseFacts): Cause {
 
 const SPEC_FILES = ["crewhaus.yaml", "crewhaus.yml"] as const;
 const SPEC_MAX_BYTES = 512 * 1024;
+const NO_SPEC: ReturnType<typeof readSpecModel> = { parsed: false };
 
-/** The harness's spec text, read contained and capped; `undefined` when there is none. */
-function specText(dir: string): string | undefined {
+/**
+ * The harness's spec text, read contained and capped; `undefined` when there is none to read
+ * now, `outside` when it is a link to a file elsewhere, which is never read.
+ */
+function specText(dir: string): { readonly text: string } | "outside" | undefined {
   for (const name of SPEC_FILES) {
     const opened = openForReadFd(dir, name, { maxBytes: "in-parts", followLeafSymlink: true });
-    if (!opened.ok) continue;
+    if (!opened.ok) {
+      if (opened.code === "escapes-root" && isFile(join(dir, name))) return "outside";
+      continue;
+    }
     try {
       const buffer = Buffer.alloc(SPEC_MAX_BYTES);
       let filled = 0;
@@ -158,7 +168,7 @@ function specText(dir: string): string | undefined {
         if (n === 0) break;
         filled += n;
       }
-      return buffer.subarray(0, filled).toString("utf8");
+      return { text: buffer.subarray(0, filled).toString("utf8") };
     } catch {
       return undefined;
     } finally {
@@ -168,18 +178,29 @@ function specText(dir: string): string | undefined {
   return undefined;
 }
 
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The credential a harness's runs use, the same whoever asks: the spec model's provider, the
  * first of its credential names an env file of the chain assigns, and that file; when none
- * does, its first name and the harness.
+ * does, its first name and the harness. Where no spec parses, under either of its names, the
+ * answer says so (`specUnread`), for one may soon. A link that leads out of the harness stays
+ * what it is, so it is not waited for.
  */
 export function credentialFactsOf(
   dir: string,
   harness: string,
   facts: HarnessFacts,
 ): CredentialFacts {
-  const yaml = specText(dir);
-  const model = yaml === undefined ? undefined : extractSpecModel(yaml);
+  const spec = specText(dir);
+  const { parsed, model } = typeof spec === "object" ? readSpecModel(spec.text) : NO_SPEC;
+  const unread = parsed || spec === "outside" ? {} : { specUnread: true as const };
   const provider = segment(model === undefined ? undefined : selectedProvider(model), "unknown");
   const names = model === undefined ? [] : (modelCredentialGroups(model)[0] ?? []);
   for (const name of names) {
@@ -189,7 +210,8 @@ export function credentialFactsOf(
       provider,
       envName: segment(name, "unknown"),
       source: `@${digestPrefix(assigned.file, 16)}`,
+      ...unread,
     };
   }
-  return { provider, envName: segment(names[0], "none"), source: `@${harness}` };
+  return { provider, envName: segment(names[0], "none"), source: `@${harness}`, ...unread };
 }

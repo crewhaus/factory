@@ -68,6 +68,7 @@ export {
   modelCredentialItems,
   providerCredentialsSatisfied,
   providerEnvStubs,
+  readSpecModel,
   selectedProvider,
 } from "./credentials";
 

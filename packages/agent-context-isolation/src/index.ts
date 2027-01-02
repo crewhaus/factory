@@ -621,6 +621,12 @@ export type RuntimeBridge = ParentRunHandle & {
    */
   readonly protectedRoots?: ReadonlyArray<string>;
   /**
+   * The harness's state directories (`.crewhaus`), there only while the conversation has used a
+   * person's profile notes: its file tools write nothing in them but in their worktrees. The tools
+   * that read {@link protectedRoots} get them from `protectedRootsOf` as well, after the roots.
+   */
+  readonly notesKeptOut?: ReadonlyArray<string>;
+  /**
    * The files a `channel` or `managed` run keeps from its agent's tools, as the
    * runtime spells them (runtime-core's `credentialFileRoots`). `StateExport`,
    * `Grep`, `IndexSearch`, `GitAdd`, `GitStashPush`, `GitDiff` and `GitShow` read

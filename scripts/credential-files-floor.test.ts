@@ -1034,20 +1034,29 @@ describe("the names, against the code that writes them", () => {
     expect(credentialFileRoots(ws)).toContain(join(".crewhaus", "run", "gateway-jwt-secret"));
   });
 
-  test("both gates in runChatLoop hand the engine the option, and the bridge carries it", () => {
+  test("every gate in runChatLoop hands the engine the option, and the bridge carries it", () => {
     const source = readFileSync(join(ROOT, "packages", "runtime-core", "src", "index.ts"), "utf8");
     const PASSED = "...(credentialRoots !== undefined ? { credentialRoots } : {})";
-    const calls = [...source.matchAll(/\bevaluateWithReason\(/g)].map((match) => {
-      const start = match.index ?? 0;
-      let depth = 0;
-      for (let at = start; at < source.length; at += 1) {
-        if (source[at] === "(") depth += 1;
-        if (source[at] === ")" && --depth === 0) return source.slice(start, at + 1);
-      }
-      return "";
-    });
-    expect(calls.length).toBe(2);
-    for (const call of calls) expect(call).toContain(PASSED);
+    /** From each place `opens` stands to the parenthesis that closes its first one. */
+    const each = (opens: RegExp) =>
+      [...source.matchAll(opens)].map((match) => {
+        const start = match.index ?? 0;
+        let depth = 0;
+        for (let at = start; at < source.length; at += 1) {
+          if (source[at] === "(") depth += 1;
+          if (source[at] === ")" && --depth === 0) return source.slice(start, at + 1);
+        }
+        return "";
+      });
+    // The engine is asked in one place, which each gate goes through, with options made in one.
+    const calls = each(/\bevaluateWithReason\(/g);
+    expect(calls.length).toBe(1);
+    expect(calls[0]).toMatch(/\bfloorOptions\(\),?\s*\)$/);
+    const options = each(/(?<=const floorOptions = \(\): EvaluateOptions => )\(/g);
+    expect(options.length).toBe(1);
+    expect(options[0]).toContain(PASSED);
+    // The first look, the one at an approved input, and the last before the call runs.
+    expect(each(/\bjudged\(/g).length).toBe(3);
     const bridge = source.slice(source.indexOf("const bridge: RuntimeBridge = {"));
     expect(bridge.slice(0, bridge.indexOf("permissionMode,"))).toContain(PASSED);
   });

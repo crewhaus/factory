@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { ConfigError, CrewhausError } from "@crewhaus/errors";
+import { currentPeopleRule } from "@crewhaus/run-context";
 import {
   SANDBOX_DEFAULT_TIMEOUT_MS,
   type Sandbox,
@@ -375,9 +376,18 @@ export function resolveEffectiveTimeout(
  * `CREWHAUS_SANDBOX=noop`, it means "code execution off" — the permission
  * floor already denies these tools, and this refuses what gets past it
  * (bypass mode, a loop told a sandbox exists) (security-6#1).
+ *
+ * In a conversation that used a person's profile notes it runs for nobody: the tools of such a
+ * conversation start programs of the project only in a sandbox.
  */
 function refuseEnvironmentNoop(sandbox: Sandbox, toolName: string): void {
   if (sandbox.backend !== "noop") return;
+  if (currentPeopleRule()?.touched() === true) {
+    throw new CrewhausError(
+      "tool",
+      `${toolName} refused: this conversation used private profile notes, so its code runs in a sandbox only, and the one configured here is none. Use the file tools instead.`,
+    );
+  }
   if (activeConfig.sandbox !== undefined || activeConfig.backend === "noop") return;
   throw new CrewhausError(
     "tool",

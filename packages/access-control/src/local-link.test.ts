@@ -58,6 +58,10 @@ test("unknown, never none, while a part of the records is missing", async () => 
       snapshot: { ...whole, subjects: { v: 1, principals, links: {} } },
       who: LOCAL,
     },
+    "a link whose subject names no local actor": {
+      snapshot: { ...whole, subjects: { v: 1, principals, links: { [link.id]: "garbage" } } },
+      who: LOCAL,
+    },
     "a link whose principal is missing": {
       snapshot: { ...whole, links: [{ ...link, principal: mintId("prn") }] },
       who: LOCAL,

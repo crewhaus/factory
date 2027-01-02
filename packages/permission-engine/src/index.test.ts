@@ -8,6 +8,7 @@ import {
   DISPLAY_CONTROL_RE,
   type EvaluateOptions,
   type JustificationJudge,
+  MAX_INPUT_DEPTH,
   PermissionConfigError,
   type PermissionRule,
   RULE_BASED_JUDGE_MODEL,
@@ -842,7 +843,7 @@ describe("0.8.0 — the runtime-state floor (protectedRoots)", () => {
     );
   });
 
-  test("bypass consults nothing, the floor included (the documented operator override)", () => {
+  test("bypass does not consult it (the documented operator override)", () => {
     expect(
       evaluateWithReason(writeTo(LOG), "bypass", emptyRuleSet, { protectedRoots: ROOTS }).decision,
     ).toBe("allow");
@@ -967,7 +968,7 @@ describe("the runtime-state floor: the files that control a run, one root an exa
     }
   });
 
-  test("an alwaysAllow in any of the five sources does not lift it, and bypass consults nothing", () => {
+  test("an alwaysAllow in any of the five sources does not lift it, and bypass does not consult it", () => {
     const sources = ["flag", "settings", "yaml", "hooks", "builtin"] as const;
     for (const source of sources) {
       const rules: RuleSet = { ...emptyRuleSet, [source]: [rule("alwaysAllow", "Write", source)] };
@@ -3122,6 +3123,234 @@ describe("a name with a backslash in it is one name", () => {
         ]) {
           kept(value, check, check.keeping(root));
         }
+      }
+    }
+  });
+});
+
+describe("the state directory of a conversation that used private notes", () => {
+  const WS = "/ws";
+  const ROOTS = ["/ws/.crewhaus", ".crewhaus"];
+  const OPTS: EvaluateOptions = { notesKeptOut: ROOTS, workspaceRoots: [WS] };
+  const REASON =
+    "was not run: this conversation used private notes, and what it writes into the harness's own folder (.crewhaus) would end up in its backups. Save it somewhere else in the working folder. No rule can allow that.";
+  const everything: RuleSet = {
+    ...emptyRuleSet,
+    flag: [{ type: "alwaysAllow", pattern: "*", source: "flag" }],
+  };
+  type Value = NonNullable<ToolCallContext["operativeValues"]>[number];
+  const value = (path: string, over: Partial<Value> = {}): Value => ({
+    field: "path",
+    kind: "path",
+    canonical: [path],
+    spellings: [path],
+    ...over,
+  });
+  const naming = (...values: Value[]): ToolCallContext => ({
+    toolName: "Write",
+    input: {},
+    operativeValues: values,
+    readOnly: false,
+    destructive: true,
+  });
+  const saying = (input: unknown): ToolCallContext => ({
+    toolName: "mcp__files__save",
+    input,
+    readOnly: false,
+    destructive: false,
+  });
+  const MODES = ["default", "auto", "plan", "bypass"] as const;
+  /** The one answer each mode gives, under a rule that allows everything. */
+  const answer = (call: ToolCallContext, opts = OPTS) => {
+    const all = MODES.map((mode) => evaluateWithReason(call, mode, everything, opts));
+    const denied = all.filter((r) => r.decision === "deny" && r.reason?.endsWith(REASON) === true);
+    return denied.length === MODES.length ? "kept out" : denied.length === 0 ? "free" : "mixed";
+  };
+
+  test("a path in it is refused in every mode, whatever a rule allows", () => {
+    for (const path of [
+      ".crewhaus",
+      ".crewhaus/skills/a.md",
+      ".crewhaus/a-name-nobody-thought-of/x",
+      "/ws/.crewhaus/skills/a.md",
+      "sub/../.crewhaus/skills/a.md",
+      "./.crewhaus/./skills/../prompts/a.md",
+      ".crewhaus\\skills\\a.md",
+    ]) {
+      expect([path, answer(naming(value(path)))]).toEqual([path, "kept out"]);
+    }
+    const reason = evaluateWithReason(
+      naming(value(".crewhaus/skills/a.md")),
+      "default",
+      everything,
+      OPTS,
+    ).reason;
+    expect(reason).toBe(`\`Write\` ${REASON}`);
+  });
+
+  test("so is another letter case where the volume folds it, and the place a link leads to", () => {
+    expect(answer(naming(value(".CrewHaus/Skills/a.md", { caseInsensitive: true })))).toBe(
+      "kept out",
+    );
+    expect(
+      answer(naming(value("notes/a.md", { canonical: ["notes/a.md", ".crewhaus/skills/a.md"] }))),
+    ).toBe("kept out");
+    // A state directory an operator keeps elsewhere and links to.
+    const linked = { ...OPTS, notesKeptOut: [...ROOTS, "/data/state"] };
+    const there = value("/data/state/skills/a.md", { outsideWorkspace: true });
+    expect([answer(naming(there), linked), answer(naming(there))]).toEqual(["kept out", "free"]);
+  });
+
+  test("a call that acts beneath it, or beneath a directory that holds it, is refused; the workspace root is the rules'", () => {
+    const beneath = (path: string) => naming(value(path, { beneath: [path] }));
+    expect(answer(beneath(".crewhaus"))).toBe("kept out");
+    expect(answer(beneath("."))).toBe("free");
+    const nested = { ...OPTS, notesKeptOut: ["/ws/app/.crewhaus", "app/.crewhaus"] };
+    expect([answer(beneath("app"), nested), answer(beneath("lib"), nested)]).toEqual([
+      "kept out",
+      "free",
+    ]);
+  });
+
+  test("a call that only reads passes, and so does one beside it", () => {
+    expect(answer({ ...naming(value(".crewhaus/skills/a.md")), readOnly: true })).not.toBe(
+      "kept out",
+    );
+    for (const path of ["skills/a.md", "crewhaus/a.md", ".crewhaus-shared/a.md", "my.crewhaus/a"]) {
+      expect([path, answer(naming(value(path)))]).toEqual([path, "free"]);
+    }
+  });
+
+  test("the fields a call writes are what is read", () => {
+    const copy = { ...naming(value(".crewhaus/skills/a.md")), floorValues: [value("out/a.md")] };
+    expect(answer(copy)).toBe("free");
+    expect(answer({ ...copy, floorValues: [value(".crewhaus/prompts/a.md")] })).toBe("kept out");
+    // A tool that declares no place carries text.
+    expect(answer({ ...saying({ text: "about .crewhaus" }), floorValues: [] })).toBe("free");
+  });
+
+  test("its worktrees are open, and nothing above or beside them", () => {
+    const at = ".crewhaus/workspaces/app";
+    for (const path of [`${at}/wt/x`, `${at}/wt/x/src/a.ts`, `/ws/${at}/wt/x/src/a.ts`]) {
+      expect([path, answer(naming(value(path)))]).toEqual([path, "free"]);
+      expect([path, answer(naming(value(path, { beneath: [path] })))]).toEqual([path, "free"]);
+    }
+    for (const path of [
+      ".crewhaus/workspaces",
+      at,
+      `${at}/wt`,
+      `${at}/wt-notes/x/a.md`,
+      `${at}/repo/x`,
+      ".crewhaus/workspaces/wt/x/a.md",
+      ".crewhaus/other/app/wt/x",
+      `${at}/wt/../../../skills/a.md`,
+      // Each state directory in a path is asked by itself.
+      `${at}/wt/x/.crewhaus/skills/a.md`,
+      `/ws/${at}/wt/x/.crewhaus/skills/a.md`,
+    ]) {
+      expect([path, answer(naming(value(path)))]).toEqual([path, "kept out"]);
+    }
+    const link = `${at}/wt/x/link/a.md`;
+    expect(answer(naming(value(link, { canonical: [link, ".crewhaus/skills/a.md"] })))).toBe(
+      "kept out",
+    );
+  });
+
+  test("the roots of a run hold in a worktree, and keep their own reasons", () => {
+    const opts = {
+      ...OPTS,
+      protectedRoots: [".crewhaus/run", ".crewhaus/workspaces/app/repo"],
+      protectedFiles: [".crewhaus/state/helper/focus.md"],
+    };
+    const reasonOf = (path: string) =>
+      evaluateWithReason(naming(value(path)), "auto", everything, opts).reason ?? "";
+    const git = ".crewhaus/workspaces/app/wt/x/.git/config";
+    expect(reasonOf(git)).toContain("git directory");
+    // That one is the roots' to answer alone.
+    expect(answer(naming(value(git)))).toBe("free");
+    expect(reasonOf(".crewhaus/run/x")).toContain("keeps its own record of the run");
+    expect(reasonOf(".crewhaus/workspaces/app/repo/x")).toContain("keeps its own record");
+    expect(reasonOf(".crewhaus/state/helper/focus.md")).toContain("a file a store keeps");
+    expect(reasonOf(".crewhaus/skills/a.md")).toContain(REASON);
+  });
+
+  test("another harness's in the workspace counts by its name, and one above the workspace does not", () => {
+    expect(answer(naming(value("apps/one/.crewhaus/skills/a.md")))).toBe("kept out");
+    expect(answer(naming(value("apps/one/.crewhaus/workspaces/app/wt/x/a.ts")))).toBe("free");
+    // A run whose own directory lies below one.
+    const own = "/h/.crewhaus/rehearsal-work/r1";
+    const opts = { notesKeptOut: [`${own}/.crewhaus`, ".crewhaus"], workspaceRoots: [own] };
+    const file = value("src/a.ts", { canonical: ["src/a.ts", `${own}/src/a.ts`] });
+    expect(answer(naming(file), opts)).toBe("free");
+    expect(answer(naming(value(`${own}/.crewhaus/skills/a.md`)), opts)).toBe("kept out");
+    // With the directory itself left out, a name in the workspace still counts.
+    expect(answer(naming(value(".crewhaus/skills/a.md")), { ...OPTS, notesKeptOut: [] })).toBe(
+      "kept out",
+    );
+  });
+
+  test("a tool that declares no paths: each text with the name by itself, or as a directory's", () => {
+    for (const text of [
+      ".crewhaus/skills/a.md",
+      "echo hi > .crewhaus/skills/a.md",
+      "cp a '.CREWHAUS' && ls",
+      "mail my.crewhaus.dev about .crewhaus",
+      '{"path":".crewhaus"}',
+      "file:///ws/%2Ecrewhaus/skills/a.md",
+      "sub/../.crewhau\u017F/skills",
+      // With a separator after it, whatever stands before it.
+      "x.crewhaus/y",
+      "tar -xf a.tar -C.crewhaus/skills",
+      '{"cmd":"cd x\\n.crewhaus/run"}',
+      "copy a x.crewhaus\\skills",
+      // With percent escapes undone.
+      "http://h/save?path=%2Fws%2F.crewhaus%2Fskills%2Fa.md",
+      "%2Ecrewhaus/skills",
+      "save to %2ecrewhau%C5%BF%2fskills",
+    ]) {
+      expect([text, answer(saying({ text }))]).toEqual([text, "kept out"]);
+      expect([text, answer(saying({ deep: [{ [text]: 1 }] }))]).toEqual([text, "kept out"]);
+    }
+    for (const text of [
+      "my.crewhaus.dev",
+      ".crewhaus-shared/x",
+      ".crewhaus_old",
+      "my%2Ecrewhaus.dev",
+      "%2Ecrewhaus-shared/x",
+      "100% of x.crewhaus",
+      "\u{1D49C}.crewhaus",
+      "crewhaus",
+      "lunch at noon",
+    ]) {
+      expect([text, answer(saying({ text }))]).toEqual([text, "free"]);
+    }
+    expect(answer({ ...saying({ text: ".crewhaus/x" }), readOnly: true })).not.toBe("kept out");
+    // One that an operator keeps elsewhere, by what a `~` may stand for.
+    const elsewhere = { ...OPTS, notesKeptOut: [...ROOTS, "/data/state"], homeRoots: ["/home/u"] };
+    expect(answer(saying({ text: "~state/skills/a.md" }), elsewhere)).toBe("kept out");
+  });
+
+  test("a place that can't be told, and an input that is not read whole, say what to do instead", () => {
+    const untold = evaluateWithReason(
+      naming(value("x", { anywhere: true })),
+      "bypass",
+      everything,
+      OPTS,
+    );
+    expect(untold.decision).toBe("deny");
+    expect(untold.reason).toContain("where a path in the call leads cannot be told");
+    expect(untold.reason).toContain("a conversation that used private notes does not do");
+    let deep: unknown = "x";
+    for (let i = 0; i <= MAX_INPUT_DEPTH; i++) deep = [deep];
+    const unread = evaluateWithReason(saying(deep), "bypass", everything, OPTS);
+    expect(unread.decision).toBe("deny");
+    expect(unread.reason).toContain("Send it in smaller parts");
+  });
+
+  test("without the option nothing is asked", () => {
+    for (const call of [naming(value(".crewhaus/skills/a.md")), saying({ text: ".crewhaus/x" })]) {
+      for (const mode of ["default", "auto", "bypass"] as const) {
+        expect(evaluateWithReason(call, mode, everything, {})).toEqual({ decision: "allow" });
       }
     }
   });

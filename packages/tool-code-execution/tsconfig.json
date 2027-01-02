@@ -6,6 +6,7 @@
   },
   "references": [
     { "path": "../errors" },
+    { "path": "../run-context" },
     { "path": "../sandbox" },
     { "path": "../tool-builder" },
     { "path": "../tool-catalog" }

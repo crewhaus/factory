@@ -64,6 +64,17 @@ export const RUNS_UNREADABLE = "runs-unreadable";
 export const RUNS_UNREADABLE_LABEL =
   "its run records cannot be read, so failed runs there are not told";
 
+/**
+ * The kinds only a harness's spec can answer: which evals, which cadence, which budget, which
+ * variables.
+ */
+export const SPEC_KINDS: readonly NotificationKind[] = [
+  "eval-gate-failed",
+  "dream-overdue",
+  "budget-80",
+  "credential-probe-failed",
+];
+
 /** The rule kinds a failed run can fall under. */
 export const FAILED_RUN_KINDS: readonly NotificationKind[] = ["exit-30", "exit-31", "exit-33"];
 
@@ -211,13 +222,16 @@ export type HarnessSignal = {
     readonly exitCode: number;
     readonly endedAt: string | null;
   }>;
-  /** Spend over the declared budget, or null when no budget is declared. */
+  /**
+   * Spend over the declared budget, or null when no budget is declared. With `budget-80` in
+   * `unread` it is at least this much.
+   */
   readonly budgetUsedRatio: number | null;
   /** True when a variable the spec names is not set. */
   readonly credentialProbeFailed: boolean;
   /**
-   * The kinds this harness could not be asked about this time: that none is named here does
-   * not say that such a condition is over.
+   * The kinds this harness could not be asked about this time, or not wholly: what is named
+   * here of such a kind holds, and what is not may hold too.
    */
   readonly unread?: readonly NotificationKind[];
 };

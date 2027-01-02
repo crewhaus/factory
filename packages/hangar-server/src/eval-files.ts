@@ -58,13 +58,26 @@ function readEvalFile(
   return from === "tail" ? readTextTail(path, maxBytes) : readTextCapped(path, maxBytes);
 }
 
+/** The index's rows, and whether its last line, the newest run, is no whole row (`torn`). */
+export type EvalIndexRead = { readonly rows: RunIndexEntry[]; readonly torn: boolean };
+
 /**
- * The index's rows, newest lines kept when it is larger than a read takes. `[]` when
- * there is no index; one that cannot be read throws {@link ReportError}.
+ * The index's rows, newest lines kept when it is larger than a read takes. None when there is
+ * no index; one that cannot be read, or whose text holds no row at all, throws
+ * {@link ReportError}. A torn line is passed over, and told of when it is the last one.
  */
-export function readEvalIndex(evalsDir: string): RunIndexEntry[] {
+export function readEvalIndexWhole(evalsDir: string): EvalIndexRead {
   const read = readEvalFile(evalsDir, INDEX_FILENAME, EVAL_INDEX_TAIL_BYTES, "tail");
-  return read === undefined ? [] : parseRunIndex(read.text);
+  const text = read?.text.trim() ?? "";
+  if (text === "") return { rows: [], torn: false };
+  const rows = parseRunIndex(text);
+  if (rows.length === 0) throw new ReportError(`${INDEX_FILENAME} holds no run`);
+  return { rows, torn: parseRunIndex(text.slice(text.lastIndexOf("\n") + 1)).length === 0 };
+}
+
+/** {@link readEvalIndexWhole}'s rows, for a view of every run that can be read. */
+export function readEvalIndex(evalsDir: string): RunIndexEntry[] {
+  return readEvalIndexWhole(evalsDir).rows;
 }
 
 /** {@link readEvalIndex} with each run's newest row only. */
@@ -81,7 +94,6 @@ export function readPinnedBaselines(evalsDir: string): BaselinesFile {
   const read = readEvalFile(evalsDir, BASELINES_FILENAME, BASELINES_MAX_BYTES, "head");
   if (read === undefined) return {};
   if (read.truncated) throw new ReportError(`${BASELINES_FILENAME} is larger than Home reads`);
-  if (read.text === "") return {};
   const parsed = parseBaselines(read.text);
   if (parsed === undefined) throw new ReportError(`${BASELINES_FILENAME} is not a JSON object`);
   return parsed;

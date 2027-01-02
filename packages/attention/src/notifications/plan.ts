@@ -18,9 +18,11 @@
  *    (`failed-runs.ts`), and another one when another harness starts to fail for it; its
  *    assignee is told as often. While a harness's run ledger cannot be read to its end, what
  *    was told of its runs stands and what is new waits; when that lasts, its readers are told
- *    that alone. `assigned`, `escalated` and `urgent` always go, whatever a rule or a group
- *    mute says: in Home, to the person's own sinks, and to those of their `approval-parked`
- *    rule while it is on; a cause's assignee also hears of it where the rule of its kind goes.
+ *    that alone. The same while its spec cannot be read, but no longer: some harnesses have
+ *    none, and their failures are then told by the cause they have without it. `assigned`,
+ *    `escalated` and `urgent` always go, whatever a rule or a group mute says: in Home, to the
+ *    person's own sinks, and to those of their `approval-parked` rule while it is on; a
+ *    cause's assignee also hears of it where the rule of its kind goes.
  * 3. A closed item, one put off, and one the person hid from themselves until a later time,
  *    are not told.
  * 4. Quiet hours (Home's window, and the person's own) hold this computer, email and Slack,
@@ -45,7 +47,7 @@ import { quietDecision } from "@crewhaus/tool-notify/quiet";
 import { groupAcross } from "../groups";
 import { msOf } from "../items";
 import { currentFor, hiddenNow, idOfItem, overlaidGroup } from "../overlays";
-import type { Drafted, HarnessAttention } from "../types";
+import type { Drafted, HarnessAttention, ItemOverlay } from "../types";
 import {
   CAUSES_PER_HARNESS,
   type CauseRuns,
@@ -131,8 +133,13 @@ export type HarnessTold = {
   readonly rise: number;
   /** The key its failures were told under, by this cause or by one that stood for them before. */
   readonly key: string;
-  /** Its newest failure when it came: failures that are all later are another time it fails. */
+  /**
+   * Its newest failure when it came, or when it was told of one stamped ahead of the clock:
+   * failures that are all later are another time it fails.
+   */
   readonly at: number;
+  /** The oldest of its failures then that was stamped ahead of the clock. */
+  readonly ahead?: number;
 };
 
 /** A condition being told: which time it is that it holds, and what of it was told. */
@@ -152,11 +159,14 @@ export type Remembered = {
   readonly heldSummaries: ReadonlyMap<string, readonly HeldSummary[]>;
   /** Since when each harness's run ledger could not be read to its end, as this Home saw it. */
   readonly unreadSince?: ReadonlyMap<string, number>;
+  /** Since when no spec was found for what a harness's runs fail for, as this Home saw it. */
+  readonly specUnreadSince?: ReadonlyMap<string, number>;
 };
 
 /**
- * How long a harness's run ledger stays unreadable before its readers are told so: a file
- * that is away for a moment, or a ledger longer than one read, is read well before that.
+ * How long a harness's run ledger stays unreadable before its readers are told so, and how
+ * long its failed runs wait for a spec: a file that is away for a moment, or a ledger longer
+ * than one read, is read well before that.
  */
 export const RUNS_UNREAD_TOLD_MS = 10 * 60_000;
 
@@ -240,15 +250,29 @@ export type SuppressedNotice = {
 };
 
 export type Plan = {
+  /** When it was made. */
+  readonly now: number;
   readonly notices: readonly PlannedNotice[];
   readonly held: readonly HeldNotice[];
   readonly suppressed: readonly SuppressedNotice[];
-  /** Every condition that holds this tick, whoever is told of it, with its count if it has one. */
-  readonly conditions: readonly { readonly key: string; readonly count?: number }[];
+  /**
+   * Every condition that holds this tick, whoever is told of it, with its count if it has one.
+   * A count is `partial` when not all of it could be read: it is at least that.
+   */
+  readonly conditions: readonly {
+    readonly key: string;
+    readonly count?: number;
+    readonly partial?: true;
+  }[];
   /** The causes of failed runs that hold, each with the harnesses that fail for it now. */
   readonly causes: readonly OpenCause[];
-  /** The harnesses whose run ledger was not read to its end: what they fail for is as it was. */
+  /**
+   * The harnesses whose run ledger was not read to its end, or whose spec was not read just
+   * now: what they fail for is as it was.
+   */
   readonly unread: readonly string[];
+  /** Those among them whose run ledger it was. */
+  readonly runsUnread: readonly string[];
   /** The remembered summaries of the people planned for that need not be remembered any more. */
   readonly overSummaries: readonly HeldSummary[];
 };
@@ -455,8 +479,8 @@ type Candidate = {
   readonly slug: string | null;
   readonly stateKey?: string;
   readonly episode?: string;
-  /** The keys of the `signal`s it stands for, when it tells of a cause. */
-  readonly covers?: readonly string[];
+  /** The notices it stands for, when it tells of a cause. */
+  readonly covers?: ReadonlyArray<readonly [reason: NoticeReason, key: string]>;
   /** The keys of the `signal`s that stand for it. */
   readonly after?: readonly string[];
   readonly peopleRef?: string;
@@ -576,7 +600,9 @@ export function planNotices(input: PlanInput): Plan {
         ...(candidate.stateKey !== undefined ? { stateKey: candidate.stateKey } : {}),
         ...(candidate.episode !== undefined ? { episode: candidate.episode } : {}),
         ...(candidate.covers !== undefined && candidate.covers.length > 0
-          ? { covers: candidate.covers.map((key) => noticeIdOf("signal", key, r.id, sink)) }
+          ? {
+              covers: candidate.covers.map(([reason, key]) => noticeIdOf(reason, key, r.id, sink)),
+            }
           : {}),
         ...(candidate.after !== undefined && candidate.after.length > 0
           ? { after: candidate.after.map((key) => noticeIdOf("signal", key, r.id, sink)) }
@@ -638,17 +664,30 @@ export function planNotices(input: PlanInput): Plan {
   // Only a harness whose run ledger was read to its end says what it fails for, or that it
   // recovered. For any other, what was told stays told, and what is new waits for a tick that
   // reads it: a group of it may be about people. Its other ledgers have no part in that.
-  const whole = new Set(input.attention.filter((a) => a.runsBehind !== true).map((a) => a.harness));
+  const ledgerRead = input.attention.filter((a) => a.runsBehind !== true);
+  // So it does while the spec, which says what a failure is for, was not read for a moment. A
+  // harness that stays without one is told of by the causes it has so.
+  const whole = new Set(
+    ledgerRead
+      .filter(({ harness, specUnread }) => {
+        const since = input.remembered?.specUnreadSince?.get(harness) ?? now;
+        return specUnread !== true || now - since >= RUNS_UNREAD_TOLD_MS;
+      })
+      .map((a) => a.harness),
+  );
   const everyHarness = input.attention.map((a) => a.harness);
   /** The kinds each harness could not be asked about this time. */
   const unasked = new Map(
     input.signals.flatMap((s) => (s.unread === undefined ? [] : [[s.harnessId, s.unread]])),
   );
-  const unread = new Set(
-    [...input.harnesses.map((h) => h.id), ...everyHarness, ...unasked.keys()].filter(
-      (h) => !whole.has(h),
-    ),
-  );
+  const named = [
+    ...input.harnesses.map((h) => h.id),
+    ...everyHarness,
+    ...input.signals.map((s) => s.harnessId),
+  ];
+  const unread = new Set(named.filter((h) => !whole.has(h)));
+  const runsRead = new Set(ledgerRead.map((a) => a.harness));
+  const runsUnread = new Set(named.filter((h) => !runsRead.has(h)));
 
   // A run some group holds is told with the group, or not at all. One that ended just now may
   // still find its group, and so may one of a harness that was not read: a later tick decides.
@@ -668,6 +707,7 @@ export function planNotices(input: PlanInput): Plan {
     draftedOver(everyHarness.filter((h) => whole.has(h))),
     failed,
     episodes,
+    (harness, id) => attentionById.get(harness)?.overlays[id],
   );
   for (const [key, { harnesses }] of episodes) {
     if (causes.has(key) || harnesses === undefined) continue;
@@ -699,29 +739,46 @@ export function planNotices(input: PlanInput): Plan {
   type Heard = (harness: string) => boolean;
   type KeysOfCause = Pick<Candidate, "stateKey" | "episode"> & {
     readonly keys: readonly [string, ...string[]];
+    /** The older rises each of these keys stands for, by key. */
+    readonly older: ReadonlyMap<string, readonly string[]>;
   };
   /**
    * The keys of a cause's notices to someone who hears of `heard`, the newest first. Of what
-   * was told as one cause the newest rise stands for the others: another harness's part in it
-   * neither tells them again nor shows. Harnesses that were told of as two causes before they
-   * came to share this one keep a key each, so that what one of them still has to tell goes.
+   * was told as one cause the newest rise of a harness that still fails stands for the older
+   * ones: another harness's part in it neither tells them again nor shows, and when that one
+   * recovers, an older key tells nothing twice. Harnesses that were told of as two causes
+   * before they came to share this one keep a key each, so that what one of them still has to
+   * tell goes.
    */
   const keysOfCause = (id: string, heard: Heard): KeysOfCause => {
     const episode = episodes.get(id);
-    const newest = new Map<string, HarnessTold>();
+    const toldAs = new Map<string, HarnessTold[]>();
     for (const [harness, told] of episode?.harnesses ?? []) {
       if (!heard(harness)) continue;
-      const toldAs = told.key.slice(0, told.key.lastIndexOf("|"));
-      const held = newest.get(toldAs);
-      if (held === undefined || told.rise > held.rise) newest.set(toldAs, told);
+      const as = told.key.slice(0, told.key.lastIndexOf("|"));
+      toldAs.set(as, [...(toldAs.get(as) ?? []), told]);
     }
-    const [first, ...others] = [...newest.values()]
+    const older = new Map<string, readonly string[]>();
+    const newest: HarnessTold[] = [];
+    for (const all of toldAs.values()) {
+      const [first] = all.filter(({ open }) => open).sort((a, b) => b.rise - a.rise);
+      if (first === undefined) continue;
+      newest.push(first);
+      const before = all.filter(({ rise }) => rise < first.rise).map(({ key }) => key);
+      older.set(first.key, [...new Set(before)]);
+    }
+    const [first, ...others] = newest
       .sort((a, b) => b.rise - a.rise || (a.key < b.key ? 1 : -1))
       .map(({ key }) => key);
     return episode === undefined || first === undefined
-      ? { keys: [id], stateKey: id }
-      : { keys: [first, ...others], stateKey: id, episode: episode.id };
+      ? { keys: [id], older, stateKey: id }
+      : { keys: [first, ...others], older, stateKey: id, episode: episode.id };
   };
+  /** What the first of `keys` stands for beside itself, each with its own older rises. */
+  const standsFor = (keys: readonly string[], older: KeysOfCause["older"]): readonly string[] => [
+    ...keys.slice(1),
+    ...keys.flatMap((key) => older.get(key) ?? []),
+  ];
 
   /**
    * A cause's notices: one, unless it stands for what was told as two. The first of them then
@@ -730,14 +787,14 @@ export function planNotices(input: PlanInput): Plan {
   const causeCandidates = (d: Drafted, kind: NotificationKind, heard: Heard): Candidate[] => {
     // Its runs are not in the key, so one more failure is no other notice.
     const { evidenceRev: _runs, ...candidate } = itemCandidate(d, "signal");
-    const { keys, ...state } = keysOfCause(candidate.ref, heard);
+    const { keys, older, ...state } = keysOfCause(candidate.ref, heard);
     return keys.map((key, i) => ({
       ...candidate,
       ...state,
       key,
       kind,
       rule: kind,
-      covers: keys.slice(i + 1),
+      covers: standsFor(keys.slice(i), older).map((each) => ["signal", each]),
       after: keys.slice(0, i),
     }));
   };
@@ -747,6 +804,7 @@ export function planNotices(input: PlanInput): Plan {
     (kind: NotificationKind): Candidate[] => {
       const {
         keys: [key],
+        older: _one,
         ...state
       } = keysOfCause(moreKeyOf(harness), () => true);
       const newest = items.reduce((a, b) => (b.latestAt > a.latestAt ? b : a));
@@ -754,7 +812,7 @@ export function planNotices(input: PlanInput): Plan {
       const of = { harnesses: [harness], groups: groupsOf([harness]), slug: slugOf([harness]) };
       return [{ ...candidate, ...state, ...of, key, kind, rule: kind }];
     };
-  /** The one notice that a harness's run records cannot be read. It says nothing they hold. */
+  /** The one notice that a harness's run records cannot be read, of nothing they hold. */
   const unreadableCandidates =
     (harness: string) =>
     (kind: NotificationKind): Candidate[] => [
@@ -774,7 +832,7 @@ export function planNotices(input: PlanInput): Plan {
     .map((h) => h.id)
     .filter((h) => {
       const since = input.remembered?.unreadSince?.get(h);
-      return unread.has(h) && since !== undefined && now - since >= RUNS_UNREAD_TOLD_MS;
+      return runsUnread.has(h) && since !== undefined && now - since >= RUNS_UNREAD_TOLD_MS;
     });
 
   /**
@@ -788,12 +846,18 @@ export function planNotices(input: PlanInput): Plan {
     const standing = standingOf(d.item);
     if (standing === "waits") return undefined;
     if (standing !== "told") return { ...rest, key: `${rest.ref}|${d.item.since}` };
-    const { keys, ...state } = keysOfCause(rest.ref, heard);
+    const { keys, older, ...state } = keysOfCause(rest.ref, heard);
+    const keyOf = (key: string) => `${key}|${rest.ref}`;
+    const others = standsFor(keys, older);
+    const covers: Candidate["covers"] = [
+      ...[keys[0], ...others].map((key) => ["signal", key] as const),
+      ...others.map((key) => ["assigned", keyOf(key)] as const),
+    ];
     return {
       ...rest,
       ...state,
-      key: `${keys[0]}|${rest.ref}`,
-      ...(state.episode !== undefined ? { covers: keys } : {}),
+      key: keyOf(keys[0]),
+      ...(state.episode !== undefined ? { covers } : {}),
     };
   };
 
@@ -891,9 +955,12 @@ export function planNotices(input: PlanInput): Plan {
 
   const overSummaries: HeldSummary[] = [];
   const conditions: Array<Plan["conditions"][number]> = [
-    ...events.flatMap(({ stateKey, count }) =>
-      stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
-    ),
+    ...events.flatMap(({ stateKey, count, kind, harnessId }) => {
+      if (stateKey === undefined) return [];
+      const partial = unasked.get(harnessId)?.includes(kind) === true;
+      const counted = count !== undefined ? { count } : {};
+      return [{ key: stateKey, ...counted, ...(partial ? { partial: true as const } : {}) }];
+    }),
     ...[...causes.keys()].map((key) => ({ key })),
     ...unreadable.map((harness) => ({ key: unreadableKeyOf(harness) })),
   ];
@@ -905,7 +972,7 @@ export function planNotices(input: PlanInput): Plan {
     const { what, harness } = condition;
     const stands =
       what === RUNS_UNREADABLE
-        ? unread.has(harness)
+        ? runsUnread.has(harness)
         : unasked.get(harness)?.some((kind) => kind === what) === true;
     if (stands) conditions.push({ key });
   }
@@ -1108,14 +1175,23 @@ export function planNotices(input: PlanInput): Plan {
   }
 
   return {
+    now,
     notices,
     held,
     suppressed,
     conditions,
     causes: [...causes.values()],
     unread: [...unread],
+    runsUnread: [...runsUnread],
     overSummaries,
   };
+}
+
+/** When a person set aside what these runs fail for, if the newest of them failed since. */
+function setAsideBefore(runs: CauseRuns, overlay: ItemOverlay | undefined): number | undefined {
+  if (overlay?.state !== "resolved" || overlay.how === undefined) return undefined;
+  const at = msOf(overlay.at);
+  return at !== undefined && runs.newest !== undefined && runs.newest >= at ? at : undefined;
 }
 
 /** The condition that a harness fails for more causes than it is told of one by one. */
@@ -1127,12 +1203,14 @@ const unreadableKeyOf = (harness: string): string => `${RUNS_UNREADABLE}:${harne
  * The causes that open items stand for, by the item's id, with the harnesses that fail for
  * each; and by harness, what is left once {@link CAUSES_PER_HARNESS} are taken: those it is
  * told of already, then those with its newest failures. What is left is one more cause, under
- * {@link moreKeyOf}, so it is told again as any other is.
+ * {@link moreKeyOf}, so it is told again as any other is. `overlayOf` is what people did about
+ * an item in one harness.
  */
 function openCausesOf(
   drafted: readonly Drafted[],
   failed: FailedRuns,
   episodes: Remembered["episodes"],
+  overlayOf: (harness: string, id: string) => ItemOverlay | undefined,
 ): {
   readonly causes: Map<string, OpenCause>;
   readonly more: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1146,7 +1224,15 @@ function openCausesOf(
       const runs = failed.open(item, harness);
       if (runs === undefined) continue;
       const found = byHarness.get(harness) ?? [];
-      found.push({ ...runs, harness, key: idOfItem(item), kind: item.cause?.kind ?? "" });
+      const key = idOfItem(item);
+      const setAside = setAsideBefore(runs, overlayOf(harness, key));
+      found.push({
+        ...runs,
+        harness,
+        key,
+        kind: item.cause?.kind ?? "",
+        ...(setAside !== undefined ? { setAside } : {}),
+      });
       byHarness.set(harness, found);
     }
   }

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { type CursorSources, decodeCursor, encodeCursor } from "@crewhaus/control-contract";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./cursor";
 import { _setIoTapForTest } from "./io";
 import { append } from "./ledger";
+import { attentionActionsLedger } from "./paths";
 import { _setRollBytesForTest, segmentRel } from "./segments";
 import { readPage } from "./tail";
 import {
@@ -651,6 +652,22 @@ describe("sourcesBehind", () => {
     renameSync(folder, `${folder}.kept`);
     writeFileSync(folder, "");
     expect(sourcesBehind(sources, resume(sources, undefined, CAPS))).toEqual(["runs"]);
+  });
+
+  test("one that ends in a line with no newline was read whole, beside one that is shut too", () => {
+    const root = tempDir();
+    const sources = { runs: runsLedger(root), attention: attentionActionsLedger(root) };
+    append(sources.runs, { n: 1 });
+    append(sources.attention, { d: 1 });
+    appendFileSync(segmentPath(sources.runs, 1), '{"n":');
+    const torn = resume(sources, undefined, CAPS);
+    expect([torn.stopped, torn.stoppedIn, torn.torn.length]).toEqual([false, [], 1]);
+    const folder = dirname(segmentPath(sources.attention, 1));
+    renameSync(folder, `${folder}.kept`);
+    writeFileSync(folder, "");
+    const answer = resume(sources, undefined, CAPS);
+    expect([answer.stopped, answer.stoppedIn]).toEqual([true, ["attention"]]);
+    expect(sourcesBehind(sources, answer)).toEqual(["attention"]);
   });
 });
 
