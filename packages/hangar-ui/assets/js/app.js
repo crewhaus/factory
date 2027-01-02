@@ -186,16 +186,25 @@ function closeAssistant() {
   void guardedImport(() => import("./assistant/panel.js")).then((panel) => panel?.closeAssistant());
 }
 
+/** Who the page on screen was drawn for, once Home said. */
+let drawnFor = null;
+
 /**
- * Who is signed in now, each time this tab signed in, whichever way: what it keeps of another
- * person's conversation is dropped, and a panel that was open for them closes.
+ * Who is signed in now, each time this tab signed in, whichever way, and before anything is
+ * drawn for them: what it keeps of another person's conversation and what another person typed
+ * is dropped, and a panel that was open for them closes. Answers whether it is somebody else
+ * than the page on screen was drawn for.
  */
 async function meetPerson() {
   void readAssistant();
   const person = await personNow();
-  if (document.querySelector("[data-assistant]") === null) return;
-  const panel = await guardedImport(() => import("./assistant/panel.js"));
-  panel?.keepAssistantFor(person);
+  const other = person !== null && drawnFor !== null && person !== drawnFor;
+  if (person !== null) drawnFor = person;
+  if (document.querySelector("[data-assistant]") !== null) {
+    const panel = await guardedImport(() => import("./assistant/panel.js"));
+    panel?.keepAssistantFor(person);
+  }
+  return other;
 }
 
 function openOverlay() {
@@ -295,8 +304,13 @@ async function boot() {
   // shell's own readings are taken again (the polls that ran while the session
   // was missing returned nothing). A view whose own load was refused, or a run
   // stream that ended with its session, is drawn again; neither holds a draft.
-  const resume = () => {
-    void meetPerson();
+  // For somebody else the page is loaded again: nothing the one before had open or had
+  // typed is theirs.
+  const resume = async () => {
+    if (await meetPerson()) {
+      window.location.reload();
+      return;
+    }
     if (document.hidden !== true) notifications.start();
     loadNavCounts();
     notifications.refresh();
@@ -311,7 +325,7 @@ async function boot() {
       message: SESSION_ENDED,
       onSignedIn: () => {
         signInShowing = false;
-        resume();
+        resumed = resume();
       },
       onClose: () => {
         // Dismissed without signing in: the next request that meets a 401 asks again.
@@ -321,9 +335,11 @@ async function boot() {
   };
   // Several requests can answer 401 at once; they all wait on one attempt.
   let reauth = null;
-  const start = () => {
+  /** The last return after a sign-in, until it has drawn what it draws. */
+  let resumed = Promise.resolve();
+  const start = async () => {
     onAsk((opts) => openAssistant(opts));
-    void meetPerson();
+    await meetPerson();
     renderShell(appRoot, {
       openOverlay: () => openOverlay(),
       openSheet: () => openSheet(),
@@ -338,7 +354,7 @@ async function boot() {
         reauth = signIn
           .recover()
           .then((ok) => {
-            if (ok) resume();
+            if (ok) resumed = resume();
             else askToSignIn();
             return ok;
           })
@@ -347,7 +363,9 @@ async function boot() {
           });
       }
       return reauth.then((ok) => {
-        if (ok && info?.stream === true) dispatch(parseRoute(window.location.hash));
+        if (ok && info?.stream === true) {
+          void resumed.then(() => dispatch(parseRoute(window.location.hash)));
+        }
         return ok;
       });
     });

@@ -1214,10 +1214,20 @@ function editorCard(ctx, host, reload, state, row) {
   // It keeps the version it was typed against, and a restored draft saves
   // against THAT version: if someone wrote a newer one meanwhile, Save comes
   // back stale and shows what moved, instead of writing over it.
+  /** A draft that came once it was known who is here, and the article it goes over. */
+  let lateDraft = null;
+  let shownArticle = null;
   const bodyDraft = bindDraft(
     area,
     draftKey(`h/${ctx.id}/memory/wiki/${row ? String(row.slug) : "new"}`, "body"),
-    { base: () => expected.version },
+    {
+      base: () => expected.version,
+      late: (kept) => {
+        if (!row) putBack(kept);
+        else if (shownArticle !== null) putOver(kept, shownArticle);
+        else lateDraft = kept;
+      },
+    },
   );
   const showRestored = (draft, current, onDiscard) => {
     const moved = current !== null && current !== draft.base;
@@ -1240,10 +1250,23 @@ function editorCard(ctx, host, reload, state, row) {
       ]),
     );
   };
-  if (!row && bodyDraft.kept !== null) {
-    area.value = bodyDraft.kept.body;
-    showRestored(bodyDraft.kept, null, () => {
+  /** A new article's draft goes back into its empty field. */
+  function putBack(kept) {
+    area.value = kept.body;
+    showRestored(kept, null, () => {
       area.value = "";
+    });
+  }
+  if (!row && bodyDraft.kept !== null) putBack(bodyDraft.kept);
+  /** An article's draft goes over its text, against the version it was typed for. */
+  function putOver(kept, article) {
+    if (kept.base <= 0) return;
+    const loaded = typeof article.version === "number" ? article.version : null;
+    area.value = kept.body;
+    setVersion(kept.base);
+    showRestored(kept, loaded, () => {
+      area.value = article.body;
+      if (loaded !== null) setVersion(loaded);
     });
   }
 
@@ -1304,14 +1327,10 @@ function editorCard(ctx, host, reload, state, row) {
       }
       if (article !== null && typeof article.body === "string") {
         const loaded = typeof article.version === "number" ? article.version : null;
-        const draft = bodyDraft.kept;
+        const draft = bodyDraft.kept ?? lateDraft;
+        shownArticle = article;
         if (draft !== null && draft.base > 0) {
-          area.value = draft.body;
-          setVersion(draft.base);
-          showRestored(draft, loaded, () => {
-            area.value = article.body;
-            if (loaded !== null) setVersion(loaded);
-          });
+          putOver(draft, article);
         } else {
           if (area.value === "") area.value = article.body;
           if (loaded !== null) setVersion(loaded);

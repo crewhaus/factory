@@ -40,7 +40,7 @@
 import { api, getSession, setSession } from "./api.js";
 import { clearTranscript } from "./assistant/model.js";
 import { canSeal, makeSeal } from "./sealed.js";
-import { keepDraftsFor } from "./ui/draft.js";
+import { keepDraftsFor, waitForPerson } from "./ui/draft.js";
 
 const DB_NAME = "crewhaus-home";
 const STORE = "device";
@@ -505,6 +505,8 @@ let recovering = null;
  */
 export function recover() {
   if (recovering !== null) return recovering;
+  // Whoever signs in next may be somebody else.
+  waitForPerson();
   recovering = (async () => {
     setSession(null);
     const now = Date.now();

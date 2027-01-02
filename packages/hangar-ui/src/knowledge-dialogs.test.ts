@@ -6,6 +6,8 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { keepDraftsFor, waitForPerson } from "../assets/js/ui/draft.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as dialogs from "../assets/js/views/knowledge-dialogs.js";
@@ -59,6 +61,7 @@ let home: ReturnType<typeof installFakeHome>;
 let opener: FakeNode;
 let ended: { made: boolean; item?: string | null }[];
 const memory = new Map<string, string>();
+const draftsKept = () => [...memory.keys()].filter((key) => key.startsWith("hangar.draft.")).length;
 
 beforeAll(() => {
   restoreDom = installFakeDom({
@@ -66,6 +69,10 @@ beforeAll(() => {
       getItem: (key: string) => memory.get(key) ?? null,
       setItem: (key: string, value: string) => void memory.set(key, value),
       removeItem: (key: string) => void memory.delete(key),
+      get length() {
+        return memory.size;
+      },
+      key: (i: number) => [...memory.keys()][i] ?? null,
     },
   });
 });
@@ -73,6 +80,7 @@ afterAll(() => restoreDom());
 beforeEach(() => {
   clearFakeDom();
   memory.clear();
+  keepDraftsFor("prn_1");
   resetDiscovery();
   ended = [];
   opener = fakeBody.appendChild(new FakeNode("button"));
@@ -283,7 +291,7 @@ describe("an article's text", () => {
     type(fields("textarea")[0], "We answer in two days.");
     await press("Save");
     expect(revised()).toEqual([{ body: "We answer in two days.", expectVersion: 4 }]);
-    expect(memory.size).toBe(0);
+    expect(draftsKept()).toBe(0);
   });
 
   test("a title that was cut is shown, and never sent", async () => {
@@ -398,7 +406,7 @@ describe("an article's text", () => {
     await press("Save");
     await press("Use the version that is there");
     expect(fields("textarea")[0]?.value).toBe("Theirs");
-    expect(memory.size).toBe(0);
+    expect(draftsKept()).toBe(0);
   });
 
   test("a version that could not be read again is never saved over", async () => {
@@ -433,6 +441,25 @@ describe("an article's text", () => {
     expect(revised()).toEqual([]);
   });
 
+  test("a draft waits until it is known who is here, and comes back only to who typed it", async () => {
+    home.answers["knowledge.items.get"] = () => at(4, BODY);
+    await open("revise", article());
+    type(fields("textarea")[0], "Half a thought");
+    await press("Cancel");
+    for (const [who, text, kept] of [
+      ["prn_1", "Half a thought", 1],
+      ["prn_2", BODY, 0],
+    ] as const) {
+      // A sign-in was asked for while this was opened.
+      waitForPerson();
+      await open("revise", article());
+      expect([who, fields("textarea")[0]?.value]).toEqual([who, BODY]);
+      keepDraftsFor(who);
+      expect([who, fields("textarea")[0]?.value, draftsKept()]).toEqual([who, text, kept]);
+      await press("Cancel");
+    }
+  });
+
   test("a text Home does not take keeps the reader in it", async () => {
     home.answers["knowledge.items.get"] = () => at(4, BODY);
     home.answers["knowledge.wiki.revise"] = () =>
@@ -442,7 +469,7 @@ describe("an article's text", () => {
     await press("Save");
     expect(status()).toContain("## Sources");
     expect(fakeDocument.activeElement).toBe(fields("textarea")[0] as FakeNode);
-    expect(memory.size).toBe(1);
+    expect(draftsKept()).toBe(1);
   });
 });
 

@@ -14,6 +14,7 @@ import { creationApproval } from "./creation-approval.journey";
 import { creationGates } from "./creation-gates.journey";
 import { creationRedteam } from "./creation-redteam.journey";
 import { deepLinks } from "./deep-links.journey";
+import { draftsByPerson } from "./drafts-by-person.journey";
 import { exportJourney } from "./export.journey";
 import { firstHarness } from "./first-harness.journey";
 import { githubConnect } from "./github-connect.journey";
@@ -117,6 +118,7 @@ export const JOURNEYS: readonly Journey[] = [
   knowledgeThredz,
   knowledgeSearchRoles,
   knowledgeErase,
+  draftsByPerson,
   assistant,
   assistantAct,
   githubConnect,

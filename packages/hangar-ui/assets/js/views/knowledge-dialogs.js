@@ -550,7 +550,7 @@ async function edit(at) {
   const title = editable("Title", textOf(found.body.item.title), { mayBeCut: true });
   const body = editable("Text", found.body.body, { control: text });
   const key = draftKey(`${harness}/knowledge`, item.id);
-  const draft = bindDraft(text, key, { base: () => version });
+  const draft = bindDraft(text, key, { base: () => version, late: (kept) => putBack(kept) });
 
   const editing = (words = "") => {
     d.stage([title.node, el("p", { class: "muted", text: words }), body.node], [d.go], {
@@ -636,18 +636,16 @@ async function edit(at) {
       return false;
     },
   });
-  if (draft.kept === null || draft.kept.body === text.value) {
-    editing();
-    return;
+  /** What was typed before: in the field again, or beside the text that is there by now. */
+  function putBack(kept) {
+    if (!d.node.isConnected || kept.body === text.value) return;
+    const theirs = text.value;
+    text.value = kept.body;
+    if (kept.base === version) editing("What you typed before is back. It isn't saved yet.");
+    else conflict("This article changed since you wrote this. Nothing of yours is lost.", theirs);
   }
-  const { kept } = draft;
-  text.value = kept.body;
-  if (kept.base === version) editing("What you typed before is back. It isn't saved yet.");
-  else
-    conflict(
-      "This article changed since you wrote this. Nothing of yours is lost.",
-      found.body.body,
-    );
+  editing();
+  if (draft.kept !== null) putBack(draft.kept);
 }
 
 // ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
  * in-memory IndexedDB. Home's half is the real one (`@crewhaus/access-control`'s sealing,
  * loaded by path), so a sealed answer here opens exactly as it would in a browser.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { ApiError, api, onUnauthorized } from "../assets/js/api.js";
@@ -31,7 +31,7 @@ import {
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/sign-in.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { draftKey, stash } from "../assets/js/ui/draft.js";
+import { draftKey, restore, stash } from "../assets/js/ui/draft.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 
@@ -413,8 +413,36 @@ describe("two people, one after the other in one tab", () => {
   test("by this browser's own key after a 401, without a word", async () => {
     now = BEN;
     expect(await recover()).toBe(true);
+    // Nobody knows yet that it is somebody else: nothing is shown.
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
     expect(await personNow()).toBe(BEN);
     expect(kept()).toEqual([]);
+    expect(drafts()).toEqual([]);
+  });
+
+  test("after a session ran out, the same person's drafts are shown once Home says it is them", async () => {
+    // Later than the last silent sign-in, so this one is tried.
+    const later = spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);
+    expect(await recover()).toBe(true);
+    later.mockRestore();
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
+    expect(await personNow()).toBe(ANA);
+    expect(DRAFTS.map((key) => restore(key))).toEqual(["ANA-TEXT", "ANA-TEXT"]);
+  });
+
+  test("a check that fails shows no draft and deletes none; a later one that answers shows them", async () => {
+    const later = spyOn(Date, "now").mockReturnValue(Date.now() + 7_200_000);
+    expect(await recover()).toBe(true);
+    later.mockRestore();
+    respond = () => refusal(503, "unavailable");
+    resetDiscovery();
+    expect(await personNow()).toBeNull();
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
+    expect(drafts()).toEqual(DRAFTS);
+    respond = home;
+    resetDiscovery();
+    expect(await personNow()).toBe(ANA);
+    expect(DRAFTS.map((key) => restore(key))).toEqual(["ANA-TEXT", "ANA-TEXT"]);
   });
 
   test("when Home does not say who it is, nothing is shown, and nobody else's is given up", async () => {
@@ -453,16 +481,24 @@ describe("two people, one after the other in one tab", () => {
     expect(kept()).toEqual([]);
   });
 
-  test("the page asks who it is each time it is signed in, and in no other place", () => {
+  test("the page asks who it is each time it is signed in, before it draws, and in no other place", () => {
     const app = readFileSync(new URL("../assets/js/app.js", import.meta.url), "utf8");
     // Every way in ends in one of these two.
     for (const name of ["start", "resume"]) {
-      expect(app).toMatch(new RegExp(`const ${name} = \\(\\) => \\{[^}]*void meetPerson\\(\\);`));
+      expect(app).toMatch(
+        new RegExp(`const ${name} = async \\(\\) => \\{[^}]*await meetPerson\\(\\)`),
+      );
     }
+    // The start draws the shell after the answer, and a return to another person's page loads
+    // it again instead of drawing over it.
+    expect(app).toMatch(/await meetPerson\(\);\s*renderShell\(/);
+    expect(app).toMatch(/if \(await meetPerson\(\)\) \{\s*window\.location\.reload\(\);\s*return;/);
     expect(app.match(/meetPerson\(\)/g)).toHaveLength(3);
     const ends = [...app.matchAll(/onSignedIn: ([^\n]*)/g)].map(([, to]) => to);
     expect(ends).toEqual(["() => {", "start });", "start });"]);
-    expect(app).toMatch(/onSignedIn: \(\) => \{\s*signInShowing = false;\s*resume\(\);\s*\}/);
+    expect(app).toMatch(
+      /onSignedIn: \(\) => \{\s*signInShowing = false;\s*resumed = resume\(\);\s*\}/,
+    );
   });
 });
 

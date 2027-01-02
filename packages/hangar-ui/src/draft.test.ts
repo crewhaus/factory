@@ -10,6 +10,7 @@ import {
   keepDraftsFor,
   restore,
   stash,
+  waitForPerson,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/ui/draft.js";
 
@@ -31,6 +32,14 @@ function memoryStorage() {
   };
 }
 
+const [ANA, BEN] = ["prn_ana", "prn_ben"];
+/** A tab's storage with Ana signed in. */
+function anas() {
+  const storage = memoryStorage();
+  keepDraftsFor(ANA, { storage });
+  return storage;
+}
+
 describe("drafts", () => {
   test("a key names the route and the field", () => {
     expect(draftKey("h/hrn_1/advisor", "issue-title")).toBe(
@@ -39,7 +48,7 @@ describe("drafts", () => {
   });
 
   test("a prose field is kept and read back, and an empty one clears", () => {
-    const storage = memoryStorage();
+    const storage = anas();
     const key = draftKey("r", "f");
     expect(stash(key, "half a sentence", { storage, field: { type: "text" } })).toEqual({
       ok: true,
@@ -50,7 +59,7 @@ describe("drafts", () => {
     expect(restore(key, { storage })).toBeNull();
     stash(key, "again", { storage });
     clearDraft(key, { storage });
-    expect(storage.data.size).toBe(0);
+    expect(storage.data.has(key)).toBe(false);
   });
 
   test.each([
@@ -64,9 +73,9 @@ describe("drafts", () => {
     ["nothing at all", null],
   ])("%s is never kept", (_what, field) => {
     expect(canStash(field)).toBe(false);
-    const storage = memoryStorage();
+    const storage = anas();
     expect(stash("k", "sk-something-secret", { storage, field }).ok).toBe(false);
-    expect(storage.data.size).toBe(0);
+    expect(storage.data.has("k")).toBe(false);
   });
 
   test("an element's attributes are read too", () => {
@@ -79,7 +88,7 @@ describe("drafts", () => {
   });
 
   test("over the cap is refused rather than cut, and what was kept is cleared", () => {
-    const storage = memoryStorage();
+    const storage = anas();
     stash("k", "short", { storage });
     expect(stash("k", "x".repeat(DRAFT_CAP_BYTES + 1), { storage })).toEqual({
       ok: false,
@@ -154,7 +163,7 @@ describe("bindDraft", () => {
   const real = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   let storage = memoryStorage();
   beforeEach(() => {
-    storage = memoryStorage();
+    storage = anas();
     Object.defineProperty(globalThis, "sessionStorage", { value: storage, configurable: true });
   });
   afterEach(() => {
@@ -193,7 +202,6 @@ describe("bindDraft", () => {
 });
 
 describe("whose a draft is", () => {
-  const [ANA, BEN] = ["prn_ana", "prn_ben"];
   const ADVICE = draftKey("h/hrn_1/advisor/a1", "comment");
   const ARTICLE = draftKey("hrn_1/knowledge", "wiki~bot~-~billing-faq");
   const typed = () => {
@@ -240,5 +248,97 @@ describe("whose a draft is", () => {
       },
     };
     expect(() => keepDraftsFor(ANA, { storage: broken })).not.toThrow();
+  });
+
+  test("while nobody knows who is here, none is shown and none is deleted", () => {
+    const storage = typed();
+    waitForPerson();
+    expect(restore(ADVICE, { storage })).toBeNull();
+    expect(left(storage)).toEqual([ADVICE, ARTICLE]);
+    keepDraftsFor(ANA, { storage });
+    expect(restore(ADVICE, { storage })).toBe("half a comment");
+  });
+
+  test("a page that changes hands leaves the next person nothing, not what was typed meanwhile either", () => {
+    const storage = typed();
+    waitForPerson();
+    stash(ADVICE, "half a comment, and more", { storage });
+    keepDraftsFor(BEN, { storage });
+    expect([restore(ADVICE, { storage }), left(storage)]).toEqual([null, []]);
+  });
+
+  test("what one tab's storage holds of another person is never shown, whoever asks", () => {
+    const storage = typed();
+    keepDraftsFor(BEN, { storage: memoryStorage() });
+    expect(restore(ADVICE, { storage })).toBeNull();
+  });
+});
+
+describe("a field that is bound before it is known who is here", () => {
+  const real = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  let storage = memoryStorage();
+  const [A, V] = [draftKey("r", "comment"), draftKey("r", "article")];
+  const field = () => {
+    const listeners: (() => void)[] = [];
+    return {
+      type: "textarea",
+      value: "",
+      addEventListener: (_name: string, fn: () => void) => void listeners.push(fn),
+      typeIn(text: string) {
+        this.value = text;
+        for (const fn of listeners) fn();
+      },
+    };
+  };
+  beforeEach(() => {
+    storage = anas();
+    Object.defineProperty(globalThis, "sessionStorage", { value: storage, configurable: true });
+    stash(A, "Ana's comment");
+    stash(V, encodeVersioned(2, "Ana's article"));
+    // The tab is loaded again: nobody was here before.
+    const kept = new Map(storage.data);
+    keepDraftsFor(null);
+    for (const [key, value] of kept) storage.setItem(key, value);
+    waitForPerson();
+  });
+  afterEach(() => {
+    if (real === undefined) Reflect.deleteProperty(globalThis, "sessionStorage");
+    else Object.defineProperty(globalThis, "sessionStorage", real);
+  });
+
+  test("takes its draft once the same person is known, while it is still empty", () => {
+    const [empty, started] = [field(), field()];
+    expect(bindDraft(empty, A).kept).toBeNull();
+    bindDraft(started, A);
+    expect(empty.value).toBe("");
+    started.typeIn("Something new");
+    keepDraftsFor(ANA);
+    // What was typed meanwhile is hers, and is kept in place of the older one.
+    expect([empty.value, started.value]).toEqual(["Something new", "Something new"]);
+    expect(restore(A)).toBe("Something new");
+  });
+
+  test("gives a versioned one to its caller, and a field of somebody else nothing", () => {
+    const late: unknown[] = [];
+    const opts = { base: () => 3, late: (kept: unknown) => void late.push(kept) };
+    expect(bindDraft(field(), V, opts).kept).toBeNull();
+    keepDraftsFor(ANA);
+    expect(late).toEqual([{ base: 2, body: "Ana's article" }]);
+    waitForPerson();
+    const other = field();
+    bindDraft(other, A);
+    bindDraft(field(), V, opts);
+    keepDraftsFor(BEN);
+    expect([other.value, late.length]).toEqual(["", 1]);
+  });
+
+  test("does not give a versioned one over what somebody typed meanwhile", () => {
+    const late: unknown[] = [];
+    const started = field();
+    bindDraft(started, V, { base: () => 3, late: (kept: unknown) => void late.push(kept) });
+    started.typeIn("Something new");
+    keepDraftsFor(ANA);
+    expect(late).toEqual([]);
+    expect(decodeVersioned(restore(V))).toEqual({ base: 3, body: "Something new" });
   });
 });
