@@ -451,28 +451,40 @@ describe("articles kept here", () => {
     const hidden = ["door", "bell", "fourteen"].join("-");
     writeFileSync(join(h.dir, ".env"), `ACME_HOST=${hidden}\n`);
     const store = wiki(h, "wiki-w");
-    for (const [slug, stored, mark] of [
-      ["by-name", `{"password": "${hidden}x"}`, REDACTED],
-      ["by-env", `Ask at ${hidden} first.`, "«ACME_HOST»"],
+    // No setting holds this one: only the newer routes hide it, for the name it stands under.
+    const named = ["blue", "door", "nine"].join("-");
+    for (const [slug, value, stored, mark] of [
+      ["by-name", named, `{"password": "${named}"}`, REDACTED],
+      ["by-env", hidden, `Ask at ${hidden} first.`, "«ACME_HOST»"],
     ] as const) {
       await store.write({ slug, title: slug, body: stored });
       const at = `wiki~wiki-w~-~${slug}`;
       const read = await home.call("GET", `${K(h)}/items/${at}`);
       const shown = String(read.body["body"]);
-      expect([slug, shown.includes(hidden), shown.includes(mark)]).toEqual([slug, false, true]);
+      expect([slug, shown.includes(value), shown.includes(mark)]).toEqual([slug, false, true]);
       const res = await send(itemPath(h, at, "revise"), {
         body: `${shown} And a word.`,
         expectVersion: 1,
       });
       expect([slug, res.status, errorOf(res)["reason"]]).toEqual([slug, 400, "masked_text"]);
+      // Nor by the older editor's way in, which shows less of it as hidden.
+      const older = await home.call("PUT", `/api/h/${h.id}/memory/wiki/${slug}`, {
+        body: { body: `${shown} And a word.`, expectedVersion: 1 },
+      });
+      expect([slug, older.body["ok"], older.body["code"]]).toEqual([slug, false, "masked_text"]);
       expect((await store.get(slug))?.body.trim()).toBe(stored);
     }
-    // A quotation of a person's own is text.
-    const quoted = await send(itemPath(h, "wiki~wiki-w~-~by-env", "revise"), {
-      body: "Ask on the «Fram».",
-      expectVersion: 1,
-    });
-    expect(quoted.status).toBe(200);
+    // A quotation of a person's own is text, and so is one more of a word the article quotes.
+    for (const [body, expectVersion] of [
+      [`Ask on the «Fram», or at ${hidden}.`, 1],
+      [`Ask on the «Fram», or at ${hidden}. The «Fram» is blue.`, 2],
+    ] as const) {
+      const quoted = await send(itemPath(h, "wiki~wiki-w~-~by-env", "revise"), {
+        body,
+        expectVersion,
+      });
+      expect([body, quoted.status]).toEqual([body, 200]);
+    }
   });
 
   test("a check, an archive and its undo keep the version; a roll back is a new one", async () => {
@@ -528,6 +540,32 @@ describe("articles kept here", () => {
     });
     expect([res.status, errorOf(res)["reason"]]).toEqual([409, "kept_in_thredz"]);
     expect(treeOf(elsewhere.dir)).toEqual(before);
+  });
+});
+
+describe("a list with nothing in it", () => {
+  const emptyIn = async (h: Harness) => {
+    const res = await home.call("GET", `${K(h)}/items`);
+    return [res.status, res.body["total"], res.body["empty"]];
+  };
+
+  test("says that nothing was kept only where none of it is kept in Thredz", async () => {
+    const here = await home.harness("nothing-w");
+    expect(await emptyIn(here)).toEqual([
+      200,
+      0,
+      { reason: "no-data", remedy: "This harness hasn't kept anything yet." },
+    ]);
+    const there = await home.harness("nothing-th", { specExtra: "thredz: true\n" });
+    expect(await emptyIn(there)).toEqual([
+      200,
+      0,
+      {
+        reason: "no-data",
+        remedy:
+          "Home has nothing of this harness to list. What it keeps in Thredz is listed by name once Home has looked there.",
+      },
+    ]);
   });
 });
 

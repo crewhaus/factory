@@ -31,7 +31,7 @@ import { ensureDigestKey } from "@crewhaus/control-records";
 import { INDEX_PENDING, articlePlace } from "@crewhaus/knowledge-index";
 import { createWikiStore } from "@crewhaus/wiki-store";
 import { versionedAnswer } from "../mask";
-import { addedMark } from "../masked-values";
+import { addedMark, shownTexts } from "../masked-values";
 import { wikiAuthorityOf } from "../store-layout";
 import {
   DELETED_AT_FIELD,
@@ -603,10 +603,7 @@ const reviseRecord: V1Handler = async (ctx) => {
         typeof held === "object" && held !== null && !Array.isArray(held)
           ? (held as Record<string, unknown>)
           : {};
-      // As Home shows it, names and all: a field can be hidden for its name alone.
-      const shown = canonicalJson(
-        versionedAnswer({ ...custom, ...record }, ctx.deps.harnessScrub(at.dir)),
-      );
+      const shown = shownTexts(record, ctx.deps.harnessScrub(at.dir));
       for (const [name, value] of named) {
         const before = OWN_FIELDS.has(name) ? record[name] : own(custom, name);
         const mark = addedMark(String(value ?? ""), textOf(before), shown);

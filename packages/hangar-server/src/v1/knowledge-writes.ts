@@ -78,8 +78,7 @@ import {
 } from "@crewhaus/wiki-store";
 import { pinSession } from "../actions";
 import { THREDZ_WIKI_NOTE, UNKNOWN_WIKI_NOTE } from "../knowledge-backends";
-import { versionedAnswer } from "../mask";
-import { addedMark } from "../masked-values";
+import { type ShownTexts, addedMark, shownTexts } from "../masked-values";
 import { resolveInside } from "../safety";
 import { mayPutBack } from "../search-gate";
 import { liveSpecName, wikiAuthorityOf } from "../store-layout";
@@ -240,12 +239,8 @@ function requireOffer(ctx: V1Context, at: KnowledgeAt, found: ReadItem, op: stri
   throw conflict("not_offered", offer?.reason ?? "This can't be changed here.");
 }
 
-/** What Home shows of an item's texts, as one text: every mark a reader of it can have. */
-export const shownOf = (ctx: V1Context, at: KnowledgeAt, texts: readonly string[]): string =>
-  texts.map((text) => versionedAnswer(text, ctx.deps.harnessScrub(at.dir))).join("\n");
-
 /** Refuse text that holds a mark the stored text does not: a masked view, not the text. */
-function refuseMasked(next: string, stored: string, shown: string, what: string): void {
+function refuseMasked(next: string, stored: string, shown: ShownTexts, what: string): void {
   const mark = addedMark(next, stored, shown);
   if (mark === undefined) return;
   throw invalid(
@@ -324,7 +319,7 @@ const correct: V1Handler = async (ctx) => {
       const text = given.trim();
       if (text === "") throw invalid("empty_text", "Say what the fact should be.");
       const held = place.entry.tags.join(" ");
-      const shown = shownOf(ctx, at, [place.entry.text, held]);
+      const shown = shownTexts([place.entry.text, held], ctx.deps.harnessScrub(at.dir));
       refuseMasked(text, place.entry.text, shown, "text");
       if (tags !== undefined) refuseMasked(tags.join(" "), held, shown, "tag");
       // A fact captured with a person's profile stays with that conversation's data.
@@ -507,7 +502,8 @@ export function refuseMaskedArticle(
   stored: { readonly title: string; readonly body: string; readonly tags: readonly string[] },
 ): void {
   const tags = stored.tags.join(" ");
-  const shown = shownOf(ctx, at, [stored.title, stored.body, tags]);
+  const scrub = ctx.deps.harnessScrub(at.dir);
+  const shown = shownTexts([stored.title, stored.body, tags], scrub);
   refuseMasked(next.body, stored.body, shown, "article");
   if (next.title !== undefined) refuseMasked(next.title, stored.title, shown, "title");
   if (next.tags !== undefined) refuseMasked(next.tags.join(" "), tags, shown, "tag");

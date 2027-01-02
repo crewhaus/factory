@@ -80,8 +80,8 @@ import { readTextCapped } from "./jsonl";
 import { headingText } from "./line-parts";
 import type { M3Context, M3Handler } from "./m3";
 import { requireBoolean, requireString } from "./m3";
-import { maskText, olderAnswer } from "./mask";
-import { addedMark } from "./masked-values";
+import { maskText } from "./mask";
+import { addedMark, shownTexts } from "./masked-values";
 import {
   containedPath,
   describeFailure,
@@ -483,13 +483,21 @@ export const wikiWrite: M3Handler = async (ctx) => {
 
   // Where Home hides a part of the stored article, the editor was given a view of it: a mark
   // the stored one does not hold stands for that part, and is never saved over it.
-  const held = [currentRaw?.title ?? "", currentRaw?.body ?? ""] as const;
-  const scrub = safeSpawnEnvScrubber(harnessDirOf(ctx), ctx.env);
-  const shown = held.map((text) => olderAnswer(maskText(text), scrub)).join("\n");
-  const mark =
-    shown === held.join("\n")
-      ? undefined
-      : (addedMark(body, held[1], shown) ?? addedMark(title, held[0], shown));
+  // Every way Home shows it counts: what another route served can be sent back here.
+  const words = (list: readonly string[] | undefined): string => (list ?? []).join(" ");
+  const parts = [
+    [body, currentRaw?.body ?? ""],
+    [title, currentRaw?.title ?? ""],
+    [words(tags), words(currentRaw?.tags)],
+    [words(sources), words(currentRaw?.sources)],
+  ] as const;
+  const shown = shownTexts(
+    parts.map(([, held]) => held),
+    safeSpawnEnvScrubber(harnessDirOf(ctx), ctx.env),
+  );
+  const mark = shown.hides
+    ? parts.map(([next, held]) => addedMark(next, held, shown)).find((each) => each !== undefined)
+    : undefined;
   if (mark !== undefined) {
     return {
       ok: false,

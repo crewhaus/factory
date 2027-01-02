@@ -105,6 +105,12 @@ async function savedHere(
   return { savedHere: { since, items: kept.slice(0, SAVED_HERE_MAX).map(offers) } };
 }
 
+/** Why a list of everything has nothing in it. What is kept in Thredz is no "nothing". */
+const nothingKept = (dir: string): string =>
+  backendsOf(dir).some(({ backend }) => backend === "thredz")
+    ? "Home has nothing of this harness to list. What it keeps in Thredz is listed by name once Home has looked there."
+    : "This harness hasn't kept anything yet.";
+
 /** The query fields that choose which items a list holds. */
 const FILTERS = ["type", "status", "scope", "backend", "tag", "used"] as const;
 
@@ -188,7 +194,7 @@ const itemsList: V1Handler = async (ctx) => {
         ? emptyOf(read.items, "unsupported", "Which runs used what isn't recorded here yet.")
         : asked.length > 0
           ? emptyOf(read.items, "filtered", "Nothing here matches. Remove a filter to see more.")
-          : emptyOf(read.items, "no-data", "This harness hasn't kept anything yet.")),
+          : emptyOf(read.items, "no-data", nothingKept(dir))),
     },
     scrubDir: dir,
   };

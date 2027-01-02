@@ -150,6 +150,19 @@ export function olderAnswer(value: unknown, scrub?: TextScrubber): unknown {
 /** Every way Home sends a payload. */
 const ANSWERS = [versionedAnswer, olderAnswer] as const;
 
+/**
+ * What Home shows of one text that is no document: an article's, a fact's, one value of a record.
+ * The older routes mask such a text before they send it, so that is one way more.
+ *
+ * First consumer: `./masked-values`, which asks it what a person may be sending back.
+ */
+export function servedText(text: string, scrub?: TextScrubber): readonly string[] {
+  return [
+    ...ANSWERS.map((answer) => String(answer(text, scrub))),
+    String(olderAnswer(maskText(text), scrub)),
+  ];
+}
+
 /** A YAML file as Home shows it: the text of the file, and its settings as parsed. */
 export type ServedDocument = {
   readonly texts: readonly string[];

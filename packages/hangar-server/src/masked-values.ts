@@ -17,7 +17,7 @@
  */
 import { REDACTED_VALUE, isBoundedTree, placedYaml } from "@crewhaus/spec-patch";
 import { parseYamlOnly } from "@crewhaus/spec-patch/commit";
-import { MASK_MARK, type TextScrubber, servedDocument } from "./mask";
+import { MASK_MARK, type TextScrubber, servedDocument, servedText } from "./mask";
 
 // ---------------------------------------------------------------------------
 // the marks
@@ -42,19 +42,57 @@ const EVERY_MARK_RE = new RegExp(MARK_RE, "g");
  * article's, a fact's, one field of a record. Undefined when each mark in it was there.
  *
  * `[redacted]` and `***` count wherever they stand. A word in guillemets is also how people
- * quote, so with `shown`, what Home shows of the item, one counts when it stands there.
+ * quote, so with `shown`, what Home makes of the item, one counts when Home puts it there.
  */
-export function addedMark(next: string, stored: string, shown?: string): string | undefined {
-  const there = new Map<string, number>();
-  for (const mark of stored.match(EVERY_MARK_RE) ?? []) {
-    there.set(mark, (there.get(mark) ?? 0) + 1);
-  }
+export function addedMark(next: string, stored: string, shown?: ShownTexts): string | undefined {
+  const there = marksOf(stored);
   for (const mark of next.match(EVERY_MARK_RE) ?? []) {
     const left = there.get(mark) ?? 0;
     if (left > 0) there.set(mark, left - 1);
-    else if (!mark.startsWith("«") || shown === undefined || shown.includes(mark)) return mark;
+    else if (!mark.startsWith("«") || shown === undefined || shown.names.has(mark)) return mark;
   }
   return undefined;
+}
+
+/** How often each mark stands in a text. */
+function marksOf(text: string): Map<string, number> {
+  const found = new Map<string, number>();
+  for (const mark of text.match(EVERY_MARK_RE) ?? []) found.set(mark, (found.get(mark) ?? 0) + 1);
+  return found;
+}
+
+/** What Home makes of the texts of one item when it shows them. */
+export type ShownTexts = {
+  /** Whether any of them is shown other than it is stored. */
+  readonly hides: boolean;
+  /** Each `«NAME»` Home puts in the place of something one of them holds. */
+  readonly names: ReadonlySet<string>;
+};
+
+/**
+ * What Home makes of every text in `stored`, a list of texts or a record with its names, by
+ * each way it answers. A word its author put in guillemets is no name of Home's: one counts
+ * when a text is shown with it more often than it holds it, or is shown with it also where its
+ * own guillemets are other quotes.
+ */
+export function shownTexts(stored: unknown, scrub?: TextScrubber): ShownTexts {
+  let hides = false;
+  const names = new Set<string>();
+  for (const text of textsOf(stored, []).keys()) {
+    const own = marksOf(text);
+    for (const shown of servedText(text, scrub)) {
+      if (shown === text) continue;
+      hides = true;
+      for (const [mark, times] of marksOf(shown)) {
+        if (mark.startsWith("«") && times > (own.get(mark) ?? 0)) names.add(mark);
+      }
+    }
+    if (!/[«»]/.test(text)) continue;
+    for (const shown of servedText(text.replaceAll("«", "‹").replaceAll("»", "›"), scrub)) {
+      for (const mark of marksOf(shown).keys()) if (mark.startsWith("«")) names.add(mark);
+    }
+  }
+  return { hides, names };
 }
 
 /**

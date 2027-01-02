@@ -405,6 +405,7 @@ describe("an answer that never came", () => {
 
 describe("a record", () => {
   const R = `records~-~c~${RECORD}`;
+  const NAMED = RECORD.replace(/.$/, (last) => (last === "a" ? "b" : "a"));
   let h: Harness;
   beforeAll(async () => {
     workspace({
@@ -415,6 +416,12 @@ describe("a record", () => {
             title: "Acme",
             status: "open",
             customFields: { stage: "open", owner: "sam", hidden: "a *** b", api_key: "plain" },
+          },
+          {
+            id: NAMED,
+            title: "Acme",
+            status: "open",
+            customFields: { at: `on ${WRITER}`, ship: "«Fram»" },
           },
         ],
       },
@@ -459,6 +466,20 @@ describe("a record", () => {
       expect([JSON.stringify(fields), res.status]).toEqual([JSON.stringify(fields), 400]);
     }
     expect(writes(from)).toEqual([]);
+  });
+
+  test("a setting's value comes back as its name in no field; a word a field quotes may", async () => {
+    const from = fake.calls().length;
+    const path = item(h, `records~-~c~${NAMED}`, "revise-fields");
+    const set = (fields: Record<string, unknown>) =>
+      send(path, { fields, expectUpdatedAt: String(fake.record(NAMED)?.["updatedAt"]) });
+    for (const fields of [{ at: "on «WRITER_VALUE»" }, { title: "«WRITER_VALUE»" }]) {
+      const res = await set(fields);
+      expect([res.status, errorOf(res)["reason"]]).toEqual([400, "masked_text"]);
+    }
+    expect(writes(from)).toEqual([]);
+    // In its own field once more, and in another one.
+    expect((await set({ ship: "«Fram», the «Fram»", title: "«Fram»" })).status).toBe(200);
   });
 });
 

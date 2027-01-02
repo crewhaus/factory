@@ -1542,6 +1542,46 @@ describe("wiki writes", () => {
     expect(workspace.calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
+  test("an env value's name is guarded in every text of an article, and a quotation is not", async () => {
+    const workspace = stub({
+      "GET /wiki/articles/runbook": {
+        status: 200,
+        body: {
+          slug: "runbook",
+          version: 3,
+          title: "Runbook",
+          body: `Sign in with ${TEST_KEY}, on the «Fram».`,
+          summary: `About ${TEST_KEY}`,
+          category: TEST_KEY,
+          tags: ["ops", TEST_KEY],
+        },
+      },
+      "PATCH /wiki/articles/runbook": { status: 200, body: { version: 4 } },
+    });
+    const t = boot();
+    const id = await register(t, wiredHarness(workspace.base, { key: TEST_KEY }));
+    const put = (fields: Record<string, unknown>) =>
+      send(t, "PUT", `/api/h/${id}/thredz/wiki/runbook`, {
+        body: `Sign in with ${TEST_KEY}, on the «Fram».`,
+        ...fields,
+        expectedVersion: 3,
+      });
+    const mark = "«THREDZ_API_KEY»";
+    for (const [field, value] of [
+      ["body", `Sign in with ${mark}, on the «Fram».`],
+      ["title", `Runbook for ${mark}`],
+      ["summary", `About ${mark}`],
+      ["category", mark],
+      ["tags", ["ops", mark]],
+    ] as const) {
+      const wrote = await put({ [field]: value });
+      expect([wrote["maskedWrite"], wrote["maskedField"]]).toEqual([true, field]);
+    }
+    expect(workspace.calls.some((c) => c.method === "PATCH")).toBe(false);
+    const quoted = await put({ body: `On the «Fram» with ${TEST_KEY}. The «Fram» is blue.` });
+    expect(quoted["wrote"]).toBe(true);
+  });
+
   test("with no stored text to compare against, a masked body fails CLOSED", async () => {
     const workspace = stub({
       // A projection this workspace does not honour: no `body` comes back,
