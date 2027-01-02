@@ -215,7 +215,7 @@ import { foldHarnessCosts } from "./costs";
 import { SHELL_HEADERS } from "./csp";
 import { deploymentsView } from "./deployments";
 import { mergedSpawnEnv } from "./env-file";
-import { readEvalIndex } from "./eval-files";
+import { readRunEntries } from "./eval-files";
 import { evalJobOptions, launchOffers } from "./eval-inputs";
 import {
   type EvalHealth,
@@ -223,6 +223,7 @@ import {
   evalHealthyFlag,
   evalRunView,
   evalSampleView,
+  evalsAnswerOf,
   evalsView,
   isRunId,
 } from "./evals";
@@ -246,7 +247,7 @@ import {
 } from "./health";
 import { APPROVERS_UNSYNCED, homeApproverReader, homeListInPlace } from "./home-approvers";
 import { allowedHosts, hostAllowed, misdirected } from "./host-allowlist";
-import { HttpError, errResponse, json } from "./http";
+import { HttpError, errResponse, json, refusalAnswer } from "./http";
 import { createIngress } from "./ingress";
 import { type IngressFetch, createAddressCheck, webhookAddressProblem } from "./ingress-health";
 import {
@@ -270,7 +271,7 @@ import {
 } from "./listeners";
 import { type M3Context, type M3Harness, requireBoolean, requireString } from "./m3";
 import { type M3Match, matchM3 } from "./m3-routes";
-import { type TextScrubber, maskDeep, olderAnswer, readyForMask } from "./mask";
+import { type TextScrubber, homeAnswer, maskDeep } from "./mask";
 import {
   dreamView,
   factsView,
@@ -1350,7 +1351,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     readEvalIndex: (evalsDir) => {
       try {
-        return readEvalIndex(evalsDir);
+        return readRunEntries(evalsDir);
       } catch {
         return [];
       }
@@ -1984,7 +1985,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       nextRestartAtMs: snapshot.nextRestartAtMs ?? null,
       lastExit: snapshot.lastExit ?? null,
       forensics:
-        snapshot.forensics === undefined ? null : forensicsShown(snapshot.forensics, marks),
+        snapshot.forensics === undefined
+          ? null
+          : forensicsShown(snapshot.forensics, marks, access?.canReadContent(entry.id) === true),
       runfile,
       control: {
         port: controlPort,
@@ -2095,11 +2098,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     }
   }
 
+  /** A start or a restart, and what it answers: the caller masks it, a refusal like a success. */
   const startProc = async (
     entry: HangarHarnessEntry,
     body: Record<string, unknown>,
     restart: boolean,
-  ): Promise<Response> => {
+  ): Promise<{ readonly body: Record<string, unknown>; readonly status: number }> => {
     const handle = await processFor(entry);
     const acknowledge = asStringArray(body["acknowledge"]);
     const gateOptions = {
@@ -2114,88 +2118,76 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // drain left latched — the supervisor clears its own operator-stop
       // latch on a successful start, and the display flag must follow.
       handle.clearDraining();
-      return json({
-        ok: true,
-        runId: result.runId,
-        pid: result.pid ?? null,
-        state: handle.snapshot().state,
-        // "recompiled dist/", "postCompile hook ok" — the console says what
-        // it did on the way in rather than leaving a recompile invisible.
-        prepared: result.prepared ?? [],
-      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          runId: result.runId,
+          pid: result.pid ?? null,
+          state: handle.snapshot().state,
+          // "recompiled dist/", "postCompile hook ok" — the console says what
+          // it did on the way in rather than leaving a recompile invisible.
+          prepared: result.prepared ?? [],
+        },
+      };
     }
-    // A restart refused before it stopped anything says the daemon keeps running.
+    // A refusal is a 409. A restart refused before it stopped anything says the daemon keeps
+    // running.
     const kept = result.kept === true ? { running: true } : {};
+    const refused = (body: Record<string, unknown>) => ({
+      status: 409,
+      body: { ...body, ...kept },
+    });
     switch (result.reason) {
       case "disabled":
-        // 409: the operator disabled this harness (or its operator record cannot be read);
+        // The operator disabled this harness (or its operator record cannot be read);
         // enabling it clears it.
-        return json(
-          {
-            ok: false,
-            reason: "disabled",
-            message: result.message,
-            verb: "crewhaus daemon enable",
-            ...kept,
-          },
-          409,
-        );
+        return refused({
+          ok: false,
+          reason: "disabled",
+          message: result.message,
+          verb: "crewhaus daemon enable",
+        });
       case "prepare-refused":
-        // 409 like the gate: well-formed request, refused by a fact about
+        // Like the gate: well-formed request, refused by a fact about
         // the harness. The step's own output is what makes it actionable.
-        return json(
-          {
-            ok: false,
-            reason: "prepare-refused",
-            stage: result.refusal.stage,
-            message: result.refusal.message,
-            exitCode: result.refusal.exitCode ?? null,
-            // Already scrubbed at the capture (`runPrepareCommand`).
-            output: result.refusal.output,
-            ...kept,
-          },
-          409,
-        );
+        return refused({
+          ok: false,
+          reason: "prepare-refused",
+          stage: result.refusal.stage,
+          message: result.refusal.message,
+          exitCode: result.refusal.exitCode ?? null,
+          // Already scrubbed at the capture (`runPrepareCommand`).
+          output: result.refusal.output,
+        });
       case "already-running":
-        return json(
-          {
-            ok: false,
-            reason: "already-running",
-            message: "a daemon is already running for this harness (the runfile is the lock)",
-            runfile: result.runfile ?? null,
-            ...kept,
-          },
-          409,
-        );
+        return refused({
+          ok: false,
+          reason: "already-running",
+          message: "a daemon is already running for this harness (the runfile is the lock)",
+          runfile: result.runfile ?? null,
+        });
       case "preflight-blocked":
         // 409, not 400: the request was well-formed and the refusal is a
         // fact about the harness that `force`/`acknowledge` may clear.
-        return json({ ...gateRefusalBody(result.gate), ...kept }, 409);
+        return refused(gateRefusalBody(result.gate));
       case "build-not-active":
-        // 409: the build on disk is not the active deployment's. Activating it, or
+        // The build on disk is not the active deployment's. Activating it, or
         // restoring the active build, clears it.
-        return json(
-          {
-            ok: false,
-            reason: "build-not-active",
-            message: result.message,
-            verb: "crewhaus deploy activate",
-            ...kept,
-          },
-          409,
-        );
+        return refused({
+          ok: false,
+          reason: "build-not-active",
+          message: result.message,
+          verb: "crewhaus deploy activate",
+        });
       case "plan-failed":
-        return json(
-          {
-            ok: false,
-            reason: "plan-failed",
-            message: namedFromInside(entry.dir, result.error.message),
-            // The UI turns a remedy into a button, not an error toast.
-            remedy: result.error instanceof SpawnPlanError ? result.error.remedy : null,
-            ...kept,
-          },
-          409,
-        );
+        return refused({
+          ok: false,
+          reason: "plan-failed",
+          message: namedFromInside(entry.dir, result.error.message),
+          // The UI turns a remedy into a button, not an error toast.
+          remedy: result.error instanceof SpawnPlanError ? result.error.remedy : null,
+        });
     }
   };
 
@@ -2208,16 +2200,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
   const notAdopted = (result: StopResult): boolean =>
     !result.stopped && result.reason === "not-adopted";
 
-  const notAdoptedResponse = (verb: string, result: StopResult): Response =>
-    json(
-      {
-        ok: false,
-        reason: "not-adopted",
-        message: `${verb} reached no daemon: a runfile says one is running, but this manager could not adopt it (a foreign pid, a runfile from another machine, or a process it may not signal). Nothing was signalled.`,
-        runfile: result.runfile ?? null,
-      },
-      409,
-    );
+  const notAdoptedBody = (verb: string, result: StopResult): Record<string, unknown> => ({
+    ok: false,
+    reason: "not-adopted",
+    message: `${verb} reached no daemon: a runfile says one is running, but this manager could not adopt it (a foreign pid, a runfile from another machine, or a process it may not signal). Nothing was signalled.`,
+    runfile: result.runfile ?? null,
+  });
 
   /** True while the supervisor is on its way out — the states in which a
    *  `draining` flag is still telling the truth. */
@@ -2400,23 +2388,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // A job refused before it was enqueued answers like `/proc/start`'s gate.
       if (err instanceof JobRefusedError) {
         return json(
-          maskDeep(
+          homeAnswer(
             { error: err.message, ...jobRefusalBody(err) },
             dir === null ? fleetScrub() : harnessScrub(dir),
           ),
           409,
         );
       }
-      // A refusal that carries fields beside its message (a 412's `current`,
-      // a 409's `needs`) is masked and scrubbed like any answer.
-      if (err instanceof HttpError && err.body !== undefined) {
-        return json(
-          maskDeep(
-            { error: err.message, ...err.body },
-            dir === null ? fleetScrub() : harnessScrub(dir),
-          ),
-          err.status,
-        );
+      // A refusal is masked and scrubbed like any answer, its message too.
+      if (err instanceof HttpError) {
+        return refusalAnswer(err, dir === null ? fleetScrub() : harnessScrub(dir));
       }
       throw err;
     }
@@ -2427,7 +2408,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     // itself, because key-based redaction cannot see into prose — and the
     // scrubber is the only layer that catches a credential with no shape
     // under an innocent key, which is what leaked from twenty routes.
-    return json(olderAnswer(result, dir === null ? fleetScrub() : harnessScrub(dir)));
+    return json(homeAnswer(result, dir === null ? fleetScrub() : harnessScrub(dir)));
   };
 
   const handleHarnessSub = async (
@@ -2464,7 +2445,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return scrubMemo;
     };
     const jsonMasked = (value: unknown, status?: number): Response =>
-      json(olderAnswer(value, scrubOf()), status);
+      json(homeAnswer(value, scrubOf()), status);
 
     if (head === "relocate" && method === "POST" && tail.length === 0) {
       // Moving a harness decides which directory every route on it reads and writes: a
@@ -2552,11 +2533,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         const verb = tail[0];
         const handle = await processFor(entry);
         if (verb === "start" || verb === "restart") {
-          return await startProc(entry, await readBody(req), verb === "restart");
+          const answer = await startProc(entry, await readBody(req), verb === "restart");
+          return jsonMasked(answer.body, answer.status);
         }
         if (verb === "stop") {
           const result = await handle.supervisor.stop();
-          if (notAdopted(result)) return notAdoptedResponse("stop", result);
+          if (notAdopted(result)) return jsonMasked(notAdoptedBody("stop", result), 409);
           return jsonMasked({ ok: true, stopped: result.stopped, forced: result.forced });
         }
         if (verb === "drain") {
@@ -2574,7 +2556,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
               outcome = await control.drain(controlTarget(handle));
               if (!outcome.ok) throw new Error(outcome.reason);
             });
-            if (notAdopted(result)) return notAdoptedResponse("drain", result);
+            if (notAdopted(result)) return jsonMasked(notAdoptedBody("drain", result), 409);
             return jsonMasked({
               ok: true,
               stopped: result.stopped,
@@ -2625,7 +2607,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
               outcome = await control.drain(controlTarget(handle));
               if (!outcome.ok) throw new Error(outcome.reason);
             });
-            if (notAdopted(result)) return notAdoptedResponse("drain", result);
+            if (notAdopted(result)) return jsonMasked(notAdoptedBody("drain", result), 409);
             const envelope =
               outcome !== undefined
                 ? controlEnvelope(outcome)
@@ -2798,7 +2780,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             ...commandFields(),
           });
         } catch (err) {
-          if (err instanceof JobRefusedError) return json(jobRefusalBody(err), 409);
+          if (err instanceof JobRefusedError) return jsonMasked(jobRefusalBody(err), 409);
           throw err;
         }
         return jsonMasked({ ok: true, job: record }, 202);
@@ -2912,9 +2894,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         runId,
         replay: detail,
         live,
-        // The SSE body bypasses `jsonMasked`, so the third layer has to be
-        // handed to the stream explicitly — the `replay` frame is the same
-        // object `GET /runs/:runId` serves, and the two must not disagree.
+        // A stream is given the scrubber and masks each frame as `jsonMasked` does
+        // an answer.
         scrub: harnessScrub(dir),
         ...(live
           ? {
@@ -2949,7 +2930,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       // whole point of `envRefs` is that values never leave the server). The
       // names ride around the masker; the spec TEXT still goes through it,
       // which is where an inline credential would actually be.
-      const masked = maskDeep({ ...view, envRefs: [] }, scrubOf()) as Record<string, unknown>;
+      const masked = homeAnswer({ ...view, envRefs: [] }, scrubOf()) as Record<string, unknown>;
       return json({ ...masked, envRefs: view.envRefs });
     }
     if (head === "preflight" && tail.length === 0) {
@@ -2993,12 +2974,12 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (url.searchParams.get("raw") !== null) {
         // The raw lines are the run's record as written: its owner's to read.
         if (!requestAllows("h.files.raw", entry.id)) throw forbiddenOn("h.files.raw", entry.id);
-        const raw = readTranscriptRaw(rootInfo.root, sess);
+        const raw = readTranscriptRaw(rootInfo.root, sess, scrubOf());
         if (raw === undefined) throw new HttpError(404, "no transcript recorded yet");
-        return jsonMasked(readyForMask(raw, scrubOf()));
+        return jsonMasked(raw);
       }
-      const view = readTranscript(rootInfo.root, sess);
-      if (view !== undefined) return jsonMasked(readyForMask(view, scrubOf()));
+      const view = readTranscript(rootInfo.root, sess, scrubOf());
+      if (view !== undefined) return jsonMasked(view);
       // Fall through to the durable index for evicted sessions. Resolved
       // from the HARNESS dir (an overridden session root's parent is not
       // ours), containment-checked, and masked like every other payload.
@@ -3009,14 +2990,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return jsonMasked({ id: sess, evicted: true, summary });
     }
     if (head === "evals" && tail.length === 0) {
-      return jsonMasked(evalsView(liveDirOr404(entry)));
+      return jsonMasked(evalsAnswerOf(evalsView(liveDirOr404(entry))));
     }
     if (head === "evals" && tail.length >= 1 && tail.length <= 2) {
       const runId = tail[0] as string;
       if (!isRunId(runId)) throw new HttpError(400, "invalid run id");
       const dir = liveDirOr404(entry);
       if (tail.length === 1) {
-        const view = evalRunView(dir, runId);
+        const view = evalRunView(dir, runId, {
+          content: requestAllows("h.read.content", entry.id),
+        });
         if (view === undefined) throw new HttpError(404, "no such eval run");
         // maskDeep: eval artifacts embed agent transcripts — mask token
         // shapes before serializing (defense in depth).
@@ -3158,7 +3141,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           origin: "manual",
           originDetail: "api",
         });
-        return json({ entry, warnings }, 201);
+        return json(homeAnswer({ entry, warnings }, fleetScrub()), 201);
       }
       throw new HttpError(405, "method not allowed");
     }
@@ -3232,7 +3215,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         groupPlan(registry, groupName, verb, { live: (dir) => existsSync(dir) }),
         method === "POST",
       );
-      if (method === "GET") return json({ plan });
+      if (method === "GET") return json(homeAnswer({ plan }, fleetScrub()));
       if (method !== "POST") throw new HttpError(405, "method not allowed");
       if (plan.members.length === 0) {
         throw new HttpError(409, `group "${groupName}" has no members`);
@@ -3280,8 +3263,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         { parallel: body["parallel"] === true },
       );
       // 207: some members succeeded and some did not, which is the normal
-      // outcome of a sweep and must not read as a total failure.
-      return json({ result }, result.failed === 0 ? 200 : 207);
+      // outcome of a sweep and must not read as a total failure. A member's refusal is
+      // masked as its own harness's route masks it.
+      return json(homeAnswer({ result }, fleetScrub()), result.failed === 0 ? 200 : 207);
     }
 
     if (head === "registry" && rest[0] === "scan-roots" && rest.length === 1) {
@@ -3321,7 +3305,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
 
     if (head === "costs" && rest.length === 0) {
       if (method !== "GET") throw new HttpError(405, "method not allowed");
-      return json(fleetCosts());
+      return json(homeAnswer(fleetCosts(), fleetScrub()));
     }
 
     // ---- M4: the fleet health board, onboarding, ⌘K, notifications ------
@@ -3415,7 +3399,8 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
           `hangar-server: the demo install was not recorded: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      return json({ ok: true, entry, install, ...(crs !== undefined ? { crs } : {}) }, 201);
+      const made = { ok: true, entry, install, ...(crs !== undefined ? { crs } : {}) };
+      return json(homeAnswer(made, fleetScrub()), 201);
     }
 
     if (head === "search" && rest.length === 0) {
@@ -3619,13 +3604,13 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             ? sessionVisibleToRequest(hangarRoot, job.crs, signIn.snapshot())
             : job.harnessId === undefined || visibleToRequest(job.harnessId),
         );
-      return json({
-        pending: mine(processes.jobs.pending()),
-        running: mine(processes.jobs.running()),
-        recent: mine(
-          processes.jobs.recent(limit !== undefined && Number.isFinite(limit) ? limit : undefined),
-        ),
-      });
+      const pending = mine(processes.jobs.pending());
+      const running = mine(processes.jobs.running());
+      const recent = mine(
+        processes.jobs.recent(limit !== undefined && Number.isFinite(limit) ? limit : undefined),
+      );
+      // Why a job failed is what its command said.
+      return json(homeAnswer({ pending, running, recent }, fleetScrub()));
     }
 
     // 0.8.0 (design §12 item 5) — the proof bundles a run's provability gate
@@ -3710,7 +3695,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       const masked = {
         ...view,
         ...(kept.length > 0 ? { hidden: ["people"] } : {}),
-        bundles: view.bundles.map((row) => maskDeep(row, scrubFor(row.harnessId))),
+        bundles: view.bundles.map((row) => homeAnswer(row, scrubFor(row.harnessId))),
       };
       return json(maskDeep(masked, fleetScrub()));
     }
@@ -3720,7 +3705,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       if (rest.length === 1) {
         if (method === "GET") {
           return json(
-            maskDeep(
+            homeAnswer(
               await detailView(entry),
               entry.missingSince === null && existsSync(entry.dir)
                 ? harnessScrub(entry.dir)
@@ -3742,7 +3727,14 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
         }
         throw new HttpError(405, "method not allowed");
       }
-      return handleHarnessSub(req, url, entry, rest.slice(1));
+      try {
+        return await handleHarnessSub(req, url, entry, rest.slice(1));
+      } catch (err) {
+        // A refusal about one harness is masked with what that harness hides.
+        if (!(err instanceof HttpError)) throw err;
+        const isThere = entry.missingSince === null && existsSync(entry.dir);
+        return refusalAnswer(err, isThere ? harnessScrub(entry.dir) : fleetScrub());
+      }
     }
 
     throw new HttpError(404, "not found");
@@ -4232,9 +4224,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
             : response;
         } catch (err) {
           if (err instanceof HttpError) {
-            return err.body === undefined
-              ? errResponse(err.status, err.message)
-              : json(maskDeep({ error: err.message, ...err.body }, fleetScrub()), err.status);
+            return refusalAnswer(err, fleetScrub());
           }
           onWarn(
             `hangar-server: unhandled route error: ${err instanceof Error ? err.message : String(err)}`,

@@ -26,7 +26,7 @@
  * `.crewhaus/dream/<spec>/state.json`, which records the last consolidation
  * even when no daemon is running.
  */
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { SAFE_SEGMENT_RE } from "./constants";
 import type { ControlStatusBody, ControlTimerReport } from "./control-client";
@@ -288,14 +288,23 @@ export type DreamLaneState = {
 
 /** `.crewhaus/dream/<spec>/state.json` for every spec dir present. */
 export function dreamStates(harnessDir: string): DreamLaneState[] {
-  const out: DreamLaneState[] = [];
+  return [...readDreamStates(harnessDir).states];
+}
+
+/** {@link dreamStates}, and the spec dirs whose state is there and is no whole JSON document. */
+export function readDreamStates(harnessDir: string): {
+  readonly states: readonly DreamLaneState[];
+  readonly unreadable: readonly string[];
+} {
+  const states: DreamLaneState[] = [];
+  const unreadable: string[] = [];
   const dreamDir = resolveInside(harnessDir, [".crewhaus", "dream"]);
-  if (dreamDir === undefined) return out;
+  if (dreamDir === undefined) return { states, unreadable };
   let names: string[];
   try {
     names = readdirSync(dreamDir).sort();
   } catch {
-    return out;
+    return { states, unreadable };
   }
   for (const name of names) {
     if (!SAFE_SEGMENT_RE.test(name)) continue;
@@ -303,9 +312,10 @@ export function dreamStates(harnessDir: string): DreamLaneState[] {
     if (path === undefined) continue;
     const state = readJsonCapped(path);
     // absent/torn state — the lane still renders its cadence
-    if (state !== undefined) out.push({ specName: name, state: maskDeep(state) });
+    if (state !== undefined) states.push({ specName: name, state: maskDeep(state) });
+    else if (existsSync(path)) unreadable.push(name);
   }
-  return out;
+  return { states, unreadable };
 }
 
 // ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { CapabilityTable, PricingTable } from "@crewhaus/cost-tracker";
 import { computeCostMicros } from "@crewhaus/cost-tracker";
 import { defaultGraderRegistry } from "@crewhaus/eval-runner";
@@ -179,7 +179,7 @@ function makeHarness(): Harness {
 
 function makeDeps(harness: Harness, overrides: Partial<WatchmeReportDeps> = {}): WatchmeReportDeps {
   return {
-    fs: nodeReportFs,
+    fs: nodeReportFs(dirname(harness.crewhausDir)),
     touched: () => ({ sessions: new Set(), undetermined: false }),
     now: () => 1_700_000_100_000,
     store: harness.store,
@@ -2026,7 +2026,7 @@ describe("runWatchmeAllReport", () => {
     const { report, files } = await runWatchmeAllReport(
       { harnesses: [entry(a, "alpha"), entry(b, "beta"), dead], outDir },
       {
-        fs: nodeReportFs,
+        fs: nodeReportFs(outDir),
         now: () => 1_700_000_100_000,
         redact: redactSecret,
         readHarness: (e) =>

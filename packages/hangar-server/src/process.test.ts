@@ -32,6 +32,7 @@ import {
   runLogPath,
 } from "@crewhaus/harness-supervisor";
 import { PEOPLE_KEY_ENV, RESERVED_ENV_NAMES } from "@crewhaus/harness-supervisor/job-kinds";
+import { v1Home } from "./__test__/v1-home";
 import { makeFixtureHarness } from "./fixture";
 import {
   JobArgumentError,
@@ -355,6 +356,48 @@ describe("process control", () => {
       ]);
     } finally {
       await t.stop();
+    }
+  }, 20_000);
+
+  test("what a failed run printed, and how it failed, are shown with content access", async () => {
+    const home = await v1Home();
+    const PRINTED = ["Hh7Jj8", "Kk9Mm1", "Nn2Pp3"].join("");
+    try {
+      const { t } = home;
+      const dir = daemonHarness(t, "proc-content");
+      const id = await register(t, dir);
+      const blind = await home.service("blind", [id], { permissions: ["h.read"] });
+      const reader = await home.service("reader", [id], {
+        permissions: ["h.read"],
+        contentRead: true,
+      });
+      const proc = async (secret?: string) => {
+        const res = await home.call(
+          "GET",
+          `/api/h/${id}/proc`,
+          secret === undefined ? {} : { secret },
+        );
+        expect(res.status).toBe(200);
+        return res.body;
+      };
+      const started = await t.api(`/api/h/${id}/proc/start`, { method: "POST", body: "{}" });
+      const runId = started.body["runId"] as string;
+      const failed = { kind: "run_failed", runId, detail: `${PRINTED} event` };
+      t.ops?.last()?.writeLog(`${PRINTED} prose\n${JSON.stringify(failed)}\n`);
+      t.ops?.last()?.exit(1, null);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0)); // the exit handler
+      for (const secret of [undefined, reader.secret]) {
+        const text = JSON.stringify((await proc(secret))["forensics"]);
+        for (const part of ["prose", "event"]) expect(text).toContain(`${PRINTED} ${part}`);
+        expect(text).not.toContain('"hidden"');
+      }
+      const body = await proc(blind.secret);
+      expect(body["forensics"]).toEqual({ runId, exitCode: 1, tail: [], hidden: ["content"] });
+      expect(JSON.stringify(body)).not.toContain(PRINTED);
+      const { state } = await proc();
+      expect([typeof state, body["state"]]).toEqual(["string", state]);
+    } finally {
+      await home.t.stop();
     }
   }, 20_000);
 
@@ -1494,6 +1537,8 @@ describe("a mutating job holds the harness's mutating lease", () => {
         expect([lease["cmd"], lease["decider"]]).toEqual(
           decider !== undefined ? [CMD, decider] : [undefined, undefined],
         );
+        // Whether it carries the owner's part, exactly as the command is told.
+        expect(lease["owner"]).toBe(owner === "1" ? true : undefined);
         ops.last()?.exit(0);
         expect(await finished).toEqual({ exitCode: 0 });
       }

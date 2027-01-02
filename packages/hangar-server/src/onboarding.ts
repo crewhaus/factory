@@ -26,7 +26,7 @@
  * mis-aimed source cannot walk a whole home directory into a new harness.
  */
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type MadeHarness, fileDigest, recordMadeHarness } from "@crewhaus/creation-engine/session";
 import { permissionMessage } from "./access";
 import { SAFE_SEGMENT_RE } from "./constants";
@@ -84,7 +84,8 @@ export function suggestScanRoots(
   const add = (dir: string, why: string): void => {
     if (dir === "" || !isAbsolute(dir)) return;
     const key = resolve(dir);
-    if (seen.has(key)) return;
+    // The root of a file system, where an installed Home starts, is no folder of harnesses.
+    if (dirname(key) === key || seen.has(key)) return;
     seen.add(key);
     out.push({ dir: key, exists: existsFn(key), why });
   };

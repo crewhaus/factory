@@ -26,8 +26,8 @@
  * the line sink — is injected, so the whole verb is unit-testable without a
  * model call or a real matrix on disk.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import {
   type Leaderboard,
@@ -46,6 +46,7 @@ import {
 import type { EvalRunSummary } from "@crewhaus/eval-runner";
 import { MAX_PRIOR_PSEUDO_COUNT, type PriorsFile, priorsFingerprint } from "@crewhaus/model-plan";
 import { type RewardConfig, computeReward } from "@crewhaus/routing-store";
+import { harnessFile, keepHarnessFile } from "./harness-file";
 
 /**
  * The bands a priors file seeds. The router mints `hard` | `easy` (scoped
@@ -302,11 +303,13 @@ export function buildPriorsFile(result: LeaderboardResult, opts: BuildPriorsOpti
   };
 }
 
-/** Write a priors file, creating `<root>/routing/` on first use. */
+/**
+ * Write a priors file, creating `<root>/routing/` on first use. A path in the working
+ * folder is a file of the harness there; any other is the file the person named.
+ */
 export function writePriorsFile(path: string, priors: PriorsFile): void {
-  const dir = dirname(resolve(path));
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(resolve(path), `${JSON.stringify(priors, null, 2)}\n`, { mode: 0o600 });
+  const at = harnessFile(process.cwd(), basename(path), path);
+  keepHarnessFile(at, `${JSON.stringify(priors, null, 2)}\n`, { folderMode: 0o700 });
 }
 
 /** The stdout block, shared by the command and its tests. */

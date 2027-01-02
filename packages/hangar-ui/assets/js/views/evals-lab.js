@@ -39,6 +39,7 @@ import {
 } from "../dom.js";
 import { fmtCount, fmtPct, fmtRelativeTime, fmtUsd } from "../util.js";
 import { writeTwin } from "./control.js";
+import { withheldNote } from "./evals.js";
 
 export async function renderEvalsLab(root, ctx) {
   clear(root).appendChild(skeleton(4));
@@ -149,7 +150,16 @@ function panel(title, res, draw, extraHead) {
     card.appendChild(el("p", { class: "muted", text: data.note }));
   }
   draw(card, data);
+  const withheld = withheldNote(data);
+  if (withheld !== null) card.appendChild(withheld);
   return card;
+}
+
+/** Recorded words under what they belong to; nothing when there are none. */
+function words(value, label = "") {
+  return typeof value === "string" && value !== ""
+    ? el("div", { class: "muted reason recorded-words", text: `${label}${value}` })
+    : null;
 }
 
 function table(headers, rows) {
@@ -414,7 +424,7 @@ function fmtScore(v) {
  * part: billing and systemic failures get their remedy, never a Retry button
  * — re-running a quota exhaustion just spends another minute proving it.
  */
-function matrixCard(ctx, res) {
+export function matrixCard(ctx, res) {
   return panel("Model matrix", res, (card, data) => {
     const rows = (data.cells ?? []).map((cell) => {
       const crash = cell.crash;
@@ -428,7 +438,10 @@ function matrixCard(ctx, res) {
         el("td", { class: "num", text: fmtScore(cell.meanScore) }),
         el("td", { class: "num", text: fmtCount(cell.sampleCount) }),
         el("td", { class: "num", text: fmtUsd(cell.costPer1kSamplesUsd) }),
-        el("td", { class: "muted", text: crash ? String(crash.remedy) : "" }),
+        el("td", { class: "muted" }, [
+          text(crash ? String(crash.remedy) : ""),
+          words(crash?.message, "It said: "),
+        ]),
         el("td", { class: "cell-actions" }, [
           crash?.retryable
             ? retryCellBtn(ctx, cell)
@@ -476,7 +489,7 @@ function retryCellBtn(ctx, cell) {
 // CI suites
 // ---------------------------------------------------------------------------
 
-function suitesCard(ctx, res, reload) {
+export function suitesCard(ctx, res, reload) {
   const runner = el("form", { class: "row-editor" }, [
     field("suite", input("suite", { placeholder: "eval/suite.yaml", required: true })),
     field(
@@ -511,15 +524,17 @@ function suitesCard(ctx, res, reload) {
           el("td", null, [dot(entry.passed ? "ok" : "bad", entry.passed ? "pass" : "fail")]),
           el("td", { class: "num", text: fmtPct(entry.passRate) }),
           el("td", { class: "num", text: fmtScore(entry.meanScore) }),
-          el("td", {
-            class: "muted",
-            text: [
-              entry.minPassRate != null ? `min pass ${fmtPct(entry.minPassRate)}` : "",
-              entry.minMeanScore != null ? `min score ${fmtScore(entry.minMeanScore)}` : "",
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          }),
+          el("td", { class: "muted" }, [
+            text(
+              [
+                entry.minPassRate != null ? `min pass ${fmtPct(entry.minPassRate)}` : "",
+                entry.minMeanScore != null ? `min score ${fmtScore(entry.minMeanScore)}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+            ...(entry.failures ?? []).map((failure) => words(failure)),
+          ]),
           el("td", { class: "cell-caps" }, [
             entry.partial === true
               ? el("span", {
@@ -741,14 +756,14 @@ function redteamCard(ctx, res, reload) {
 
 /** Coverage gaps hand off to `dataset mine` — the sessions that DEMONSTRATE
  *  a gap are what make "draft samples from these" a real hand-off. */
-function coverageCard(ctx, res, reload) {
+export function coverageCard(ctx, res, reload) {
   return panel("Coverage gaps", res, (node, data) => {
     node.appendChild(
       table(
         ["Behavior", "Kind", "Seen", "Sessions"],
         (data.gaps ?? []).map((gap) =>
           el("tr", null, [
-            el("td", { text: String(gap.behavior) }),
+            el("td", null, [text(String(gap.behavior)), words(gap.detail)]),
             el("td", { class: "muted", text: String(gap.kind ?? "") }),
             el("td", { class: "num", text: fmtCount(gap.frequency) }),
             el("td", { class: "mono muted", text: (gap.sessions ?? []).slice(0, 3).join(" ") }),
@@ -895,33 +910,75 @@ export function optimizerCard(ctx, res, reload, flywheelRes) {
 function artifactsBtn(ctx, optRunId) {
   const btn = el("button", { class: "btn btn-ghost", type: "button", text: "Artifacts" });
   const holder = el("div");
+  // Outside `holder`, so it outlives each redraw: a live region has to exist before its
+  // text changes, or a screen reader hears nothing of the result.
+  const status = el("p", { class: "muted", role: "status" });
   btn.addEventListener("click", async () => {
+    // A disabled button drops the keyboard's focus.
+    const focused = document.activeElement === btn;
     btn.disabled = true;
+    status.textContent = "";
     const res = await api
       .optimizerArtifacts({ id: ctx.id, optRunId })
       .catch((err) => ({ ok: false, status: 0, body: { error: String(err) } }));
     btn.disabled = false;
+    // Given back, unless the person has moved on meanwhile.
+    const now = document.activeElement;
+    if (focused && (now === null || now === undefined || now === document.body || now === btn)) {
+      // Where the person has scrolled to meanwhile stays where it is.
+      btn.focus({ preventScroll: true });
+    }
     clear(holder);
     if (!res.ok) {
       toast(refusalText(res), "error");
       return;
     }
     const data = payload(res);
-    holder.appendChild(
-      table(
-        ["File", "Kind", "Bytes"],
-        (data.files ?? []).map((f) =>
-          el("tr", null, [
-            el("td", { class: "mono", text: String(f.name) }),
-            el("td", { text: String(f.kind) }),
-            el("td", { class: "num", text: fmtCount(f.size) }),
-          ]),
+    if (data.present === false) {
+      status.textContent = String(data.note ?? "This run is not there any more.");
+      if (data.verb) {
+        holder.appendChild(
+          el("p", { class: "muted" }, ["Run ", el("code", { text: String(data.verb) }), "."]),
+        );
+      }
+      return;
+    }
+    const files = data.files ?? [];
+    status.textContent =
+      files.length > 0 ? `Files of ${String(optRunId)} shown.` : "This run has no files.";
+    if (files.length > 0) {
+      holder.appendChild(
+        table(
+          ["File", "Kind", "Bytes"],
+          files.map((f) =>
+            el("tr", null, [
+              el("td", { class: "mono", text: String(f.name) }),
+              el("td", { text: String(f.kind) }),
+              el("td", { class: "num", text: fmtCount(f.size) }),
+            ]),
+          ),
         ),
-      ),
-    );
+      );
+    }
+    const withheld = withheldNote(data);
+    if (withheld !== null) holder.appendChild(withheld);
     if (data.decisions) holder.appendChild(jsonPre(data.decisions));
+    if (data.patch) {
+      holder.appendChild(
+        collapsible([el("span", { text: "Proposed change" })], [jsonPre(data.patch)]),
+      );
+    }
+    if (typeof data.patchedYaml === "string" && data.patchedYaml !== "") {
+      const cut = data.patchedYamlTruncated === true ? " (its beginning)" : "";
+      holder.appendChild(
+        collapsible(
+          [el("span", { text: `Spec with the change${cut}` })],
+          [el("pre", { class: "rawjson", tabindex: "0", text: data.patchedYaml })],
+        ),
+      );
+    }
   });
-  return el("div", { class: "job-action" }, [btn, holder]);
+  return el("div", { class: "job-action" }, [btn, status, holder]);
 }
 
 export function flywheelCard(ctx, res, reload) {
@@ -973,7 +1030,7 @@ export function flywheelCard(ctx, res, reload) {
   return card;
 }
 
-function experimentsCard(ctx, res, reload) {
+export function experimentsCard(ctx, res, reload) {
   const card = panel("Experiments", res, (node, data) => {
     node.appendChild(el("p", { class: "muted", text: String(data.boundary ?? "") }));
     for (const experiment of data.experiments ?? []) {
@@ -1005,7 +1062,10 @@ function experimentsCard(ctx, res, reload) {
               text: ` ${fmtCount(experiment.totalObservations)} observations`,
             }),
           ],
-          [table(["Version", "n", "Success", "Wilson 95%", "Δ vs control", "Sources"], rows)],
+          [
+            table(["Version", "n", "Success", "Wilson 95%", "Δ vs control", "Sources"], rows),
+            words(experiment.assignment?.note, "Note on the split: "),
+          ],
           true,
         ),
       );
@@ -1057,7 +1117,7 @@ function experimentsCard(ctx, res, reload) {
  * sessions root. The panel states the real counts and the upstream fix
  * rather than showing a pipeline that does not run.
  */
-function annotationsCard(res) {
+export function annotationsCard(res) {
   return panel("Annotations → distill", res, (node, data) => {
     const join = data.join ?? {};
     node.appendChild(
@@ -1094,7 +1154,10 @@ function annotationsCard(res) {
             el("td", { class: "mono", text: String(a.runId) }),
             el("td", { class: "mono", text: String(a.sampleId) }),
             el("td", null, [dot(a.verdict === "pass" ? "ok" : "bad", String(a.verdict ?? "?"))]),
-            el("td", { class: "muted", text: String(a.note ?? "") }),
+            el("td", { class: "muted" }, [
+              text(String(a.note ?? "")),
+              words(a.correction, "Should have been: "),
+            ]),
             el("td", { class: "muted", text: String(a.join?.state ?? "") }),
           ]),
         ),

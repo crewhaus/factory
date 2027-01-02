@@ -49,7 +49,7 @@
  * so folding them is a deliberate, eval-gated, audited act. The gate itself
  * lives in `./route-promote`.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
   type ArmStats,
@@ -63,6 +63,7 @@ import {
 } from "@crewhaus/routing-store";
 import { type Spec, parseSpec } from "@crewhaus/spec";
 import { specHasPath } from "@crewhaus/spec-patch";
+import { harnessFile, keepHarnessFile } from "./harness-file";
 import { type RoutePromoteOptions, runRoutePromote } from "./route-promote";
 import { buildRouteProposals, formatRouteProposals, routeSuggestionsFile } from "./route-propose";
 
@@ -760,13 +761,12 @@ export function runRouteProposeCli(args: RouteArgs): string {
     return `${JSON.stringify(routeSuggestionsFile(result, new Date().toISOString()), null, 2)}\n`;
   }
   if (result.proposals.length === 0) return formatRouteProposals(result);
-  const outDir = resolve(args.out ?? join(args.dir, "route-propose"));
-  mkdirSync(outDir, { recursive: true });
-  const suggestionsPath = join(outDir, "suggestions.json");
-  writeFileSync(
-    suggestionsPath,
+  const suggestions = harnessFile(harnessDir, "suggestions.json", {
+    folder: resolve(args.out ?? join(args.dir, "route-propose")),
+  });
+  keepHarnessFile(
+    suggestions,
     `${JSON.stringify(routeSuggestionsFile(result, new Date().toISOString()), null, 2)}\n`,
-    { mode: 0o600 },
   );
-  return formatRouteProposals(result, suggestionsPath);
+  return formatRouteProposals(result, suggestions.shown);
 }

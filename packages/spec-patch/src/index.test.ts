@@ -310,6 +310,98 @@ describe("parseWriteBackHeader (item 46)", () => {
 });
 
 describe("diffSpecYaml (item 46 structural differ)", () => {
+  test("a caller's scrubber reads each text whole, before it is cut short", () => {
+    const value = "quiet-harbor-lantern-42";
+    const scrub = (text: string): string => text.replaceAll(value, "«LINE»");
+    for (const before of [0, 40, 55, 65]) {
+      const next = `a: ${"x".repeat(before)}${value} and more\nb: [{ c: ${value} }]\n`;
+      const diff = JSON.stringify(diffSpecYaml("a: y\n", next, { scrub }));
+      expect([before, diff.includes("«L"), diff.includes("quiet")]).toEqual([before, true, false]);
+    }
+    // So is a number of a block that is added or taken out. A key keeps its name here and is
+    // never cut, so the caller's own mask, which reads the line after, finds it whole.
+    const host = "quiet.harbor.example";
+    const hides = (text: string): string =>
+      text.replaceAll(host, "«HOST»").replaceAll("8812345678901", "«LINE»");
+    for (const before of [20, 45, 50, 55]) {
+      const lead = "x".repeat(before);
+      const base = "a: y\n";
+      for (const next of [
+        `${base}b: { c: ${lead}, ${host}: 1 }\n`,
+        `${base}b: { c: ${lead}, d: 8812345678901 }\n`,
+      ]) {
+        for (const [from, to] of [
+          [base, next],
+          [next, base],
+        ] as const) {
+          const line = JSON.stringify(diffSpecYaml(from, to, { scrub: hides }));
+          expect([before, line, line.includes("88123")]).toEqual([before, line, false]);
+          expect([before, line, hides(line).includes("quiet")]).toEqual([before, line, false]);
+        }
+      }
+    }
+    // A number nobody hides stays one.
+    expect(diffSpecYaml("a: 1\n", "a: 1\nb: { c: 2, x1: 3, x2: 4 }\n")[0]?.after).toBe(
+      '{"c":2,"x1":3,"x2":4}',
+    );
+  });
+
+  test("a setting that is called like a value to hide keeps its name", () => {
+    const scrub = (text: string): string =>
+      text.replaceAll("database", "«DB_NAME»").replaceAll("sessions", "«QUEUE»");
+    const next = "a: 1\nb: { database: { sessions: 2 }, c: the database }\n";
+    expect(diffSpecYaml("a: 1\n", next, { scrub })).toEqual([
+      { kind: "added", path: "b", after: '{"database":{"sessions":2},"c":"the «DB_NAME»"}' },
+    ]);
+    // One that would stand across the cut is left out whole.
+    const long = `a: 1\nb: { c: ${"x".repeat(58)}, database: 2 }\n`;
+    expect(diffSpecYaml("a: 1\n", long, { scrub })[0]?.after).toBe(`{"c":"${"x".repeat(58)}",…`);
+  });
+
+  test("keys that are hidden alike stay as many as they are, each numbered from the last", () => {
+    const token = (i: number): string => ["sk", "ant", `${"a1B2".repeat(6)}${i}`].join("-");
+    const block = (count: number): string =>
+      JSON.stringify({
+        a: 1,
+        b: Object.fromEntries(Array.from({ length: count }, (_, i) => [token(1000 + i), i])),
+      });
+    expect(diffSpecYaml('{"a":1}', block(3))[0]?.after).toBe('{"***":0,"*** (2)":1,"*** (3)":2}');
+    // The next number is looked up once or twice, never from the first one on.
+    const count = 2_000;
+    const text = block(count);
+    let looked = 0;
+    const real = Object.hasOwn;
+    Object.hasOwn = (of, key) => {
+      looked += 1;
+      if (looked > 3 * count) throw new Error("the numbers before it are tried again");
+      return real(of, key);
+    };
+    try {
+      expect(diffSpecYaml('{"a":1}', text)).toHaveLength(1);
+    } finally {
+      Object.hasOwn = real;
+    }
+    expect(looked).toBeGreaterThanOrEqual(count);
+  }, 20_000); // it masks two thousand keys
+
+  test("a credential is masked before its value is cut short, whatever it is known by", () => {
+    const plain = ["hunter2", "hunter2", "hunter2"].join("-");
+    for (const held of [
+      `postgres://ada:${plain}@db.test/app`,
+      `--password ${plain}`,
+      `https://x.test/a?api_key=${plain}`,
+      `SIGNING_SECRET=${plain.repeat(2).replaceAll("-", "x")}`,
+    ]) {
+      for (let before = 0; before <= 70; before += 5) {
+        const text = `${"x".repeat(before)} ${held}`;
+        for (const next of [{ a: text }, { a: "y", b: { [text]: [text] } }]) {
+          const diff = JSON.stringify(diffSpecYaml("a: y\n", JSON.stringify(next)));
+          expect([before, held, /hunt/.test(diff)]).toEqual([before, held, false]);
+        }
+      }
+    }
+  });
+
   const BASE = [
     "target: cli",
     "name: hello",

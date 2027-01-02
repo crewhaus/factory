@@ -80,6 +80,23 @@ describe("the agreement view", () => {
     expect(raised?.consequence).toBe("Stops when it has spent $35.00 in model costs");
   });
 
+  test("a credential in a setting that is shown as written is masked whole", () => {
+    const token = ["sk", "ant", "api03", "qwertzuiop1234567890ASDF"].join("-");
+    const [head, tail] = [token.slice(0, 18), token.slice(18)];
+    const seed = SHAPE_TEMPLATES[0]?.seed as string;
+    for (const held of [
+      `${head}\u200B${tail}`,
+      `https://ada:${tail}@x.test/a`,
+      `--api-key ${tail}`,
+    ]) {
+      const rules = [{ type: "alwaysAsk", pattern: `Bash(x ${held})` }];
+      const edited = applySpecEdits(seed, [{ path: ["permissions", "rules"], value: rules }]).yaml;
+      const details = projectAgreement(edited).flatMap((row) => row.details);
+      const shown = details.find((line) => line.includes("Bash(x "));
+      expect([held, shown?.includes("***"), shown?.includes(tail)]).toEqual([held, true, false]);
+    }
+  });
+
   test("a rule the view does not know is shown as written, and written back", () => {
     const seed = applySpecEdits(SHAPE_TEMPLATES[0]?.seed as string, [
       { path: ["permissions", "rules"], value: [{ type: "alwaysAsk", pattern: "Bash(rm *)" }] },

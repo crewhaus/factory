@@ -942,7 +942,7 @@ describe("security", () => {
   test("egress rows carry lineage, and a triage is an APPEND beside the decision", async () => {
     const t = boot();
     try {
-      const { id } = await seed(t);
+      const { id, dir } = await seed(t);
       const listed = await t.api(`/api/h/${id}/security/egress`);
       const decisions = listed.body["decisions"] as Array<Record<string, unknown>>;
       expect(decisions.length).toBe(1);
@@ -966,6 +966,20 @@ describe("security", () => {
       const settled = (after.body["decisions"] as Array<Record<string, unknown>>)[0];
       expect((settled?.["triage"] as Record<string, unknown>)["verdict"]).toBe("acknowledge");
       expect(after.body["open"]).toBe(0);
+
+      // A note is masked whole, then cut to its length.
+      const hidden = ["correct", "horse", "battery"].join("-");
+      const note = `${"x".repeat(1970)} {"password": "${hidden}"} ${SIGNING_SECRET}`;
+      await t.api(`/api/h/${id}/security/egress/${decisionId}`, {
+        method: "POST",
+        body: JSON.stringify({ verdict: "acknowledge", note }),
+      });
+      const kept = readFileSync(join(dir, ".crewhaus", "egress-review", "triage.jsonl"), "utf8");
+      expect(kept).toContain('{\\"password\\": \\"[redacted]');
+      expect([kept.includes("correct"), kept.includes(SIGNING_SECRET.slice(0, 6))]).toEqual([
+        false,
+        false,
+      ]);
     } finally {
       await t.stop();
     }

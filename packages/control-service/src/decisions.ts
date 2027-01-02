@@ -577,7 +577,10 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
       now: nowDate,
     });
 
-  const judged = { approvers, now: deps.now };
+  // Who owns this Home decides on a harness with no list; its records are read at each call.
+  const ownsHome = (who: ApprovalPrincipal): boolean =>
+    homeOwnership(readHomeRecords(deps.hangarRoot), who.principal) === "owner";
+  const judged = { approvers, now: deps.now, ownsHome };
   const authorizerFor = (harnessDir: string | undefined, who: ApprovalPrincipal) =>
     authorizerOf(harnessDir, who, judged);
   const mayManage = (harnessDir: string | undefined, who: ApprovalPrincipal): boolean =>
@@ -651,7 +654,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
     if (read.state === "absent") {
       if (requiredClass !== "owner") return true;
       if (actor.kind === "anonymous") return false;
-      return homeOwnership(readHomeRecords(deps.hangarRoot), who.principal) === "owner";
+      return ownsHome(who);
     }
     if (read.state !== "present" || who.principal === undefined) return false;
     return memberMayDecide(read.projection, who.principal, requiredClass, deps.now());
@@ -1079,7 +1082,7 @@ export function createDecisions(deps: DecisionsDeps): Decisions {
         ...(request.expect !== undefined ? { expect: request.expect } : {}),
         ...(request.ttlDays !== undefined ? { ttlDays: request.ttlDays } : {}),
       },
-      { now: deps.now, approvers },
+      judged,
       hooks,
     );
   }

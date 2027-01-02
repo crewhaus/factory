@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
+import { loadAccessSnapshot } from "@crewhaus/access-control";
 import { mintId } from "@crewhaus/control-contract";
 import {
   casAppend,
@@ -1994,6 +1995,77 @@ describe("a request to the owner is granted only on the terms its approval gives
     expect(ruleEndProblem(new Date(NOW + 365 * DAY).toISOString(), NOW)).toBeUndefined();
     const longest = await write(new Date(NOW + 365 * DAY).toISOString());
     expect(longest.ok).toBe(true);
+  });
+});
+
+describe("who makes and ends standing rules on a harness with no approver list", () => {
+  const user = (username: string) =>
+    ({ kind: "local", identity: { username, hostname: "laptop" } }) as const;
+  const anonymous = { kind: "anonymous", display: "hangar" } as const;
+
+  test("the Home's owner, as its records are at each call; a service never", async () => {
+    const r = rig();
+    const may = (actor: DecisionActor) => r.service.decisions.mayManageRules(r.harness, actor);
+    // No records: the local user is the owner, and so is a Home nobody signs in to.
+    expect([may(user("rae")), may(anonymous)]).toEqual([true, true]);
+    expect(may(as(mintId("prn")))).toBe(false);
+
+    const owner = await setUpOwner(r.hangarRoot, { username: "ana", hostname: "laptop" });
+    const member = linkLocalMember(r.hangarRoot, { username: "rae", hostname: "laptop" }, owner);
+    expect([may(user("ana")), may(as(owner))]).toEqual([true, true]);
+    for (const other of [user("rae"), user("zed"), anonymous, as(member)]) {
+      expect([other, may(other)]).toEqual([other, false]);
+    }
+    expect(may(as(owner, { service: true }))).toBe(false);
+
+    writeFileSync(join(r.hangarRoot, "access", "grants.jsonl"), "{not json\n");
+    expect([may(user("ana")), may(user("rae")), may(anonymous)]).toEqual([false, false, false]);
+  });
+
+  test("records that name no owner leave it to a caller they do not name", () => {
+    const r = rig();
+    const access = join(r.hangarRoot, "access");
+    mkdirSync(access, { recursive: true, mode: 0o700 });
+    writeFileSync(join(access, "subjects.json"), '{"v":1,"principals":{},"links":{}}\n');
+    linkLocalMember(r.hangarRoot, { username: "rae", hostname: "laptop" }, mintId("prn"));
+    const read = loadAccessSnapshot(r.hangarRoot);
+    expect([read.state, read.state === "present" && read.snapshot.owner]).toEqual([
+      "present",
+      undefined,
+    ]);
+    const may = (actor: DecisionActor) => r.service.decisions.mayManageRules(r.harness, actor);
+    expect([may(user("zed")), may(anonymous), may(user("rae"))]).toEqual([true, true, false]);
+  });
+
+  test("a member's always allows the call once and asks the owner, who makes the rule and ends it", async () => {
+    const r = rig();
+    const owner = await setUpOwner(r.hangarRoot, { username: "ana", hostname: "laptop" });
+    linkLocalMember(r.hangarRoot, { username: "rae", hostname: "laptop" }, owner);
+    const p = await park(r.harness, "Write", { path: "notes/a.md" });
+    const on = { harnessDir: r.harness, via: "cli" } as const;
+    const asked = await r.service.decisions.resolve({
+      ...on,
+      ref: p.id,
+      choice: "grant",
+      always: true,
+      actor: user("rae"),
+    });
+    expect([asked.outcome, asked.rule]).toEqual(["decided", undefined]);
+    const ref = asked.proposal?.id as string;
+    const before = settingsOf(r.harness);
+    const answer = (username: string) =>
+      r.service.decisions.resolve({ ...on, ref, choice: "grant", actor: user(username) });
+    expect((await answer("rae")).outcome).toBe("forbidden");
+    expect(settingsOf(r.harness)).toEqual(before);
+    expect((await answer("ana")).rule?.pattern).toBe("Write(notes/a.md)");
+    // Taken back as made in error by who may not end rules, the rule stays and is named.
+    const back = await r.service.decisions.supersede({
+      ...on,
+      ref: p.id,
+      reason: "decided-in-error",
+      actor: user("rae"),
+    });
+    expect(back.derivedRules?.map((rule) => rule.ended ?? false)).toEqual([false]);
   });
 });
 

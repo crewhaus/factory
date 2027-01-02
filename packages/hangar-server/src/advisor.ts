@@ -61,6 +61,7 @@ import {
 } from "@crewhaus/harness-advice/advisor";
 import { PORTS_NOT_CHECKED, runPreflight } from "@crewhaus/preflight";
 import { appendRegularFile } from "@crewhaus/tool-safety/regular-file";
+import { reportLineOf, savedReportOf } from "./advisor-fields";
 import { foldApprovals, statusOf } from "./approvals";
 import { currentCommand } from "./command-context";
 import { compileJobArgv } from "./compile-job";
@@ -73,7 +74,7 @@ import {
   OPTIMIZE_JOB_ARGV,
   launchOffers,
 } from "./eval-inputs";
-import { type EvalHealthState, evalHealth, evalsView } from "./evals";
+import { type EvalHealthState, evalHealth, evalsAnswerOf, evalsView } from "./evals";
 import {
   absent,
   found,
@@ -753,7 +754,7 @@ export const advisorTrend: M3Handler = (ctx) => {
     spendDays: costs.days,
     decisions,
     summary,
-    baselines: evals.baselines,
+    baselines: evalsAnswerOf(evals).baselines,
   };
 };
 
@@ -987,7 +988,7 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
       );
       return {
         evalSeries: series.map((r) => ({ runId: r.runId, ts: r.ts, passRate: r.passRate })),
-        baselines: evals.baselines,
+        baselines: evalsAnswerOf(evals).baselines,
         optimizeRuns,
         finding:
           series.length === 0
@@ -1037,19 +1038,12 @@ export const advisorReports: M3Handler = (ctx) => {
     .filter((n) => n.endsWith(".json"))
     .sort()
     .reverse();
-  const reports = names.map((name) => {
-    const parsed = readJsonAt(safeContain(ctx, [...ADVISOR_SEGMENTS, "reports", name]));
-    const rec = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<
-      string,
-      unknown
-    >;
-    return {
-      reportId: str(rec["reportId"]) ?? name.replace(/\.json$/, ""),
-      kind: str(rec["kind"]) ?? null,
-      generatedAt: str(rec["generatedAt"]) ?? null,
-      by: str(rec["by"]) ?? null,
-    };
-  });
+  const reports = names.map((name) =>
+    reportLineOf(
+      readJsonAt(safeContain(ctx, [...ADVISOR_SEGMENTS, "reports", name])),
+      name.replace(/\.json$/, ""),
+    ),
+  );
   if (reports.length === 0) {
     return {
       ...absent("no reports generated yet — pick a kind and generate one", null),
@@ -1078,17 +1072,13 @@ export const advisorReport: M3Handler = (ctx) => {
       report: null,
     };
   }
-  const parsed = readJsonAt(path);
-  const rec = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<
-    string,
-    unknown
-  >;
+  const report = savedReportOf(readJsonAt(path), reportId);
   return {
     ...found(null, null),
     reportId,
-    kind: str(rec["kind"]) ?? null,
-    generatedAt: str(rec["generatedAt"]) ?? null,
-    report: rec,
+    kind: report.kind,
+    generatedAt: report.generatedAt,
+    report,
   };
 };
 

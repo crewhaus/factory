@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type HarnessSignal, STATE_KEYED_KINDS } from "@crewhaus/attention/notifications";
 import { controlPaths } from "@crewhaus/control-records";
+import { openBudgetLedger, periodOf } from "@crewhaus/control-records/budget";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { makeFixtureHarness } from "./fixture";
 import { createHarnessSignals } from "./harness-signals";
@@ -93,6 +94,66 @@ describe("the signals of a harness", () => {
     }
   });
 
+  test("a dream of another spec that cannot be read is unknown too, and a stray file is none", () => {
+    const { one, read } = fixture();
+    const dreams = join(one.dir, ".crewhaus", "dream");
+    const other = join(dreams, "other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(dreams, "notes.txt"), "not a dream\n");
+    writeFileSync(join(other, "state.json"), '{"lastRunAt":"2026-11-10","lastOutcome":"ok"}\n');
+    expect(read()[0].unread).toBeUndefined();
+    for (const at of [other, join(other, "state.json")]) {
+      renameSync(at, join(one.dir, "kept"));
+      symlinkSync(join(one.dir, "nobody"), at);
+      expect([at, read()[0].unread]).toEqual([at, ["dream-overdue"]]);
+      // Moved, not removed: a link to a folder cannot be removed everywhere.
+      renameSync(at, join(one.dir, `put-${at.length}`));
+      renameSync(join(one.dir, "kept"), at);
+    }
+    expect(read()[0].unread).toBeUndefined();
+  });
+
+  test("a dream known to be overdue is told of beside one that cannot be read", () => {
+    const { one, read } = fixture();
+    const dreams = join(one.dir, ".crewhaus", "dream");
+    writeFileSync(
+      join(one.dir, "crewhaus.yaml"),
+      "name: one\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: help\nmemory:\n  dream:\n    every: 1h\n",
+    );
+    const state = (name: string, text: string) => {
+      mkdirSync(join(dreams, name), { recursive: true });
+      writeFileSync(join(dreams, name, "state.json"), text);
+    };
+    state("one", '{"lastRunAt":"2026-11-01T12:00:00.000Z","lastOutcome":"ok"}\n');
+    const now = () => [read()[0].overdueDreams, read()[0].unread];
+    expect(now()).toEqual([["one"], undefined]);
+    state("renamed", '{"lastRun');
+    expect(now()).toEqual([["one"], ["dream-overdue"]]);
+    // One that cannot even be opened, in a folder that can.
+    rmSync(join(dreams, "renamed"), { recursive: true });
+    symlinkSync(join(one.dir, "nobody"), join(dreams, "renamed"));
+    expect(now()).toEqual([["one"], ["dream-overdue"]]);
+    // Its own, cut off, says nothing; what was told of it stands.
+    state("one", '{"lastRunAt"');
+    expect(now()).toEqual([[], ["dream-overdue"]]);
+  });
+
+  test("spending that was read is told of when more of it cannot be", async () => {
+    const { one, signals } = fixture();
+    writeFileSync(
+      join(one.dir, "crewhaus.yaml"),
+      "name: one\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: help\nbudget:\n  usd: 5\n  period: {every: month, usd: 10}\n",
+    );
+    const def = { every: "month", usdMicros: 10_000_000 } as const;
+    const ledger = openBudgetLedger(one.dir, def, { now: () => NOW });
+    await ledger.reserve({ id: "rsv_a", usdMicros: 9_500_000 });
+    await ledger.settle({ id: "rsv_a", usdMicros: 9_500_000 });
+    const { periodId } = periodOf(def, NOW);
+    mkdirSync(join(one.dir, controlPaths(one.dir).budgetDir, periodId, "000002.jsonl"));
+    const [signal] = signals([one]);
+    expect([signal?.budgetUsedRatio, signal?.unread]).toEqual([0.95, ["budget-80"]]);
+  });
+
   test("one read that breaks off is that kind's alone", () => {
     const { one, read, warnings } = fixture();
     const at = join(one.dir, ".crewhaus", "incidents");
@@ -130,6 +191,18 @@ describe("the signals of a harness", () => {
     // Marked away in the registry, it is until the registry has seen it again.
     const marked = entries.map((e, i) => (i === 0 ? { ...e, missingSince: "2026-11-10" } : e));
     expect([...(signals(marked)[0]?.unread ?? [])].sort()).toEqual(ALL);
+  });
+
+  test("are all unknown for a harness with a file in its folder's place, also one that can be run", () => {
+    const { one, read } = fixture();
+    for (const mode of [0o644, 0o755]) {
+      renameSync(one.dir, `${one.dir}.kept`);
+      writeFileSync(one.dir, "", { mode });
+      expect([mode, [...(read()[0].unread ?? [])].sort()]).toEqual([mode, ALL]);
+      rmSync(one.dir);
+      renameSync(`${one.dir}.kept`, one.dir);
+    }
+    expect(read()[0].unread).toBeUndefined();
   });
 
   test.if(modesHold)("are all unknown for a harness whose folder cannot be opened", () => {

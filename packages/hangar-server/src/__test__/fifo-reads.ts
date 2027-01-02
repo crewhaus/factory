@@ -70,7 +70,7 @@ async function documents(): Promise<Record<string, number>> {
     const sessions = listSessions(dir, Date.now());
     const session = sessions.sessions.find((row) => row.id === "sess_00000000000000f1");
     return {
-      evalRun: view !== undefined && view.summary === null ? 1 : 0,
+      evalRun: view?.stats.passRate === null && view.rows.length === 0 ? 1 : 0,
       memory: watchmeView(dir).state === null ? 1 : 0,
       memoryOps: readJsonSafe(join(ch, "knowledge.json")) === undefined ? 1 : 0,
       // The row is listed with its defaults: the metadata reads as absent.
@@ -614,7 +614,7 @@ async function everyRecord(now?: () => number): Promise<{
       envLines: ["GREETING=hi"],
       sessions: [{ id: sess, meta: { model: "m" }, log: [{ kind: "user_message" }] }],
       sessionIndex: { sess_00000000000000c2: { turns: 1 } },
-      evalIndex: [{ runId: run, specName: SPEC, datasetName: "cases", ts: "2026-08-04" }],
+      evalIndex: [{ runId: run, specName: SPEC, datasetName: "cases", ts: at }],
       baselines: {},
       evalRuns: [{ runId: run, results: {}, samples: { s1: { grades: [], meta: {} } } }],
       memories: { [SPEC]: [{ id: "m1" }] },

@@ -10,7 +10,7 @@
  *
  * Reads never mutate: nothing here writes, creates or compacts a file.
  */
-import { constants, accessSync } from "node:fs";
+import { constants, accessSync, statSync } from "node:fs";
 import {
   ATTENTION_BANDS,
   type AttentionFreshness,
@@ -162,13 +162,11 @@ export function harnessAttention(
   items.push(...producedItems(options.facts, ctx));
 
   const failing = Object.values(model.runs).some((row) => row.state === "failed");
-  const groups = failing
-    ? runGroups(model, {
-        harness: ctx.harness,
-        credential: credentialFactsOf(ctx.dir, ctx.harness, options.facts),
-        signatures: signaturesOf(model),
-      })
-    : [];
+  const credential = failing ? credentialFactsOf(ctx.dir, ctx.harness, options.facts) : undefined;
+  const groups =
+    credential !== undefined
+      ? runGroups(model, { harness: ctx.harness, credential, signatures: signaturesOf(model) })
+      : [];
   const truncated =
     model.runsTruncated === true ||
     model.approvals.truncated === true ||
@@ -187,6 +185,7 @@ export function harnessAttention(
     decisions,
     freshness: ctx.freshness,
     ...((ctx.runsBehind ?? ctx.freshness.stale === true) ? { runsBehind: true as const } : {}),
+    ...(credential?.specUnread === true ? { specUnread: true as const } : {}),
     overlays: model.overlays,
     ...(ctx.viewer !== undefined ? { viewer: ctx.viewer } : {}),
   };
@@ -199,7 +198,8 @@ export function harnessAttention(
 export function folderReadable(harnessDir: string): boolean {
   try {
     accessSync(harnessDir, constants.R_OK | constants.X_OK);
-    return true;
+    // A file in its place can look as if it could be entered.
+    return statSync(harnessDir).isDirectory();
   } catch {
     return false;
   }

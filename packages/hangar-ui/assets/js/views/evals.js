@@ -208,6 +208,17 @@ export function filterOutcome(rows, filterId) {
   return chosen?.none ?? SAMPLE_FILTERS[0].none;
 }
 
+/**
+ * The sentence an evals read answers in place of the words it left out, as a paragraph in
+ * reading order; `null` when it left none out. The server says it, so every card says it alike.
+ */
+export function withheldNote(data) {
+  const note = data?.withheld?.note;
+  return typeof note === "string" && note !== ""
+    ? el("p", { class: "muted content-withheld", text: note })
+    : null;
+}
+
 /** One run, drawn from its `evalRun` payload: `stats` and `rows` are the
  *  server's join of `results.json`, the index row and the sample directories. */
 export function drawRun(root, ctx, runId, data) {
@@ -247,6 +258,8 @@ export function drawRun(root, ctx, runId, data) {
     root.appendChild(emptyState(SAMPLE_FILTERS[0].none));
     return;
   }
+  const withheld = withheldNote(data);
+  if (withheld !== null) root.appendChild(withheld);
   const known = rows.some((r) => r.verdict !== "unknown");
 
   let filter = "all";

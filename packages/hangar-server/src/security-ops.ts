@@ -66,7 +66,8 @@ import { HttpError } from "./http";
 import { appendJsonLine, makeLogFolder, readJsonCapped, readJsonlCapped } from "./jsonl";
 import type { M3Context, M3Handler } from "./m3";
 import { isDryRun, jobArg, requirePermission, requireString, requireTypedConfirm } from "./m3";
-import { maskDeep, maskText } from "./mask";
+import { homeAnswer, maskDeep, maskText } from "./mask";
+import { scrubberOf } from "./spec-edit";
 import { asNumber, asRecord, asString, at } from "./yaml-scan";
 
 /** Cap on rendered audit records per request. The chain can be enormous and
@@ -391,7 +392,10 @@ export const egressReview: M3Handler = (ctx) => {
     throw new HttpError(400, `"verdict" must be one of: ${allowed.join(", ")}`);
   }
   const rawNote = ctx.body["note"];
-  const note = typeof rawNote === "string" ? maskText(rawNote.slice(0, 2000)) : null;
+  const note =
+    typeof rawNote === "string"
+      ? String(homeAnswer(rawNote, scrubberOf(ctx))).slice(0, 2000)
+      : null;
   const known = new Set(foldAudit(ctx, "egress_decision").records.map((r) => egressId(r.seq)));
   if (!known.has(decisionId)) {
     return {

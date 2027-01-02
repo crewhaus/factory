@@ -79,7 +79,7 @@ import {
   isLoopbackHost,
 } from "@crewhaus/run-context/hosts";
 import { RequestsNotEndedError } from "@crewhaus/session-store";
-import { maskCredentialTokens } from "@crewhaus/spec-patch";
+import { maskText } from "@crewhaus/spec-patch";
 import { writeFileSafe } from "@crewhaus/tool-safety/fs";
 import {
   type PersonErasurePlan,
@@ -1471,7 +1471,7 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
     const includeRejected = opts.includeRejected !== false;
     let masked = 0;
     let leftOut = 0;
-    const mask = (text: string): string => maskCredentialTokens(text);
+    const mask = (text: string): string => maskText(text);
     const shape = (note: StoredClaim) => {
       const value = mask(note.value);
       const situation = note.situation !== undefined ? mask(note.situation) : undefined;
