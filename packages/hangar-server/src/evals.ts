@@ -19,6 +19,7 @@ import {
   type RunStats,
   type SampleRow,
   type SampleVerdict,
+  latestRunIndexEntries,
   lineageOfEntry,
   lookupBaseline,
   measurementProblem,
@@ -29,7 +30,12 @@ import {
 import { parseGraders, readGradersText } from "./checks-file";
 import { MAX_JSONL_LINES, OPT_RUN_ID_RE, RUN_ID_RE, SAFE_SEGMENT_RE } from "./constants";
 import { MAX_TEXT_BYTES } from "./constants";
-import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
+import {
+  type EvalIndexRead,
+  readEvalIndexLatest,
+  readEvalIndexWhole,
+  readPinnedBaselines,
+} from "./eval-files";
 import { type LaunchOffer, launchOffers } from "./eval-inputs";
 import { readJsonCapped, readJsonlCapped, readTextCapped } from "./jsonl";
 import { resolveInside } from "./safety";
@@ -357,7 +363,10 @@ export type EvalHealthState = "healthy" | "regressed" | "not_measured";
 export type EvalHealth = {
   readonly state: EvalHealthState;
   readonly note: string;
-  /** The history is there and could not be read, so what it said before still stands. */
+  /**
+   * The history is there and was not read, or its newest run was not (`state` is then that of
+   * the runs before it): what it said before still stands.
+   */
   readonly unreadable?: true;
 };
 
@@ -372,20 +381,32 @@ const PROBLEM_NOTE: Readonly<Record<MeasurementProblem, string>> = {
  * pinned RUN (not a pass rate), so the baseline's own figure comes from the run
  * index. Both are read with resumed runs collapsed, so a resumed baseline's
  * newest figure is the one that counts. No runs, no baseline or an unreadable
- * history is `not_measured`: nothing says the harness is healthy. An unreadable one says so.
+ * history is `not_measured`: nothing says the harness is healthy. A history that was not
+ * read to its newest run says so (`unreadable`).
  */
 export function evalHealth(evalsDir: string, specName: string): EvalHealth {
-  const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
-  const notRead = (file: string): EvalHealth => ({
-    ...notMeasured(unreadableNote(file)),
-    unreadable: true,
-  });
-  let rows: RunIndexEntry[];
+  let index: EvalIndexRead;
   try {
-    rows = readEvalIndexLatest(evalsDir);
+    index = readEvalIndexWhole(evalsDir);
   } catch {
     return notRead(INDEX_FILENAME);
   }
+  const health = healthOfRuns(latestRunIndexEntries(index.rows), evalsDir, specName);
+  return index.torn ? { ...health, unreadable: true } : health;
+}
+
+const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
+const notRead = (file: string): EvalHealth => ({
+  ...notMeasured(unreadableNote(file)),
+  unreadable: true,
+});
+
+/** {@link evalHealth} of these runs, each once. */
+function healthOfRuns(
+  rows: readonly RunIndexEntry[],
+  evalsDir: string,
+  specName: string,
+): EvalHealth {
   if (rows.length === 0) return notMeasured("no eval runs recorded");
   let latest = rows[0] as RunIndexEntry;
   for (const e of rows) {

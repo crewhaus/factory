@@ -949,7 +949,7 @@ export function createHomeNotifications(deps: HomeNotificationsDeps): HomeNotifi
         ? !harnesses.every((h) => mutedIn([h]))
         : !mutedIn(harnesses);
     };
-    // That a harness's run records or spec cannot be read goes under any rule for failed runs.
+    // That a harness's run records cannot be read goes under any rule for failed runs.
     if (line.kind === RUNS_UNREADABLE) return FAILED_RUN_KINDS.some(under);
     return under(line.reason === "decision" ? "approval-parked" : line.kind);
   };

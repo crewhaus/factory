@@ -147,7 +147,8 @@ function harnessesIn(raw: unknown): ReadonlyMap<string, HarnessTold> | undefined
  * never seen to recover: Home was closed, or could not read it. So it does when a person set
  * the cause aside after what was told, and it failed since. While all its failures are stamped
  * ahead of the clock, none of them starts it again. One that recovered stays as it was told.
- * One of `unread` keeps what is known of it. Pure.
+ * One of `unread` keeps what is known of it. What was told at a time the clock has not reached,
+ * because it was set back since, was told by now, of a failure stamped ahead. Pure.
  */
 function joined(
   episode: Pick<Episode, "id" | "rise" | "harnesses">,
@@ -157,13 +158,15 @@ function joined(
   now: number,
 ): Required<Pick<Episode, "rise" | "harnesses">> & { readonly changed: boolean } {
   const known = episode.harnesses ?? new Map<string, HarnessTold>();
-  const failing = new Set(cause.harnesses.map(({ harness }) => harness));
+  const failing = new Map(cause.harnesses.map((runs) => [runs.harness, runs]));
   const next = new Map<string, HarnessTold>();
   let changed = false;
   for (const [harness, told] of known) {
     const open = told.open && (failing.has(harness) || unread.has(harness));
-    if (open !== told.open) changed = true;
-    next.set(harness, { ...told, open });
+    const back = told.at > now;
+    if (open !== told.open || back) changed = true;
+    const times = { at: now, ahead: failing.get(harness)?.ahead ?? told.at };
+    next.set(harness, { ...told, open, ...(back ? times : {}) });
   }
   let rise = episode.rise;
   const starting = new Map<string, Pick<HarnessTold, "at" | "ahead">>();
@@ -383,6 +386,33 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     return winner === undefined ? unreadable(claim) : { ...episode, ...winner, level };
   };
 
+  /** Write down what a harness's failures were told as, the newest first. */
+  const toldNow = (harness: string, all: ReadonlyMap<string, Told>): string | undefined => {
+    const kept = new Map([...all].sort(([, a], [, b]) => b.at - a.at).slice(0, TOLD_KEPT));
+    const n = (told.get(harness)?.n ?? 0) + 1;
+    const claim = toldClaimOf(harness, n);
+    const record = { id: harness, told: Object.fromEntries(kept) };
+    const published = publishClaim(ledger, claim, record);
+    if (!published.ok && published.code !== "exists") return published.reason;
+    toldClaims.push({ claim, harness, n });
+    told.set(harness, { n, told: published.ok ? kept : toldIn(claim) });
+    return undefined;
+  };
+
+  /** What was told at a time the clock was set back from was told by `now`: see {@link joined}. */
+  const setBack = (now: number): string | undefined => {
+    let problem: string | undefined;
+    for (const [harness, { told: all }] of [...told]) {
+      if (![...all.values()].some(({ at }) => at > now)) continue;
+      const moved = [...all].map(
+        ([scope, one]) => [scope, { ...one, at: Math.min(one.at, now) }] as const,
+      );
+      const failed = toldNow(harness, new Map(moved));
+      problem ??= failed;
+    }
+    return problem;
+  };
+
   /** Keep what each harness's failures were told as, once what is told of them moved. */
   const keepTold = (causes: readonly OpenCause[]): string | undefined => {
     const moves = new Map<string, Map<string, Told>>();
@@ -401,17 +431,8 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     }
     let problem: string | undefined;
     for (const [harness, move] of moves) {
-      const kept = new Map([...move].sort(([, a], [, b]) => b.at - a.at).slice(0, TOLD_KEPT));
-      const n = (told.get(harness)?.n ?? 0) + 1;
-      const claim = toldClaimOf(harness, n);
-      const record = { id: harness, told: Object.fromEntries(kept) };
-      const published = publishClaim(ledger, claim, record);
-      if (!published.ok && published.code !== "exists") {
-        problem ??= published.reason;
-        continue;
-      }
-      toldClaims.push({ claim, harness, n });
-      told.set(harness, { n, told: published.ok ? kept : toldIn(claim) });
+      const failed = toldNow(harness, move);
+      problem ??= failed;
     }
     return problem;
   };
@@ -436,11 +457,11 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
 
     advance: async (plan, carried) => {
       await mend();
-      const counts = new Map(plan.conditions.map(({ key, count }) => [key, count]));
+      const conditions = new Map(plan.conditions.map((condition) => [condition.key, condition]));
       const causes = new Map(plan.causes.map((cause) => [cause.key, cause]));
       const unread = new Set(plan.unread);
       let changed = false;
-      let problem: string | undefined;
+      let problem = setBack(plan.now);
       const starting = new Set<string>();
       for (const planned of plan.notices) {
         const { stateKey } = planned;
@@ -448,7 +469,7 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
         if (carried(planned)) starting.add(stateKey);
       }
       for (const key of starting) {
-        const begun = begin(key, counts.get(key), causes.get(key), unread, plan.now);
+        const begun = begin(key, conditions.get(key)?.count, causes.get(key), unread, plan.now);
         if (typeof begun === "string") {
           problem ??= begun;
           continue;
@@ -456,9 +477,11 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
         open.set(key, begun);
         changed = true;
       }
-      for (const [key, count] of counts) {
+      for (const [key, { count, partial }] of conditions) {
         const episode = open.get(key);
         if (episode === undefined || count === undefined || episode.count === count) continue;
+        // What was not read whole is no fall: the rest of it is as it was.
+        if (partial === true && episode.count !== undefined && count < episode.count) continue;
         const rises = episode.count !== undefined && count > episode.count;
         const now = moved(episode, (level) => ({ count, rise: rises ? level : episode.rise }));
         if (typeof now === "string") {

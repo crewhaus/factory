@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type HarnessSignal, STATE_KEYED_KINDS } from "@crewhaus/attention/notifications";
 import { controlPaths } from "@crewhaus/control-records";
+import { openBudgetLedger, periodOf } from "@crewhaus/control-records/budget";
 import type { HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { makeFixtureHarness } from "./fixture";
 import { createHarnessSignals } from "./harness-signals";
@@ -110,6 +111,47 @@ describe("the signals of a harness", () => {
       renameSync(join(one.dir, "kept"), at);
     }
     expect(read()[0].unread).toBeUndefined();
+  });
+
+  test("a dream known to be overdue is told of beside one that cannot be read", () => {
+    const { one, read } = fixture();
+    const dreams = join(one.dir, ".crewhaus", "dream");
+    writeFileSync(
+      join(one.dir, "crewhaus.yaml"),
+      "name: one\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: help\nmemory:\n  dream:\n    every: 1h\n",
+    );
+    const state = (name: string, text: string) => {
+      mkdirSync(join(dreams, name), { recursive: true });
+      writeFileSync(join(dreams, name, "state.json"), text);
+    };
+    state("one", '{"lastRunAt":"2026-11-01T12:00:00.000Z","lastOutcome":"ok"}\n');
+    const now = () => [read()[0].overdueDreams, read()[0].unread];
+    expect(now()).toEqual([["one"], undefined]);
+    state("renamed", '{"lastRun');
+    expect(now()).toEqual([["one"], ["dream-overdue"]]);
+    // One that cannot even be opened, in a folder that can.
+    rmSync(join(dreams, "renamed"), { recursive: true });
+    symlinkSync(join(one.dir, "nobody"), join(dreams, "renamed"));
+    expect(now()).toEqual([["one"], ["dream-overdue"]]);
+    // Its own, cut off, says nothing; what was told of it stands.
+    state("one", '{"lastRunAt"');
+    expect(now()).toEqual([[], ["dream-overdue"]]);
+  });
+
+  test("spending that was read is told of when more of it cannot be", async () => {
+    const { one, signals } = fixture();
+    writeFileSync(
+      join(one.dir, "crewhaus.yaml"),
+      "name: one\ntarget: cli\nagent:\n  model: claude-opus-5\n  instructions: help\nbudget:\n  usd: 5\n  period: {every: month, usd: 10}\n",
+    );
+    const def = { every: "month", usdMicros: 10_000_000 } as const;
+    const ledger = openBudgetLedger(one.dir, def, { now: () => NOW });
+    await ledger.reserve({ id: "rsv_a", usdMicros: 9_500_000 });
+    await ledger.settle({ id: "rsv_a", usdMicros: 9_500_000 });
+    const { periodId } = periodOf(def, NOW);
+    mkdirSync(join(one.dir, controlPaths(one.dir).budgetDir, periodId, "000002.jsonl"));
+    const [signal] = signals([one]);
+    expect([signal?.budgetUsedRatio, signal?.unread]).toEqual([0.95, ["budget-80"]]);
   });
 
   test("one read that breaks off is that kind's alone", () => {

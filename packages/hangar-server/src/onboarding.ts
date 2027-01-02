@@ -84,14 +84,13 @@ export function suggestScanRoots(
   const add = (dir: string, why: string): void => {
     if (dir === "" || !isAbsolute(dir)) return;
     const key = resolve(dir);
-    if (seen.has(key)) return;
+    // The root of a file system, where an installed Home starts, is no folder of harnesses.
+    if (dirname(key) === key || seen.has(key)) return;
     seen.add(key);
     out.push({ dir: key, exists: existsFn(key), why });
   };
   add(join(homeDir, "harnesses"), "the conventional home for harnesses");
-  // An installed Home starts in the root of the file system, which is no folder of harnesses.
-  const started = resolve(cwd);
-  if (dirname(started) !== started) add(cwd, "the directory this manager was started from");
+  add(cwd, "the directory this manager was started from");
   const demos = env[DEMOS_DIR_ENV];
   if (typeof demos === "string" && demos !== "") {
     add(join(demos, "starters"), `starters in the demos checkout ${DEMOS_DIR_ENV} points at`);

@@ -50,7 +50,7 @@ import {
 } from "../__test__/notify";
 import { addMessage } from "../act/threads";
 import { CAUSES_PER_HARNESS } from "./failed-runs";
-import { type HarnessSignal, SPEC_KINDS, STATE_KEYED_KINDS } from "./legacy";
+import { type HarnessSignal, STATE_KEYED_KINDS } from "./legacy";
 import { RUNS_UNREAD_TOLD_MS } from "./plan";
 import { type MemberRecord, closedSlug, notificationsLedger } from "./records";
 import { type NotificationSenders, type SendAnswer, sendOutgoingMail } from "./sinks";
@@ -314,6 +314,8 @@ describe("each time a condition holds", () => {
     quiet?: boolean;
     /** The harness could not be asked: its row says nothing. */
     unread?: boolean;
+    /** Not all its budget records could be read: what is spent is at least `budget`. */
+    partial?: boolean;
   };
 
   /** Home over one harness whose signals `now` names, telling its webhook and an owner's email. */
@@ -346,6 +348,7 @@ describe("each time a condition holds", () => {
               procState: now.crashing === true ? "crash-looping" : null,
               openIncidents: now.incidents ?? 0,
               budgetUsedRatio: now.budget ?? null,
+              ...(now.partial === true ? { unread: ["budget-80" as const] } : {}),
               ...(now.unread === true
                 ? {
                     procState: null,
@@ -389,6 +392,36 @@ describe("each time a condition holds", () => {
     expect([mails().length, new Set(mails()).size]).toEqual([2, 2]);
     expect(mails()).not.toContain(undefined);
     expect(linesOf(hangar).every((l) => l["outcome"] === "sent")).toBe(true);
+  });
+
+  test("a budget read in part tells what it is sure of, and less than was told is no fall", async () => {
+    for (const restart of [false, true]) {
+      const now: Told = {};
+      const { ports, posts } = telling(now);
+      let state = createTickState();
+      const counts: number[] = [];
+      for (const [n, [budget, partial]] of (
+        [
+          [undefined, true],
+          [0.85, true],
+          [0.95, true],
+          [0.85, true],
+          [0.3, true],
+          [0.95, false],
+          [1.02, true],
+          [0.95, false],
+          [1.02, false],
+        ] as const
+      ).entries()) {
+        now.budget = budget;
+        now.partial = partial;
+        if (restart) state = createTickState();
+        await runNotificationsTick(ports, state, NOW + n * MIN);
+        counts.push(posts().length);
+      }
+      // The last but one was read whole, so that was a fall.
+      expect([restart, counts]).toEqual([restart, [0, 1, 2, 2, 2, 2, 3, 3, 4]]);
+    }
   });
 
   test("a send that failed keeps its id on the next tick, with a restart between or without", async () => {
@@ -744,7 +777,6 @@ describe("runs that fail for one cause", () => {
     let executions = 0;
     let unread: string | undefined;
     let how: "missing" | "stale" = "missing";
-    let specless: string | undefined;
     let quiet = false;
     let answer: SendAnswer = { ok: true };
     const people = { list: [person(PRN.owner, "owner")] };
@@ -770,11 +802,7 @@ describe("runs that fail for one cause", () => {
           }),
           harnesses: harnessesOf(dirs.length),
           signals: dirs.map((dir, i) =>
-            signal({
-              harnessId: H[i] as string,
-              recentExits: exits.get(dir) ?? [],
-              ...(dir === specless ? { unread: SPEC_KINDS } : {}),
-            }),
+            signal({ harnessId: H[i] as string, recentExits: exits.get(dir) ?? [] }),
           ),
           webhook: { url: HOOK },
         }),
@@ -798,15 +826,12 @@ describe("runs that fail for one cause", () => {
         unread = dir;
         how = as;
       },
-      /** The spec of a harness emptied, which its signal says, or as it was. */
-      spec: (dir: string, readable: boolean) => {
+      /** The spec of a harness with `text` in its place, away for `null`, or as it was. */
+      spec: (dir: string, text?: string | null) => {
         const at = join(dir, "crewhaus.yaml");
-        if (readable) renameSync(`${at}.kept`, at);
-        else {
-          renameSync(at, `${at}.kept`);
-          writeFileSync(at, "");
-        }
-        specless = readable ? undefined : dir;
+        if (!existsSync(`${at}.kept`)) renameSync(at, `${at}.kept`);
+        if (text === undefined) renameSync(`${at}.kept`, at);
+        else if (text !== null) writeFileSync(at, text);
       },
       quietly: (now: boolean) => {
         quiet = now;
@@ -1016,35 +1041,70 @@ describe("runs that fail for one cause", () => {
       expect(kinds()).toEqual(["exit-30", "runs-unreadable"]);
     });
 
-    test("nor did one that goes on failing while its spec cannot be read for a tick", async () => {
-      const { dirs, ports, fail, spec, posts, refs, warnings } = failing(["a"], "none");
-      const [a] = dirs as [string];
-      const state = createTickState();
-      for (let n = 1; n <= 8; n++) {
-        fail(a, NOW + n * MIN);
-        if (n === 4) spec(a, false);
-        await runNotificationsTick(ports, state, NOW + n * MIN + 1000);
-        if (n === 4) spec(a, true);
-        expect([n, posts().length, refs().length]).toEqual([n, 1, 1]);
-      }
-      // Its run records were read: nothing says that they were not.
-      expect(warnings).toEqual([]);
-    });
+    /** What can stand where a harness's spec was that says nothing of its credential. */
+    const NO_SPEC: ReadonlyArray<readonly [string, string | null]> = [
+      ["empty", ""],
+      ["away", null],
+      ["half typed", "name: a\ntarget: cli\nagent:\n  instructions: help\n"],
+    ];
 
-    test("one whose spec stays unreadable is told of once, and its outage once it is read", async () => {
-      const { dirs, ports, fail, spec, posts, kinds } = failing(["a"], "none");
-      const [a] = dirs as [string];
-      const state = createTickState();
-      spec(a, false);
-      for (const n of [0, 5, 10, 11]) {
-        fail(a, NOW + n * MIN - 1000);
-        await runNotificationsTick(ports, state, NOW + n * MIN);
+    for (const [what, text] of NO_SPEC) {
+      test(`nor did one that goes on failing while its spec is ${what} for a tick`, async () => {
+        const { dirs, ports, fail, spec, posts, refs, warnings } = failing(["a"], "none");
+        const [a] = dirs as [string];
+        const state = createTickState();
+        for (let n = 1; n <= 8; n++) {
+          fail(a, NOW + n * MIN);
+          if (n === 4) spec(a, text);
+          await runNotificationsTick(ports, state, NOW + n * MIN + 1000);
+          if (n === 4) spec(a);
+          expect([n, posts().length, refs().length]).toEqual([n, 1, 1]);
+        }
+        // Its run records were read: nothing says that they were not.
+        expect(warnings).toEqual([]);
+      });
+
+      test(`one whose spec stays ${what} is told of once ten minutes went by, and then at once`, async () => {
+        const { dirs, ports, fail, spec, posts, kinds } = failing(["a"], "none");
+        const [a] = dirs as [string];
+        const state = createTickState();
+        const tick = (n: number) => runNotificationsTick(ports, state, NOW + n * MIN);
+        spec(a, text);
+        for (const n of [0, 5, 9]) {
+          fail(a, NOW + n * MIN - 1000);
+          await tick(n);
+        }
+        expect(posts()).toEqual([]);
+        for (const n of [10, 11, 12]) {
+          fail(a, NOW + n * MIN - 1000);
+          await tick(n);
+        }
+        expect(kinds()).toEqual(["exit-30"]);
+        // The wait was for the spec, not for each outage.
+        run(a, { at: NOW + 13 * MIN, state: "succeeded" });
+        await tick(14);
+        fail(a, NOW + 15 * MIN);
+        await tick(16);
+        expect(kinds()).toEqual(["exit-30", "exit-30"]);
+        // Its spec back, the same failures have another cause: nothing new.
+        spec(a);
+        for (const n of [17, 18]) await tick(n);
+        expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
+      });
+    }
+
+    test("a spec under its other name, or linked from elsewhere, is read: a failure is told at once", async () => {
+      for (const how of ["crewhaus.yml", "a link"]) {
+        const { root, dirs, ports, fail, kinds } = failing(["a"]);
+        const [a] = dirs as [string];
+        const at = join(a, "crewhaus.yaml");
+        const to = how === "a link" ? join(root, "shared.yaml") : join(a, how);
+        renameSync(at, to);
+        if (how === "a link") symlinkSync(to, at);
+        fail(a, NOW - MIN);
+        await runNotificationsTick(ports, createTickState(), NOW);
+        expect([how, kinds()]).toEqual([how, ["exit-30"]]);
       }
-      expect(kinds()).toEqual(["runs-unreadable"]);
-      spec(a, true);
-      for (const n of [12, 13]) await runNotificationsTick(ports, state, NOW + n * MIN);
-      expect(kinds()).toEqual(["runs-unreadable", "exit-30"]);
-      expect(new Set(posts()).size).toBe(2);
     });
 
     test("its new failure waits, and is told with its group once it is read", async () => {
@@ -1168,6 +1228,68 @@ describe("runs that fail for one cause", () => {
       expect(posts()).toHaveLength(2);
     });
 
+    test("two told before their time are not told again as the clock reaches each", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      for (const n of [30, 20]) fail(a, NOW + n * MIN);
+      for (const n of [0, 21, 22, 31, 32]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(posts()).toHaveLength(1);
+    });
+
+    test("told with one ahead of the clock beside it, it is not told again under another id", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"], "none");
+      const [a] = dirs as [string];
+      const state = createTickState();
+      for (const n of [-1, 30]) fail(a, NOW + n * MIN);
+      await runNotificationsTick(ports, state, NOW);
+      writeFileSync(join(a, ".env"), "ANTHROPIC_API_KEY=y\n");
+      for (const n of [1, 2]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(posts()).toHaveLength(1);
+    });
+
+    test("each outage is told after the clock was set back from what was told", async () => {
+      for (const env of ["own", "none"] as const) {
+        for (const restart of [false, true]) {
+          const { dirs, ports, fail, posts } = failing(["a"], env);
+          const [a] = dirs as [string];
+          let state = createTickState();
+          const tick = async (n: number) => {
+            if (restart) state = createTickState();
+            await runNotificationsTick(ports, state, NOW + n * MIN + 1000);
+          };
+          for (const n of [20, 30]) fail(a, NOW + n * MIN);
+          await tick(30);
+          expect(posts()).toHaveLength(1);
+          const told: number[] = [];
+          for (const n of [8, 11, 14]) {
+            run(a, { at: NOW + n * MIN, state: "succeeded" });
+            await tick(n);
+            for (const more of [1, 2]) {
+              fail(a, NOW + (n + more) * MIN);
+              await tick(n + more);
+            }
+            told.push(posts().length);
+          }
+          expect([env, restart, told]).toEqual([env, restart, [2, 3, 4]]);
+          // The clock gets to where it was: that was told.
+          for (const n of [21, 31, 32]) await tick(n);
+          expect(posts()).toHaveLength(4);
+        }
+      }
+    });
+
+    test("nor is an outage told again because the clock was set back in it", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      for (const n of [20, 30]) fail(a, NOW + n * MIN);
+      for (const n of [31, 8, 9, 21, 22, 32]) {
+        await runNotificationsTick(ports, state, NOW + n * MIN);
+        expect([n, posts().length]).toEqual([n, 1]);
+      }
+    });
+
     test("is one where what was told cannot be written down any more", async () => {
       const { hangar, dirs, ports, fail, posts } = failing(["a"]);
       const [a] = dirs as [string];
@@ -1227,6 +1349,22 @@ describe("runs that fail for one cause", () => {
         });
       }
     }
+
+    test("a line that closes it and does not say how sets nothing aside", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      fail(a, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      const open = () => itemsOf(dirs, NOW).find((i) => i.kind === "credential");
+      const line = { state: "resolved", event: "acknowledged", at: iso(NOW + MIN) } as const;
+      await act(a, open() as NonNullable<ReturnType<typeof open>>, { ...line, by: PRN.owner });
+      // The item stays open, so what fails after it is the same outage.
+      expect(open()?.state).toBe("open");
+      fail(a, NOW + 2 * MIN);
+      for (const n of [3, 4]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(posts()).toHaveLength(1);
+    });
 
     test("it is told of again only where it failed since", async () => {
       const { dirs, ports, fail, people, posts, reasons } = failing(["a", "b"], "shared");
@@ -1315,11 +1453,14 @@ describe("runs that fail for one cause", () => {
   describe("told once, whatever becomes of what the cause names", () => {
     const setKey = (dir: string) => writeFileSync(join(dir, ".env"), "ANTHROPIC_API_KEY=y\n");
     const spec = (dir: string) => join(dir, "crewhaus.yaml");
-    /** What a person does to a harness between two ticks, one list for each story. */
-    const repairs: Array<readonly [string, ReadonlyArray<(dir: string) => void>]> = [
-      ["the key is written to .env", [setKey]],
+    /**
+     * What happens to a harness between two ticks, one list for each story, and how many were
+     * told once it failed again: a spec that came back repaired nothing, so none is new.
+     */
+    const repairs: Array<readonly [string, ReadonlyArray<(dir: string) => void>, number]> = [
+      ["the key is written to .env", [setKey], 2],
       [
-        "the spec is empty for one tick",
+        "the spec is empty for a while",
         [
           (dir) => {
             renameSync(spec(dir), `${spec(dir)}.kept`);
@@ -1327,6 +1468,7 @@ describe("runs that fail for one cause", () => {
           },
           (dir) => renameSync(`${spec(dir)}.kept`, spec(dir)),
         ],
+        1,
       ],
       [
         "the model is another provider's",
@@ -1337,9 +1479,10 @@ describe("runs that fail for one cause", () => {
               readFileSync(spec(dir), "utf8").replace("claude-opus-5", "gpt-5"),
             ),
         ],
+        2,
       ],
     ];
-    for (const [what, steps] of repairs) {
+    for (const [what, steps, all] of repairs) {
       for (const restart of [false, true]) {
         test(`${what}${restart ? ", restarted between ticks" : ""}: only a new failure is told`, async () => {
           const { hangar, dirs, ports, fail, posts, refs } = failing(["a"], "none");
@@ -1370,7 +1513,7 @@ describe("runs that fail for one cause", () => {
           await tick();
           fail(dir, at + 1000);
           await tick();
-          expect([posts().length, new Set(posts()).size, refs().length]).toEqual([2, 2, 2]);
+          expect([posts().length, new Set(posts()).size, refs().length]).toEqual([all, all, all]);
         });
       }
     }
@@ -1631,6 +1774,30 @@ describe("runs that fail for one cause", () => {
       expect(claimsOf(hangar).filter((c) => c.startsWith("state/"))).toHaveLength(most);
     }
   }, 30_000); // forty notices for each story, each with its own claims on disk
+
+  test("one of the causes told as one is told again when it was set aside and fails again", async () => {
+    const { dirs, ports, posts } = failing(["a"]);
+    const [dir] = dirs as [string];
+    const deployments = Array.from({ length: CAUSES_PER_HARNESS + 3 }, (_, n) =>
+      mintId("dep", { now: NOW - HOUR + n }),
+    );
+    const failFor = (deployment: string, at: number) =>
+      run(dir, { at, state: "failed", failureClass: "crewhaus_budget", deployment });
+    for (const [n, deployment] of deployments.entries()) failFor(deployment, NOW - HOUR + n);
+    const budget = underBudgetRule(ports);
+    const state = createTickState();
+    await runNotificationsTick(budget, state, NOW);
+    expect(posts()).toHaveLength(most);
+    // The one that failed first is among the rest.
+    const [oldest] = deployments as [string, ...string[]];
+    const item = itemsOf(dirs, NOW).find((i) => i.cause?.id === `deployment:${oldest}`);
+    if (item === undefined) throw new Error("no item for the cause");
+    const aside = { state: "resolved", event: "acknowledged", how: "acted" } as const;
+    await act(dir, item, { ...aside, at: iso(NOW + MIN), by: PRN.owner });
+    failFor(oldest, NOW + 2 * MIN);
+    for (const n of [3, 4]) await runNotificationsTick(budget, state, NOW + n * MIN);
+    expect([posts().length, new Set(posts()).size]).toEqual([most + 1, most + 1]);
+  }, 20_000); // over twenty notices, each with its own claims on disk
 
   test("what is told as one for many causes stands while the harness is not read", async () => {
     const { hangar, dirs, ports, posts, unreadable } = failing(["a"]);

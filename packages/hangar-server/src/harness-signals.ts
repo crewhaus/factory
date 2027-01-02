@@ -9,7 +9,9 @@
  * Each kind is asked for by itself. One whose files are there and cannot be read says so in
  * `unread`, and keeps neither the harness's other kinds nor another harness's from anyone:
  * nothing Home could not read says that a condition is over. What opens and does not parse
- * was not read either, and its reader says so. Reads only.
+ * was not read either, and its reader says so. What is known of a kind is told all the same
+ * when more of it could not be read: one such file keeps back no dream and no spending that
+ * was read. Reads only.
  */
 import { constants, accessSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
@@ -141,15 +143,8 @@ export function createHarnessSignals(
         "eval-gate-failed",
         () => [INDEX_FILENAME, BASELINES_FILENAME].some((name) => shut(dir, join(evals, name))),
       ],
-      [
-        "dream-overdue",
-        () =>
-          shut(dir, dreams, "folder") ||
-          shutBelow(join(dir, dreams), 2) ||
-          // Its own spec's state: a file where that folder should be is no stray one.
-          (SAFE_SEGMENT_RE.test(specName) && shut(dir, join(dreams, specName, "state.json"))),
-      ],
-      // Below that folder, whoever adds up a period says what it could not read.
+      // Below these two folders, whoever reads what is there says what it could not.
+      ["dream-overdue", () => shut(dir, dreams, "folder")],
       ["budget-80", () => shut(dir, controlPaths(dir).budgetDir, "folder")],
     ];
     for (const [kind, isShut] of away ? [] : files) {
@@ -167,7 +162,9 @@ export function createHarnessSignals(
         ["eval-gate-failed"],
         () => {
           const health = evalHealth(join(dir, evals), specName);
-          if (health.unreadable === true) throw new Error(health.note);
+          if (health.unreadable === true) {
+            throw new Error("its eval history was not read to its newest run");
+          }
           return evalHealthyFlag(health);
         },
         null,
@@ -178,7 +175,14 @@ export function createHarnessSignals(
         () => {
           const cadence = cadenceToMs(declaredCadences(yamlText).dream ?? null);
           const { states, unreadable } = readDreamStates(dir);
-          if (unreadable.length > 0) throw new Error("the state of a dream cannot be read");
+          if (
+            unreadable.length > 0 ||
+            shutBelow(join(dir, dreams), 2) ||
+            // Its own spec's state: a file where that folder should be is no stray one.
+            (SAFE_SEGMENT_RE.test(specName) && shut(dir, join(dreams, specName, "state.json")))
+          ) {
+            unknown(["dream-overdue"], "the state of a dream cannot be read");
+          }
           return states
             .map((row) => ({
               specName: row.specName,
@@ -208,7 +212,17 @@ export function createHarnessSignals(
                 })),
             [],
           ),
-      budgetUsedRatio: ask(["budget-80"], () => budgetUsedRatio(dir, yamlText, deps.now()), null),
+      budgetUsedRatio: ask(
+        ["budget-80"],
+        () => {
+          const used = budgetUsedRatio(dir, yamlText, deps.now());
+          if (used?.whole === false) {
+            unknown(["budget-80"], "its budget records were not read whole");
+          }
+          return used?.ratio ?? null;
+        },
+        null,
+      ),
       credentialProbeFailed: ask(
         ["credential-probe-failed"],
         () => view?.envRefs.some((r) => !r.set) === true,

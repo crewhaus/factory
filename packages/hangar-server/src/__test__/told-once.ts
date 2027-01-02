@@ -183,7 +183,10 @@ export async function toldOnce(): Promise<Row[]> {
       ["the spec", "a period that is none", (whole) => whole.replace("month", "fortnight")],
       ["the baselines", "cut in half", (whole) => cut(whole, "runId")],
       ["the baselines", "empty", () => ""],
-      ["the index", "cut in half", (whole) => cut(whole, "runId")],
+      ["the index", "cut in its first run", (whole) => cut(whole, "runId")],
+      ["the index", "cut in its last run", (whole) => whole.slice(0, -20)],
+      ["the index", "without its last brace", (whole) => whole.trimEnd().slice(0, -1)],
+      ["the index", "with a run half written", (whole) => `${whole}{"runId":"ru`],
       ["a dream's state", "cut in half", (whole) => cut(whole, "lastRunAt")],
       ["a dream's state", "empty", () => ""],
     ];

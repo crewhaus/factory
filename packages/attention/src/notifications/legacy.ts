@@ -56,17 +56,17 @@ export const CAUSE_LABELS: Readonly<Partial<Record<NotificationKind, string>>> =
 };
 
 /**
- * What a notice says of a harness whose run ledger or spec has stayed unreadable: its failed
- * runs cannot be told, or not by their cause, so this is. It is no rule kind of its own: it goes under the rules of
+ * What a notice says of a harness whose run ledger has stayed unreadable: its failed runs
+ * cannot be told, so this is. It is no rule kind of its own: it goes under the rules of
  * failed runs, and names no run and no cause.
  */
 export const RUNS_UNREADABLE = "runs-unreadable";
 export const RUNS_UNREADABLE_LABEL =
-  "its run records or its spec cannot be read, so failed runs there are not told";
+  "its run records cannot be read, so failed runs there are not told";
 
 /**
  * The kinds only a harness's spec can answer: which evals, which cadence, which budget, which
- * variables. A signal that names them all in `unread` is of a harness whose spec was not read.
+ * variables.
  */
 export const SPEC_KINDS: readonly NotificationKind[] = [
   "eval-gate-failed",
@@ -222,13 +222,16 @@ export type HarnessSignal = {
     readonly exitCode: number;
     readonly endedAt: string | null;
   }>;
-  /** Spend over the declared budget, or null when no budget is declared. */
+  /**
+   * Spend over the declared budget, or null when no budget is declared. With `budget-80` in
+   * `unread` it is at least this much.
+   */
   readonly budgetUsedRatio: number | null;
   /** True when a variable the spec names is not set. */
   readonly credentialProbeFailed: boolean;
   /**
-   * The kinds this harness could not be asked about this time: that none is named here does
-   * not say that such a condition is over.
+   * The kinds this harness could not be asked about this time, or not wholly: what is named
+   * here of such a kind holds, and what is not may hold too.
    */
   readonly unread?: readonly NotificationKind[];
 };

@@ -135,13 +135,19 @@ describe("evalHealth", () => {
     expect(health.unreadable).toBe(true);
   });
 
-  test("an index whose text holds no run was not read; one torn line beside a run is passed over", () => {
+  test("an index whose text holds no run was not read; a torn last line beside a run is passed over and told of", () => {
     const dir = evalsDirOf(harness());
     appendRunIndex(row("run_a", 0.5, NEXT), dir);
     const index = join(dir, "index.jsonl");
     const whole = readFileSync(index, "utf8");
-    writeFileSync(index, `${whole}{"runId":"ru`);
-    expect(evalHealth(dir, SPEC)).toEqual({ state: "not_measured", note: "no baseline pinned" });
+    const seen = { state: "not_measured", note: "no baseline pinned" } as const;
+    for (const cut of [`${whole}{"runId":"ru`, whole + whole.slice(0, -2), `${whole}[]\n\n`]) {
+      writeFileSync(index, cut);
+      expect(evalHealth(dir, SPEC)).toEqual({ ...seen, unreadable: true });
+    }
+    // One that a whole row follows hides no newest run.
+    writeFileSync(index, `{"runId":"ru\n${whole}`);
+    expect(evalHealth(dir, SPEC)).toEqual(seen);
     writeFileSync(index, whole.slice(0, whole.length / 2));
     expect(evalHealth(dir, SPEC)).toMatchObject({ state: "not_measured", unreadable: true });
     writeFileSync(index, "");

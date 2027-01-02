@@ -59,7 +59,7 @@ const KIND_LABELS = {
 /** What a held notice is, when no rule has a word for it: never the slug it is kept under. */
 const HELD_WORDS = {
   digest: "your daily summary",
-  "runs-unreadable": "a harness's run records or spec cannot be read",
+  "runs-unreadable": "a harness's run records cannot be read",
 };
 
 const SINKS = ["in-app", "os", "webhook"];

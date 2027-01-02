@@ -16,11 +16,13 @@
  *    rule kind, under its rule) and the daily `digest`. One notice per item per person: the
  *    strongest reason. Runs that fail for one cause are one `signal`, their group's
  *    (`failed-runs.ts`), and another one when another harness starts to fail for it; its
- *    assignee is told as often. While a harness's run ledger cannot be read to its end, or its
- *    spec cannot be read, what was told of its runs stands and what is new waits; when that lasts, its readers are told
- *    that alone. `assigned`, `escalated` and `urgent` always go, whatever a rule or a group
- *    mute says: in Home, to the person's own sinks, and to those of their `approval-parked`
- *    rule while it is on; a cause's assignee also hears of it where the rule of its kind goes.
+ *    assignee is told as often. While a harness's run ledger cannot be read to its end, what
+ *    was told of its runs stands and what is new waits; when that lasts, its readers are told
+ *    that alone. The same while its spec cannot be read, but no longer: some harnesses have
+ *    none, and their failures are then told by the cause they have without it. `assigned`,
+ *    `escalated` and `urgent` always go, whatever a rule or a group mute says: in Home, to the
+ *    person's own sinks, and to those of their `approval-parked` rule while it is on; a
+ *    cause's assignee also hears of it where the rule of its kind goes.
  * 3. A closed item, one put off, and one the person hid from themselves until a later time,
  *    are not told.
  * 4. Quiet hours (Home's window, and the person's own) hold this computer, email and Slack,
@@ -63,7 +65,6 @@ import {
   type NotificationKind,
   RUNS_UNREADABLE,
   RUNS_UNREADABLE_LABEL,
-  SPEC_KINDS,
   conditionOf,
   deriveEvents,
   inQuietHours,
@@ -158,11 +159,14 @@ export type Remembered = {
   readonly heldSummaries: ReadonlyMap<string, readonly HeldSummary[]>;
   /** Since when each harness's run ledger could not be read to its end, as this Home saw it. */
   readonly unreadSince?: ReadonlyMap<string, number>;
+  /** Since when no spec was found for what a harness's runs fail for, as this Home saw it. */
+  readonly specUnreadSince?: ReadonlyMap<string, number>;
 };
 
 /**
- * How long a harness's run ledger stays unreadable before its readers are told so: a file
- * that is away for a moment, or a ledger longer than one read, is read well before that.
+ * How long a harness's run ledger stays unreadable before its readers are told so, and how
+ * long its failed runs wait for a spec: a file that is away for a moment, or a ledger longer
+ * than one read, is read well before that.
  */
 export const RUNS_UNREAD_TOLD_MS = 10 * 60_000;
 
@@ -251,15 +255,24 @@ export type Plan = {
   readonly notices: readonly PlannedNotice[];
   readonly held: readonly HeldNotice[];
   readonly suppressed: readonly SuppressedNotice[];
-  /** Every condition that holds this tick, whoever is told of it, with its count if it has one. */
-  readonly conditions: readonly { readonly key: string; readonly count?: number }[];
+  /**
+   * Every condition that holds this tick, whoever is told of it, with its count if it has one.
+   * A count is `partial` when not all of it could be read: it is at least that.
+   */
+  readonly conditions: readonly {
+    readonly key: string;
+    readonly count?: number;
+    readonly partial?: true;
+  }[];
   /** The causes of failed runs that hold, each with the harnesses that fail for it now. */
   readonly causes: readonly OpenCause[];
   /**
-   * The harnesses whose run ledger was not read to its end, or whose spec was not read: what
-   * they fail for is as it was.
+   * The harnesses whose run ledger was not read to its end, or whose spec was not read just
+   * now: what they fail for is as it was.
    */
   readonly unread: readonly string[];
+  /** Those among them whose run ledger it was. */
+  readonly runsUnread: readonly string[];
   /** The remembered summaries of the people planned for that need not be remembered any more. */
   readonly overSummaries: readonly HeldSummary[];
 };
@@ -650,16 +663,16 @@ export function planNotices(input: PlanInput): Plan {
 
   // Only a harness whose run ledger was read to its end says what it fails for, or that it
   // recovered. For any other, what was told stays told, and what is new waits for a tick that
-  // reads it: a group of it may be about people. So it does for one whose spec was not read,
-  // which says what a failure is for. Its other ledgers have no part in that.
-  const specless = new Set(
-    input.signals
-      .filter((s) => SPEC_KINDS.every((kind) => s.unread?.includes(kind)))
-      .map((s) => s.harnessId),
-  );
+  // reads it: a group of it may be about people. Its other ledgers have no part in that.
+  const ledgerRead = input.attention.filter((a) => a.runsBehind !== true);
+  // So it does while the spec, which says what a failure is for, was not read for a moment. A
+  // harness that stays without one is told of by the causes it has so.
   const whole = new Set(
-    input.attention
-      .filter((a) => a.runsBehind !== true && !specless.has(a.harness))
+    ledgerRead
+      .filter(({ harness, specUnread }) => {
+        const since = input.remembered?.specUnreadSince?.get(harness) ?? now;
+        return specUnread !== true || now - since >= RUNS_UNREAD_TOLD_MS;
+      })
       .map((a) => a.harness),
   );
   const everyHarness = input.attention.map((a) => a.harness);
@@ -667,13 +680,14 @@ export function planNotices(input: PlanInput): Plan {
   const unasked = new Map(
     input.signals.flatMap((s) => (s.unread === undefined ? [] : [[s.harnessId, s.unread]])),
   );
-  const unread = new Set(
-    [
-      ...input.harnesses.map((h) => h.id),
-      ...everyHarness,
-      ...input.signals.map((s) => s.harnessId),
-    ].filter((h) => !whole.has(h)),
-  );
+  const named = [
+    ...input.harnesses.map((h) => h.id),
+    ...everyHarness,
+    ...input.signals.map((s) => s.harnessId),
+  ];
+  const unread = new Set(named.filter((h) => !whole.has(h)));
+  const runsRead = new Set(ledgerRead.map((a) => a.harness));
+  const runsUnread = new Set(named.filter((h) => !runsRead.has(h)));
 
   // A run some group holds is told with the group, or not at all. One that ended just now may
   // still find its group, and so may one of a harness that was not read: a later tick decides.
@@ -798,7 +812,7 @@ export function planNotices(input: PlanInput): Plan {
       const of = { harnesses: [harness], groups: groupsOf([harness]), slug: slugOf([harness]) };
       return [{ ...candidate, ...state, ...of, key, kind, rule: kind }];
     };
-  /** The one notice that a harness's run records or spec cannot be read, of nothing they hold. */
+  /** The one notice that a harness's run records cannot be read, of nothing they hold. */
   const unreadableCandidates =
     (harness: string) =>
     (kind: NotificationKind): Candidate[] => [
@@ -813,12 +827,12 @@ export function planNotices(input: PlanInput): Plan {
         rule: kind,
       },
     ];
-  /** The harnesses whose run records or spec have stayed unreadable. */
+  /** The harnesses whose run records have stayed unreadable. */
   const unreadable = input.harnesses
     .map((h) => h.id)
     .filter((h) => {
       const since = input.remembered?.unreadSince?.get(h);
-      return unread.has(h) && since !== undefined && now - since >= RUNS_UNREAD_TOLD_MS;
+      return runsUnread.has(h) && since !== undefined && now - since >= RUNS_UNREAD_TOLD_MS;
     });
 
   /**
@@ -941,9 +955,12 @@ export function planNotices(input: PlanInput): Plan {
 
   const overSummaries: HeldSummary[] = [];
   const conditions: Array<Plan["conditions"][number]> = [
-    ...events.flatMap(({ stateKey, count }) =>
-      stateKey === undefined ? [] : [{ key: stateKey, ...(count !== undefined ? { count } : {}) }],
-    ),
+    ...events.flatMap(({ stateKey, count, kind, harnessId }) => {
+      if (stateKey === undefined) return [];
+      const partial = unasked.get(harnessId)?.includes(kind) === true;
+      const counted = count !== undefined ? { count } : {};
+      return [{ key: stateKey, ...counted, ...(partial ? { partial: true as const } : {}) }];
+    }),
     ...[...causes.keys()].map((key) => ({ key })),
     ...unreadable.map((harness) => ({ key: unreadableKeyOf(harness) })),
   ];
@@ -955,7 +972,7 @@ export function planNotices(input: PlanInput): Plan {
     const { what, harness } = condition;
     const stands =
       what === RUNS_UNREADABLE
-        ? unread.has(harness)
+        ? runsUnread.has(harness)
         : unasked.get(harness)?.some((kind) => kind === what) === true;
     if (stands) conditions.push({ key });
   }
@@ -1165,6 +1182,7 @@ export function planNotices(input: PlanInput): Plan {
     conditions,
     causes: [...causes.values()],
     unread: [...unread],
+    runsUnread: [...runsUnread],
     overSummaries,
   };
 }
@@ -1178,7 +1196,7 @@ function setAsideBefore(runs: CauseRuns, overlay: ItemOverlay | undefined): numb
 
 /** The condition that a harness fails for more causes than it is told of one by one. */
 const moreKeyOf = (harness: string): string => `more-causes:${harness}`;
-/** The condition that a harness's run ledger or spec has stayed unreadable. */
+/** The condition that a harness's run ledger has stayed unreadable. */
 const unreadableKeyOf = (harness: string): string => `${RUNS_UNREADABLE}:${harness}`;
 
 /**

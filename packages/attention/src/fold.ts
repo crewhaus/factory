@@ -162,13 +162,11 @@ export function harnessAttention(
   items.push(...producedItems(options.facts, ctx));
 
   const failing = Object.values(model.runs).some((row) => row.state === "failed");
-  const groups = failing
-    ? runGroups(model, {
-        harness: ctx.harness,
-        credential: credentialFactsOf(ctx.dir, ctx.harness, options.facts),
-        signatures: signaturesOf(model),
-      })
-    : [];
+  const credential = failing ? credentialFactsOf(ctx.dir, ctx.harness, options.facts) : undefined;
+  const groups =
+    credential !== undefined
+      ? runGroups(model, { harness: ctx.harness, credential, signatures: signaturesOf(model) })
+      : [];
   const truncated =
     model.runsTruncated === true ||
     model.approvals.truncated === true ||
@@ -187,6 +185,7 @@ export function harnessAttention(
     decisions,
     freshness: ctx.freshness,
     ...((ctx.runsBehind ?? ctx.freshness.stale === true) ? { runsBehind: true as const } : {}),
+    ...(credential?.specUnread === true ? { specUnread: true as const } : {}),
     overlays: model.overlays,
     ...(ctx.viewer !== undefined ? { viewer: ctx.viewer } : {}),
   };

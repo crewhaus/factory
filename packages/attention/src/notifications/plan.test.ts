@@ -1113,7 +1113,7 @@ describe("failed runs that share a cause", () => {
       expect(rows(p, "home")).toEqual([row("webhook")]);
       expect(rows(p, PRN.viewer)).toEqual([]);
       expect(p.notices[0]?.label).toBe(
-        "harness-a: its run records or its spec cannot be read, so failed runs there are not told",
+        "harness-a: its run records cannot be read, so failed runs there are not told",
       );
       expect(JSON.stringify(p)).not.toContain(exits[0]?.runId as string);
     }

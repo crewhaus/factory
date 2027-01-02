@@ -10,6 +10,7 @@ import {
   modelCredentialItems,
   providerCredentialsSatisfied,
   providerEnvStubs,
+  readSpecModel,
   selectedProvider,
 } from "./credentials";
 
@@ -40,6 +41,23 @@ describe("extractSpecModel", () => {
   test("returns undefined for an unparseable spec (must not crash)", () => {
     expect(extractSpecModel("name: t\ntarget: cli\n")).toBeUndefined();
     expect(extractSpecModel(":::not yaml at all")).toBeUndefined();
+  });
+});
+
+describe("readSpecModel", () => {
+  test("tells a spec that names no model from a text that is no spec", () => {
+    const yaml = yamlFor("openai/gpt-4o-mini");
+    expect(readSpecModel(yaml)).toEqual({ parsed: true, model: "openai/gpt-4o-mini" });
+    // One whose model the compiler is to choose.
+    expect(readSpecModel(yamlFor("cheapest"))).toEqual({ parsed: true });
+    for (const text of [
+      "",
+      "# back in a minute\n",
+      ":::not yaml at all",
+      "name: t\ntarget: cli\n",
+    ]) {
+      expect([text, readSpecModel(text)]).toEqual([text, { parsed: false }]);
+    }
   });
 });
 
