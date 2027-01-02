@@ -1914,6 +1914,13 @@ dialog.modal::backdrop {
   margin-top: 4px;
 }
 /* What a harness sent and its commands wrap inside the card: the page reflows at 320 px. */
+/* The whole value a suggestion would write: it wraps, so no end of a line is out of sight. */
+.proposal-value {
+  margin: 0;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .attention-body pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

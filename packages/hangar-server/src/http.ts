@@ -9,13 +9,15 @@
  * this server's typed-degradation posture.
  */
 
+import { type TextScrubber, homeAnswer } from "./mask";
+
 /** A refusal with a status. Thrown by handlers, caught by the dispatcher. */
 export class HttpError extends Error {
   readonly status: number;
   /**
-   * Fields answered beside `error` (a 412's `current`, a 409's `needs`). The
-   * dispatcher masks them like any answer; no field may be named so that the
-   * credential masker redacts it.
+   * Fields answered beside `error` (a 412's `current`, a 409's `needs`). They are
+   * masked like any answer, as the message is ({@link refusalAnswer}); no field may
+   * be named so that the credential masker redacts it.
    */
   readonly body: Readonly<Record<string, unknown>> | undefined;
   constructor(status: number, message: string, body?: Readonly<Record<string, unknown>>) {
@@ -40,8 +42,22 @@ export function json(data: unknown, status = 200, headers: Record<string, string
   });
 }
 
-/** The error envelope. 401 carries the challenge header. */
+/** What a 401 says beside its body: how to sign in. */
+const challenge = (status: number): Record<string, string> =>
+  status === 401 ? { "www-authenticate": "Bearer" } : {};
+
+/** The error envelope, for words of this server's own. 401 carries the challenge header. */
 export function errResponse(status: number, message: string): Response {
-  const headers: Record<string, string> = status === 401 ? { "www-authenticate": "Bearer" } : {};
-  return json({ error: message }, status, headers);
+  return json({ error: message }, status, challenge(status));
+}
+
+/**
+ * A handler's refusal as it is sent: its message and the fields beside it, masked like any
+ * answer ({@link homeAnswer}), since either may quote a file. 401 carries the challenge header.
+ *
+ * First consumers: the dispatcher's exits, and the receipted writes.
+ */
+export function refusalAnswer(err: HttpError, scrub: TextScrubber): Response {
+  const said = { error: err.message, ...(err.body ?? {}) };
+  return json(homeAnswer(said, scrub), err.status, challenge(err.status));
 }

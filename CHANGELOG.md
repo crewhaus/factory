@@ -1689,6 +1689,41 @@ these on: they reach every harness that uses what each one names.
   whatever the environment says**, and prints nothing of what it sends. For a
   proxy with its own certificate, export `NODE_EXTRA_CA_CERTS`.
 
+- **Applying advice from Home writes the change you previewed.** The preview
+  answers `proposalRev` beside the spec's `rev`, and a confirm sends both back:
+  `proposalRev` as it is, `rev` as `expectedRev`. When the suggestion has changed
+  since the preview, Home answers 412 and writes nothing; preview it again. A
+  confirm without `proposalRev` answers 428. The preview shows the whole change,
+  and one that Home does not show word for word is refused.
+
+- **Files that hold what a harness learned are regular files inside it.** The
+  commands that keep them refuse a link or a special file in their place, and a
+  folder on the way that leads out of the harness: the file is left as it is and
+  named, and the command exits 1. Put a regular file there, or name a file
+  elsewhere with `-o` where the command takes it. A link to a folder inside the
+  harness is followed. These do:
+  - `crewhaus lessons update` and `crewhaus lessons retire`;
+  - `crewhaus faq distill`, `crewhaus fewshot harvest` and `show`, and
+    `crewhaus optimize --few-shot`;
+  - `crewhaus dataset mine`, `crewhaus advise`, `crewhaus route propose`,
+    `crewhaus egress review --propose`, `crewhaus pii tune --write` and
+    `crewhaus security corpus`;
+  - `crewhaus upgrade --hoist-models` and `crewhaus migrate memories`, which read
+    logs of up to 64 MiB. `migrate memories` still does the other stores;
+  - `crewhaus eval leaderboard --export-priors`, `crewhaus watchme report` and
+    `synthesize`, and `crewhaus doctor --philosophy-alignment` with `--json` or
+    `--accept-baseline`;
+  - `crewhaus mcp doctor` and the intake pause of an `slo:` block, which say so
+    and go on.
+
+- **Standing rules are the owner's, also on a harness with no list of who may
+  approve.** Home's access records say who the owner is. A member allows a call
+  once and asks the owner for the rule. That covers `crewhaus approvals grant`
+  with `--always` or `--pattern`, `crewhaus approvals revoke`, `crewhaus
+  permissions suggest --apply`, and standing rules, delegations and "from now on"
+  in Home. With no owner on record, as on a computer where no Home is set up,
+  nothing changes. Access records that can't be read give nobody the owner's part.
+
 ## [0.8.3] - 2026-11-15
 
 A Cloudflare Worker built with `crewhaus compile --emit-as cf-worker` answers

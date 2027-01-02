@@ -2026,6 +2026,40 @@ describe("UI route contract", () => {
     }
   }, 20_000); // boots a Home
 
+  test("a preview of an advice apply answers the diff and the two revisions the view sends back", async () => {
+    const t = bootTestServer({ now: () => NOW });
+    try {
+      const dir = makeFixtureHarness(join(t.harnessesRoot, "advised"));
+      writeFileSync(
+        join(dir, "crewhaus.yaml"),
+        "name: advised\ntarget: cli\nagent:\n  model: m\n  instructions: hi\n",
+      );
+      mkdirSync(join(dir, ".crewhaus", "advice"), { recursive: true });
+      const patch = { target: "cli", path: ["agent", "instructions"], op: "replace", value: "hey" };
+      writeFileSync(
+        join(dir, ".crewhaus", "advice", "suggestions.json"),
+        JSON.stringify({ suggestions: [{ findingId: "adv_1", summary: "greet", patch }] }),
+      );
+      const reg = await t.api("/api/harnesses", { method: "POST", body: JSON.stringify({ dir }) });
+      const id = (reg.body["entry"] as { id: string }).id;
+      const { status, body } = await t.api(`/api/h/${id}/feedback/advice/adv_1/apply`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(status).toBe(200);
+      for (const [field, type] of [
+        ["rev", "string"],
+        ["proposalRev", "string"],
+        ["diff", "array"],
+      ] as const) {
+        expect({ field, ok: typeOk(type, body[field]) }).toEqual({ field, ok: true });
+      }
+      expect((body["diff"] as unknown[]).length).toBe(1);
+    } finally {
+      await t.stop();
+    }
+  }, 20_000); // boots a Home
+
   test("every route in the console's map answers with what its view reads (and writes take effect)", async () => {
     const ROUTES = await loadRoutes();
     // The plugin fixture lives beside the workspace the server creates, so

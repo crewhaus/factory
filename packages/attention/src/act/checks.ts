@@ -72,20 +72,34 @@ const CLASS_WORD: Readonly<Record<DecisionClass, string>> = {
 
 /**
  * Why the actor does not reach a class here, or `undefined`. Who may decide is read through
- * the head's own reader (`deps.approvers`), else from the harness's file, read now.
+ * the head's own reader (`deps.approvers`), else from the harness's file, read now. On a
+ * harness with no list the decision service judges by what is decided, and so does this: a
+ * tool request is any person's to answer, and the owner's class is the owner's by Home's own
+ * records (`mayManageRules`) for everything else, a standing rule or a request for one among
+ * it. A choice that makes a rule from a tool request is asked where it is planned.
  */
 export function classProblem(
-  request: Pick<ActRequest, "dir" | "actor">,
+  request: Pick<ActRequest, "dir" | "actor"> & Partial<Pick<ActRequest, "item">>,
   needs: DecisionClass,
   deps: Pick<ActDeps, "decisions" | "now" | "approvers">,
 ): ActRefusal | undefined {
   const who = deps.decisions.principalOf(request.actor, request.dir);
   const read = (deps.approvers ?? createApproverReader())(request.dir);
   if (read.state === "absent") {
-    // A single owner's harness: every person decides everything, and no service does.
-    return who.service === true && needs !== "operator"
-      ? refuse("forbidden", "class", `This needs ${CLASS_WORD[needs]}, a person.`)
-      : undefined;
+    if (who.service === true && needs !== "operator") {
+      return refuse("forbidden", "class", `This needs ${CLASS_WORD[needs]}, a person.`);
+    }
+    const isToolRequest = request.item?.source.kind === "approval";
+    if (
+      needs !== "owner" ||
+      isToolRequest ||
+      deps.decisions.mayManageRules(request.dir, request.actor)
+    ) {
+      return undefined;
+    }
+    return refuse("forbidden", "class", `This needs ${CLASS_WORD[needs]}.`, {
+      current: { requiredClass: needs },
+    });
   }
   if (read.state === "unreadable") {
     return refuse(

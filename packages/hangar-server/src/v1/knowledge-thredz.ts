@@ -30,7 +30,7 @@ import {
 import { ensureDigestKey } from "@crewhaus/control-records";
 import { INDEX_PENDING, articlePlace } from "@crewhaus/knowledge-index";
 import { createWikiStore } from "@crewhaus/wiki-store";
-import { countMaskMarks, versionedAnswer } from "../mask";
+import { countMaskMarks, homeAnswer } from "../mask";
 import { wikiAuthorityOf } from "../store-layout";
 import {
   DELETED_AT_FIELD,
@@ -513,7 +513,7 @@ const save: V1Handler = async (ctx) => {
       const { title, body, tags } = article;
       const scrub = ctx.deps.harnessScrub(at.dir);
       const given = { title, body, tags: [...tags] };
-      if (canonicalJson(versionedAnswer(given, scrub)) !== canonicalJson(given)) {
+      if (canonicalJson(homeAnswer(given, scrub)) !== canonicalJson(given)) {
         throw refusal(
           409,
           "conflict",

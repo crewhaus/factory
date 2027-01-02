@@ -56,6 +56,7 @@ import {
   acknowledgeItem,
   addMessage,
   assignItem,
+  classReached,
   deferItem,
   dismissItem,
   listMessages,
@@ -276,6 +277,58 @@ describe("resolve settles each source through its own writer, and is recorded on
     // The call is allowed once, and the owner has a request.
     const request = one(f.items(), "standing-rule-proposal");
     expect(request.requiredClass).toBe("owner");
+  });
+
+  test("with no list of who may approve, from now on is the Home's owner's", async () => {
+    const f = fixture("no-list");
+    await park(f.dir, { tool: "Bash", input: { command: "git status" } });
+    // The records are another harness's: this one has no list of its own.
+    const m = await withMembers(f.hangarRoot, {
+      id: "hrn_fedcba9876543210",
+      dir: harnessDir(join(f.hangarRoot, ".."), "listed"),
+    });
+    const item = one(f.items(), "permission");
+    // What an inbox offers goes by the class a person reaches: the same answer as the act's.
+    const reached = (principal: string) =>
+      classReached({ dir: f.dir, actor: member(principal) }, f.deps);
+    expect([reached(m.owner), reached(m.maintainer)]).toEqual(["owner", "maintainer"]);
+    const ask = (choice: string, principal: string) =>
+      resolveItem({ dir: f.dir, item, actor: member(principal), via: "home", choice }, f.deps);
+    expect(reasonOf(await ask("grant-always", m.maintainer))).toBe("forbidden/class");
+    expect(reasonOf(await ask("grant-propose", m.owner))).toBe("conflict/owner");
+    expect((await ask("grant-propose", m.maintainer)).ok).toBe(true);
+    const request = one(f.items(), "standing-rule-proposal");
+    const answer = (principal: string) =>
+      resolveItem(
+        { dir: f.dir, item: request, actor: member(principal), via: "home", choice: "deny" },
+        f.deps,
+      );
+    expect(reasonOf(await answer(m.maintainer))).toBe("forbidden/class");
+    expect((await answer(m.owner)).ok).toBe(true);
+  });
+
+  test("with no list, a tool request at the owner's class is answered by the one who may answer it", async () => {
+    const f = fixture("no-list-owner-class");
+    const m = await withMembers(f.hangarRoot, {
+      id: "hrn_fedcba9876543210",
+      dir: harnessDir(join(f.hangarRoot, ".."), "listed"),
+    });
+    const asked = { tool: "Write", requiredClass: "owner" } as const;
+    await park(f.dir, { ...asked, input: { file_path: "crewhaus.yaml" } });
+    const item = one(f.items(), "permission");
+    expect(item.requiredClass).toBe("owner");
+    const act = { dir: f.dir, item, actor: member(m.maintainer), via: "home" } as const;
+    // From now on is the owner's. Once, a member allows it or asks the owner to, as
+    // `crewhaus approvals grant` lets them: both ask the decision service.
+    expect(reasonOf(await resolveItem({ ...act, choice: "grant-always" }, f.deps))).toBe(
+      "forbidden/class",
+    );
+    expect((await resolveItem({ ...act, choice: "grant" }, f.deps)).ok).toBe(true);
+    await park(f.dir, { ...asked, input: { file_path: "crewhaus.yaml", content: "b" } });
+    const later = one(f.items(), "permission");
+    const bot: DecisionActor = { kind: "principal", principal: mintId("prn"), service: true };
+    const service = { ...act, item: later, actor: bot, choice: "grant" } as const;
+    expect(reasonOf(await resolveItem(service, f.deps))).toBe("forbidden/class");
   });
 
   test("a `dec_` request, refused by the owner; a member who is not the owner decides nothing", async () => {

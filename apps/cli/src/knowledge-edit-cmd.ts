@@ -23,7 +23,7 @@
  * No actor is stamped yet: the CLI records `author: {kind: "operator", via: "cli"}`.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ClearScope,
@@ -50,6 +50,7 @@ import {
 import { SESSION_ID_RE } from "@crewhaus/session-store";
 import { appendContained, ensureDirContained } from "@crewhaus/tool-safety/fs";
 import { WikiStoreError, WikiVersionConflictError, createWikiStore } from "@crewhaus/wiki-store";
+import { type HarnessFile, harnessFile, readHarnessFile, writeHarnessFile } from "./harness-file";
 import { type Lesson, parseLessonsMd, renderLessonsMd } from "./lessons";
 import { MEMORIES_SUBDIR, resolveMemorySpec } from "./memory-cli";
 import { WIKI_SUBDIR, listWikiSpecs, resolveWikiSpec } from "./wiki-cli";
@@ -580,6 +581,8 @@ export async function runStateRestoreTrash(
 
 /** Where retired lessons and lesson provenance are kept. */
 export const LESSONS_RECORD_DIR = join(".crewhaus", "lessons");
+/** The file the lessons are in, at the top of the harness. */
+export const LESSONS_MD = "LESSONS.md";
 const RETIRED_FILE = "retired.jsonl";
 const PROVENANCE_FILE = "provenance.jsonl";
 const LESSON_ID_RE = /^l[0-9a-f]{16}$/;
@@ -589,12 +592,14 @@ export function lessonId(lesson: Pick<Lesson, "key">): string {
   return `l${createHash("sha256").update(lesson.key).digest("hex").slice(0, 16)}`;
 }
 
-/** The ids `crewhaus lessons retire` has retired. A malformed line is skipped. */
+/**
+ * The ids `crewhaus lessons retire` has retired. A malformed line is skipped; a list that
+ * is there and cannot be read is refused, or a retired lesson would come back.
+ */
 export function readRetiredLessons(cwd: string): Set<string> {
-  const path = join(cwd, LESSONS_RECORD_DIR, RETIRED_FILE);
   const out = new Set<string>();
-  if (!existsSync(path)) return out;
-  for (const line of readFileSync(path, "utf-8").split("\n")) {
+  const text = lessonsFileText(harnessFile(cwd, join(LESSONS_RECORD_DIR, RETIRED_FILE)));
+  for (const line of (text ?? "").split("\n")) {
     try {
       const rec = JSON.parse(line) as { lesson?: unknown };
       if (typeof rec.lesson === "string" && LESSON_ID_RE.test(rec.lesson)) out.add(rec.lesson);
@@ -603,6 +608,14 @@ export function readRetiredLessons(cwd: string): Set<string> {
     }
   }
   return out;
+}
+
+/** The whole text of a file the lessons are kept in, or `undefined` when there is none. */
+export function lessonsFileText(at: HarnessFile): string | undefined {
+  const read = readHarnessFile(at);
+  if (read === "absent") return undefined;
+  if ("refused" in read) throw new KnowledgeEditError(`lessons: ${read.refused}`);
+  return read.text;
 }
 
 /** Append record lines under `.crewhaus/lessons/`, never through a link planted there. */
@@ -665,9 +678,9 @@ export async function runLessonsRetire(
       `lessons retire: "${id}" is not a lesson id (l and 16 hex digits)`,
     );
   }
-  const file = str(args, "out") ?? join(io.cwd, "LESSONS.md");
-  const raw = existsSync(file) ? readFileSync(file, "utf-8") : "";
-  const { preamble, lessons } = parseLessonsMd(raw);
+  const at = harnessFile(io.cwd, LESSONS_MD, str(args, "out"));
+  const file = at.shown;
+  const { preamble, lessons } = parseLessonsMd(lessonsFileText(at) ?? "");
   const target = lessons.find((l) => lessonId(l) === id);
   if (target === undefined) {
     const known = lessons.map((l) => `  ${lessonId(l)}  ${oneLine(l.text, 72)}`);
@@ -675,14 +688,16 @@ export async function runLessonsRetire(
       `lessons retire: no lesson ${id} in ${file}${known.length > 0 ? `; its lessons are:\n${known.join("\n")}` : ""}`,
     );
   }
-  writeFileSync(
-    file,
+  // Asked before the lesson goes: where the list of retired ones is not read, it stays.
+  readRetiredLessons(io.cwd);
+  const refused = writeHarnessFile(
+    at,
     renderLessonsMd(
       lessons.filter((l) => l !== target),
       preamble,
     ),
-    { mode: 0o600 },
   );
+  if (refused !== undefined) throw new KnowledgeEditError(`lessons retire: ${refused}`);
   const reason = str(args, "reason")?.trim();
   appendRecord(io.cwd, RETIRED_FILE, [
     {

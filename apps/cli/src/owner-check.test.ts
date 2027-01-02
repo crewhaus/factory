@@ -11,7 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LocalIdentity } from "@crewhaus/access-control";
-import type { ApproverRead } from "@crewhaus/control-records";
+import { mintId } from "@crewhaus/control-contract";
+import {
+  type ApproverRead,
+  type HeldLease,
+  acquireMutatingLease,
+  controlPaths,
+} from "@crewhaus/control-records";
 import type { ControlService } from "@crewhaus/control-service";
 import { BASELINES_FILENAME, type RunIndexEntry, pinRun } from "@crewhaus/eval-report";
 import { RESERVED_ENV_NAMES, homeSpawnEnv } from "@crewhaus/harness-supervisor/job-kinds";
@@ -27,14 +33,17 @@ import {
   removeGovernedDirs,
 } from "./__test__/governed";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
+import { directControl } from "./daemon-cmd";
 import { LEASE_REF_ENV } from "./mutating-lease";
 import {
   NOT_THE_HOME_OWNER,
   NOT_THE_OWNER,
+  NOT_THE_SPEC_OWNER,
   UNNAMED_HOME,
   homeOwnerCheck,
   notAPerson,
   ownerCheck,
+  specOwnerCheck,
 } from "./owner-check";
 import { SERVER_ENV, envServerOf, writeMarkerRefusal } from "./remote-homes";
 
@@ -213,6 +222,109 @@ describe("ownerCheck", () => {
         "this command was run by Home for someone it did not decide is the owner; the owner makes this change",
     });
     expect(counted.uses).toBe(0);
+  });
+});
+
+describe("a job of Home's that carries the owner's part", () => {
+  const CMD = mintId("cmd");
+  /** The environment of such a job, under the lease `ref` names. */
+  const told = (hangarRoot: string, ref: string): Record<string, string> => ({
+    CREWHAUS_HANGAR_ROOT: hangarRoot,
+    CREWHAUS_HOME_JOB: "1",
+    CREWHAUS_HOME_JOB_OWNER: "1",
+    CREWHAUS_HOME_JOB_COMMAND: CMD,
+    [LEASE_REF_ENV]: ref,
+  });
+  const lease = async (
+    dir: string,
+    who: Partial<Parameters<typeof acquireMutatingLease>[1]> = {},
+  ): Promise<HeldLease> => {
+    const held = await acquireMutatingLease(dir, {
+      head: "server",
+      kind: "judge calibrate",
+      cmd: CMD,
+      owner: true,
+      ...who,
+    });
+    if (!held.ok) throw new Error("the lease is held");
+    return held;
+  };
+  const both = (
+    dir: string,
+    env: Record<string, string>,
+    control = countingControl(),
+    job: { readonly jobKind?: string } = { jobKind: "judge calibrate" },
+  ) => [
+    ownerCheck(dir, undefined, env, { identity: STRANGER, control: control.control, ...job }),
+    specOwnerCheck(dir, { env, identity: STRANGER, control: control.control, ...job }),
+  ];
+
+  test("is the owner's on that harness, whoever it runs as, and no list or user is asked", async () => {
+    const h = await governed();
+    const held = await lease(h.harness);
+    const counted = countingControl();
+    const env = told(h.hangarRoot, held.lease.leaseRef);
+    expect(both(h.harness, env, counted)).toEqual([{ ok: true }, { ok: true }]);
+    expect(counted.uses).toBe(0);
+    held.release();
+    // The lease is asked at each call.
+    expect(both(h.harness, env, { control: directControl({ env }), uses: 0 })).toEqual([
+      { ok: false, reason: NOT_THE_OWNER },
+      { ok: false, reason: NOT_THE_SPEC_OWNER },
+    ]);
+  });
+
+  test("anything less gives nothing: the harness's own list decides, or the command is refused", async () => {
+    const other = mintId("cmd");
+    for (const [what, who, change, ok] of [
+      ["no owner's part on the lease", { owner: undefined }, {}, "list"],
+      ["a lease for another receipt", { cmd: other }, {}, "list"],
+      ["a lease with no receipt", { cmd: undefined }, { CREWHAUS_HOME_JOB_COMMAND: "" }, "list"],
+      ["a lease for another kind of job", { kind: "pii tune" }, {}, "list"],
+      ["a lease a terminal took", { head: "cli" }, {}, "list"],
+      ["another lease's ref", {}, { [LEASE_REF_ENV]: "x" }, "list"],
+      ["no owner's part told", {}, { CREWHAUS_HOME_JOB_OWNER: "" }, "refused"],
+      ["an agent's tool", {}, { [AGENT_TOOL_ENV]: "Bash" }, "refused"],
+      ["no job", {}, { CREWHAUS_HOME_JOB: "" }, "list"],
+    ] as const) {
+      const h = await governed();
+      const held = await lease(h.harness, who as never);
+      const env = { ...told(h.hangarRoot, held.lease.leaseRef), ...change };
+      const answers = both(h.harness, env, { control: directControl({ env }), uses: 0 });
+      expect([what, answers.map((a) => a.ok)]).toEqual([what, [false, false]]);
+      const asList = answers[0]?.ok === false && answers[0].reason === NOT_THE_OWNER;
+      expect([what, asList ? "list" : "refused"]).toEqual([what, ok]);
+      held.release();
+    }
+  }, 30_000);
+
+  test("a command that names no kind of job is judged by the list, under that lease too", async () => {
+    const h = await governed();
+    const held = await lease(h.harness);
+    const env = told(h.hangarRoot, held.lease.leaseRef);
+    expect(both(h.harness, env, { control: directControl({ env }), uses: 0 }, {})).toEqual([
+      { ok: false, reason: NOT_THE_OWNER },
+      { ok: false, reason: NOT_THE_SPEC_OWNER },
+    ]);
+    held.release();
+  });
+
+  test("so do another harness's lease and a holder that is gone", async () => {
+    const h = await governed();
+    const other = governedTmp("crewhaus-owner-check-harness-");
+    const held = await lease(other);
+    const env = told(h.hangarRoot, held.lease.leaseRef);
+    const control = { control: directControl({ env }), uses: 0 };
+    expect(both(h.harness, env, control).map((a) => a.ok)).toEqual([false, false]);
+    held.release();
+
+    const gone = await lease(h.harness);
+    const file = join(h.harness, controlPaths(h.harness).mutatingLeaseFile);
+    const child = Bun.spawn(["true"]);
+    await child.exited;
+    writeFileSync(file, `${JSON.stringify({ ...gone.lease, pid: child.pid })}\n`);
+    const late = told(h.hangarRoot, gone.lease.leaseRef);
+    expect(both(h.harness, late, control).map((a) => a.ok)).toEqual([false, false]);
   });
 });
 
