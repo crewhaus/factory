@@ -215,7 +215,7 @@ import { foldHarnessCosts } from "./costs";
 import { SHELL_HEADERS } from "./csp";
 import { deploymentsView } from "./deployments";
 import { mergedSpawnEnv } from "./env-file";
-import { readEvalIndex } from "./eval-files";
+import { readRunEntries } from "./eval-files";
 import { evalJobOptions, launchOffers } from "./eval-inputs";
 import {
   type EvalHealth,
@@ -223,6 +223,7 @@ import {
   evalHealthyFlag,
   evalRunView,
   evalSampleView,
+  evalsAnswerOf,
   evalsView,
   isRunId,
 } from "./evals";
@@ -1350,7 +1351,7 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
     },
     readEvalIndex: (evalsDir) => {
       try {
-        return readEvalIndex(evalsDir);
+        return readRunEntries(evalsDir);
       } catch {
         return [];
       }
@@ -1984,7 +1985,9 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       nextRestartAtMs: snapshot.nextRestartAtMs ?? null,
       lastExit: snapshot.lastExit ?? null,
       forensics:
-        snapshot.forensics === undefined ? null : forensicsShown(snapshot.forensics, marks),
+        snapshot.forensics === undefined
+          ? null
+          : forensicsShown(snapshot.forensics, marks, access?.canReadContent(entry.id) === true),
       runfile,
       control: {
         port: controlPort,
@@ -3009,14 +3012,16 @@ export function startHangarServer(opts: HangarServerOptions = {}): HangarServer 
       return jsonMasked({ id: sess, evicted: true, summary });
     }
     if (head === "evals" && tail.length === 0) {
-      return jsonMasked(evalsView(liveDirOr404(entry)));
+      return jsonMasked(evalsAnswerOf(evalsView(liveDirOr404(entry))));
     }
     if (head === "evals" && tail.length >= 1 && tail.length <= 2) {
       const runId = tail[0] as string;
       if (!isRunId(runId)) throw new HttpError(400, "invalid run id");
       const dir = liveDirOr404(entry);
       if (tail.length === 1) {
-        const view = evalRunView(dir, runId);
+        const view = evalRunView(dir, runId, {
+          content: requestAllows("h.read.content", entry.id),
+        });
         if (view === undefined) throw new HttpError(404, "no such eval run");
         // maskDeep: eval artifacts embed agent transcripts — mask token
         // shapes before serializing (defense in depth).

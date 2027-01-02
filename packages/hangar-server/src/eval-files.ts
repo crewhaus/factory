@@ -18,6 +18,7 @@ import {
 } from "@crewhaus/eval-report";
 import { READ_FLAGS, readTextCapped, readTextTail } from "./jsonl";
 import { resolveContained } from "./safety";
+import { runEntryOf } from "./v1/quality-fields";
 
 /** The most of an eval index a read folds (its newest lines). */
 export const EVAL_INDEX_TAIL_BYTES = 32 * 1024 * 1024;
@@ -59,17 +60,26 @@ function readEvalFile(
 }
 
 /**
- * The index's rows, newest lines kept when it is larger than a read takes. `[]` when
- * there is no index; one that cannot be read throws {@link ReportError}.
+ * The index's rows as they are written, newest lines kept when it is larger than a read
+ * takes. `[]` when there is no index; one that cannot be read throws {@link ReportError}.
+ * For a write that decides by them; a read answers from {@link readRunEntries}.
  */
 export function readEvalIndex(evalsDir: string): RunIndexEntry[] {
   const read = readEvalFile(evalsDir, INDEX_FILENAME, EVAL_INDEX_TAIL_BYTES, "tail");
   return read === undefined ? [] : parseRunIndex(read.text);
 }
 
-/** {@link readEvalIndex} with each run's newest row only. */
+/** The index's rows that are runs, each field checked ({@link runEntryOf}): what a read draws on. */
+export function readRunEntries(evalsDir: string): RunIndexEntry[] {
+  return readEvalIndex(evalsDir).flatMap((line) => runEntryOf(line) ?? []);
+}
+
+/**
+ * {@link readRunEntries} with each run's newest row only. A line that is no run is skipped
+ * before the others are collapsed, so a run's last good line stands for it in every read.
+ */
 export function readEvalIndexLatest(evalsDir: string): RunIndexEntry[] {
-  return latestRunIndexEntries(readEvalIndex(evalsDir));
+  return latestRunIndexEntries(readRunEntries(evalsDir));
 }
 
 /**

@@ -26,10 +26,11 @@ import { extractFeedbackRecords, mergeFeedback } from "@crewhaus/feedback-distil
 import { type LastEval, lastEvalFor } from "@crewhaus/harness-inventory";
 import { SESSION_JSONL_RE, SESSION_JSON_RE } from "./constants";
 import { type HarnessCosts, foldHarnessCosts } from "./costs";
-import { readEvalIndex } from "./eval-files";
+import { readRunEntries } from "./eval-files";
 import { readJsonlCapped } from "./jsonl";
 import { resolveContained } from "./safety";
 import { reachableSessionRoot } from "./sessions";
+import { isoInstantOf, nameOf } from "./v1/quality-fields";
 
 export type HarnessRollup = {
   readonly digest: string;
@@ -137,7 +138,7 @@ export function computeRollup(harnessDir: string, nowMs: number): HarnessRollup 
   const costs = foldHarnessCosts(harnessDir, nowMs);
   let lastEval: LastEval | null = null;
   try {
-    lastEval = lastEvalFor(readEvalIndex(join(harnessDir, ".crewhaus", "evals"))) ?? null;
+    lastEval = lastEvalFor(readRunEntries(join(harnessDir, ".crewhaus", "evals"))) ?? null;
   } catch {
     lastEval = null; // unreadable index — absence, not error
   }
@@ -160,6 +161,15 @@ export type RollupCache = {
   get(hrnId: string, harnessDir: string, nowMs: number): HarnessRollup;
 };
 
+/** Whether a kept last eval is one Home would make now: a name, an instant and a figure. */
+const isLastEval = (kept: LastEval | null | undefined): boolean =>
+  kept === null ||
+  (kept !== undefined &&
+    nameOf(kept.datasetName) !== undefined &&
+    isoInstantOf(kept.ts) !== undefined &&
+    (kept.passRate === null || Number.isFinite(kept.passRate)) &&
+    (kept.armId === undefined || nameOf(kept.armId) !== undefined));
+
 /** Open the rollup cache under `<hangarRoot>/cache/`. */
 export function openRollupCache(hangarRoot: string): RollupCache {
   const cacheDir = join(hangarRoot, "cache");
@@ -170,7 +180,10 @@ export function openRollupCache(hangarRoot: string): RollupCache {
       const parsed: unknown = JSON.parse(readFileSync(join(cacheDir, `${hrnId}.json`), "utf8"));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const r = parsed as HarnessRollup;
-        if (typeof r.digest === "string" && typeof r.cachedAt === "string") return r;
+        if (typeof r.digest === "string" && typeof r.cachedAt === "string") {
+          // One that holds another last eval is folded again, and replaced.
+          return isLastEval(r.lastEval) ? r : undefined;
+        }
       }
     } catch {
       // torn/absent cache file — a cache is rebuildable, never an error

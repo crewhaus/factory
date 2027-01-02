@@ -158,8 +158,8 @@ import { type QualityDecideClass, requireDecider } from "./quality-decide";
 import {
   agreementReportOf,
   holdoutUseOf,
-  isRunEntry,
   observedCountsOf,
+  runEntryOf,
   useVersionOf,
 } from "./quality-fields";
 import { harnessOf, liveDirOr409 } from "./resolve";
@@ -192,7 +192,7 @@ export const QUALITY_FILES: QualityReader = { text: readTextCapped, tail: readTe
 
 /**
  * The runs of the eval index's newest lines, contained to the harness and read only as a
- * regular file. A line that is no run ({@link isRunEntry}) is skipped.
+ * regular file. A line that is no run ({@link runEntryOf}) is skipped.
  */
 export function readIndexTail(
   dir: string,
@@ -207,7 +207,8 @@ export function readIndexTail(
     return { state: "unreadable", reason: ".crewhaus/evals/index.jsonl is not a regular file" };
   const { text, truncated } = files.tail(path, QUALITY_INDEX_TAIL_BYTES);
   try {
-    return { state: "present", value: parseRunIndex(text).filter(isRunEntry), truncated };
+    const runs = parseRunIndex(text).flatMap((line) => runEntryOf(line) ?? []);
+    return { state: "present", value: runs, truncated };
   } catch (err) {
     return { state: "unreadable", reason: err instanceof Error ? err.message : String(err) };
   }

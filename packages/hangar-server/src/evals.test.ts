@@ -274,7 +274,7 @@ describe("a sample's page and its run's table say the same thing", () => {
       { good: "pass", bad: "fail", broken: "error", unsure: "abstain" },
       { runId: RUN, canaries: { planted: "pass" } },
     );
-    const rows = evalRunView(dir, RUN)?.rows ?? [];
+    const rows = evalRunView(dir, RUN, { content: true })?.rows ?? [];
     expect(rows.map((r) => [r.sampleId, r.verdict]).sort()).toEqual([
       ["bad", "fail"],
       ["broken", "error"],
@@ -287,6 +287,12 @@ describe("a sample's page and its run's table say the same thing", () => {
       expect(view?.verdict).toBe(row.verdict);
       expect(view?.note).toBe(row.note);
     }
+    expect(rows.filter((r) => r.note !== "").length).toBeGreaterThan(0);
+    expect(evalRunView(dir, RUN, { content: true })?.withheld).toBeNull();
+    // Without content access the run says the same of each case, and that its notes are left out.
+    const figures = evalRunView(dir, RUN);
+    expect(figures?.rows).toEqual(rows.map((r) => ({ ...r, note: "" })));
+    expect(figures?.withheld?.needs).toBe("h.read.content");
   }, 20_000); // loads the whole eval runner
 
   test("a crash says so, though its grades.json reads as a plain failure", async () => {
