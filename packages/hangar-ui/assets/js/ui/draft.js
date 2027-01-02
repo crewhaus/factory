@@ -143,10 +143,11 @@ export function clearDraft(key, opts = {}) {
 /**
  * A sign-in was asked for: from now on nobody knows who is here, so no draft is shown and none
  * is deleted. When it was not known before either, what is typed on the page is nobody's: it
- * is kept for no one, and the page is not for whoever comes ({@link keepDraftsFor}).
+ * is kept for no one, and the page is not for whoever comes ({@link keepDraftsFor}). Until the
+ * page is `drawn` there is nothing on it, and it is drawn for who comes.
  */
-export function waitForPerson() {
-  if (person === undefined && (before === undefined || handedOver)) {
+export function waitForPerson({ drawn = true } = {}) {
+  if (drawn && person === undefined && (before === undefined || handedOver)) {
     nobodys = true;
     unclaimed.clear();
   }
@@ -158,9 +159,6 @@ export function waitForPerson() {
 export function somebodySignedIn() {
   if (person === undefined) handedOver = true;
 }
-
-/** Whether something typed waits in this page, and would be lost with it. */
-export const draftsWaiting = () => [...unclaimed.values()].some((text) => text !== "");
 
 /**
  * Keep this tab's drafts for `who`, the id of whoever is signed in now; `null` is nobody. What

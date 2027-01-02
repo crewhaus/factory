@@ -501,12 +501,13 @@ let recovering = null;
 
 /**
  * After a 401: drop the dead session and try the device key once, silently. Answers
- * whether the tab is signed in again; when not, the caller shows the screen.
+ * whether the tab is signed in again; when not, the caller shows the screen. `drawn` is
+ * whether there is a page on screen yet.
  */
-export function recover() {
+export function recover({ drawn = true } = {}) {
   if (recovering !== null) return recovering;
   // Whoever signs in next may be somebody else.
-  waitForPerson();
+  waitForPerson({ drawn });
   recovering = (async () => {
     setSession(null);
     const now = Date.now();

@@ -31,7 +31,7 @@ import {
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/sign-in.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { draftKey, restore, stash } from "../assets/js/ui/draft.js";
+import { draftKey, keepDraftsFor, restore, stash, waitForPerson } from "../assets/js/ui/draft.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 
@@ -475,6 +475,31 @@ describe("two people, one after the other in one tab", () => {
     }
   });
 
+  test("a tab loaded with an ended session signs in before it is drawn, and is not loaded again", async () => {
+    let loadedAgain = 0;
+    onSomebodyElse(() => {
+      loadedAgain += 1;
+    });
+    try {
+      for (const [drawn, times] of [
+        [false, 0],
+        [true, 1],
+      ] as const) {
+        // As the page is when it is loaded: nobody is known, and nobody was.
+        keepDraftsFor(null, { storage: null });
+        waitForPerson({ drawn: false });
+        const later = spyOn(Date, "now").mockReturnValue(Date.now() + 36_000_000 * (times + 1));
+        expect(await recover({ drawn })).toBe(true);
+        later.mockRestore();
+        expect(await personNow()).toBe(ANA);
+        expect([drawn, loadedAgain]).toEqual([drawn, times]);
+        expect(drafts()).toEqual(DRAFTS);
+      }
+    } finally {
+      onSomebodyElse(null);
+    }
+  });
+
   test("when Home does not say who it is, nothing is shown, and nobody else's is given up", async () => {
     respond = () => refusal(503, "unavailable");
     resetDiscovery();
@@ -521,7 +546,11 @@ describe("two people, one after the other in one tab", () => {
     }
     // The start draws the shell after the answer. A return draws nothing over another person's
     // page, which is loaded again, and covers the page while nobody can say whose it is.
-    expect(app).toMatch(/await meetPerson\(\);\s*renderShell\(/);
+    // It can sign the tab in by itself, before there is a page to throw away.
+    expect(app).toMatch(/onUnauthorized\(meetEnded\);\s*await meetPerson\(\);\s*renderShell\(/);
+    expect(app).toMatch(/recover\(\{ drawn \}\)/);
+    // What met the ended session is sent again only when that is settled, and for nobody else.
+    expect(app).toMatch(/await resumed;\s*if \(leaving\) return false;/);
     expect(app).toMatch(
       /somebodySignedIn\(\);\s*if \(\(await meetPerson\(\)\) === null\) await coverUntilKnown\(\);\s*if \(leaving\) return;/,
     );

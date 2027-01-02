@@ -557,6 +557,9 @@ describe("an article's text", () => {
     expect(words).toContain("Version 5, which is there now");
     expect(words).toContain("Theirs, saved meanwhile");
     expect(fields("textarea")[0]?.value).toBe("Mine");
+    // The newer text stands once, under its name: the field does not read all of it out.
+    expect(words.split("Theirs, saved meanwhile")).toHaveLength(2);
+    expect(describedBy(fields("textarea")[0])).toBe("This changed since you opened it.");
     await press("Save mine as the next version");
     expect(revised()[1]).toEqual({ body: "Mine", expectVersion: 5 });
     expect(dialog()).toBeUndefined();
@@ -842,6 +845,26 @@ describe("a record's fields", () => {
     expect(sent()[1]).toEqual({ fields: { plan: "pro" }, expectUpdatedAt: AT2 });
   });
 
+  test("a long value that is there now is beside the field to read, and not in its description", async () => {
+    await start({ note: "one", plan: "basic", area: "a" });
+    for (const name of ["note", "plan", "area"]) type(control(name), "mine");
+    const values = { note: "n".repeat(201), plan: "p".repeat(200), area: "two\nlines" };
+    now = held(values, AT2);
+    await press(GO);
+    const since = "This changed since you opened it. What is there now is under the field.";
+    expect(["note", "plan", "area"].map((name) => describedBy(control(name)))).toEqual([
+      since,
+      `There now: ${values.plan}`,
+      since,
+    ]);
+    const regions = () =>
+      under(dialog() as FakeNode).filter((n) => n.attrs["role"] === "region" && !n.hidden);
+    expect(regions().map((n) => [n.attrs["aria-label"], n.textContent])).toEqual([
+      ["note, as it is there now", values.note],
+      ["area, as it is there now", values.area],
+    ]);
+  });
+
   test("a changed checkbox is sent as it was set, and a field that is gone is not", async () => {
     await start({ active: false, old: "x" });
     const box = control("active") as FakeNode;
@@ -979,12 +1002,22 @@ describe("clearing working memory", () => {
     home.answers["knowledge.working.plan"] = (call: HomeCall) =>
       (call.body as Over)["spec"] === "bot"
         ? { body: plan("f1", 1) }
-        : refused(400, "which_spec", "More than one spec has working memory here: bot, helper.");
+        : (call.body as Over)["spec"] === undefined
+          ? refused(400, "which_spec", "More than one spec has working memory here: bot, helper.")
+          : refused(409, "nothing_to_clear", "There is no working memory here to clear.");
     await open("clear", null);
     expect(fields("input")[0]?.parentNode?.hidden).toBe(true);
     await press(LOOK);
-    expect(status()).toContain("bot, helper");
+    expect(status()).toBe("Type one of the names, then look again.");
     expect(fakeDocument.activeElement).toBe(fields("input")[0] as FakeNode);
+    // The names stay with the field: while it is typed in, and after one that was wrong.
+    const named = () => describedBy(fields("input")[0]);
+    expect(named()).toContain("bot, helper");
+    type(fields("input")[0], "b");
+    expect([status(), named()]).toEqual(["", expect.stringContaining("bot, helper")]);
+    await press(LOOK);
+    expect(status()).toBe("There is no working memory here to clear.");
+    expect(named()).toContain("bot, helper");
     type(fields("input")[0], "bot");
     await press(LOOK);
     expect(shownButtons().map((n) => n.textContent)).toEqual([MOVE, "Cancel"]);
@@ -1218,6 +1251,10 @@ describe("what an item offers, as a list", () => {
     ]);
     node.click();
     expect(opened).toBe(2);
+    // Ended, so that its timer says nothing in another test.
+    done();
+    await settled();
+    expect(node.attrs["aria-disabled"]).toBeUndefined();
   });
 
   test("one with no command names the request that does the same", () => {

@@ -313,6 +313,11 @@ async function drawHistory(content, at) {
   const host = hostFor(at);
   fill(
     content,
+    item === null && rows.some((row) => row.version !== null)
+      ? el("p", {
+          text: "Home could not read this item, so it can't offer to roll it back. Try again.",
+        })
+      : null,
     rows.length === 0
       ? el("p", {
           text:

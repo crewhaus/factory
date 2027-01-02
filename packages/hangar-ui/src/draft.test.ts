@@ -6,7 +6,6 @@ import {
   clearDraft,
   decodeVersioned,
   draftKey,
-  draftsWaiting,
   encodeVersioned,
   keepDraftsFor,
   restore,
@@ -288,10 +287,10 @@ describe("while Home has not said who is here", () => {
   test("what is typed waits, and is in the storage once a later check says who it is", () => {
     const storage = loaded();
     expect(stash(KEY, "half a comment", { storage }).ok).toBe(true);
-    expect([storage.data.size, draftsWaiting()]).toEqual([0, true]);
+    expect(storage.data.size).toBe(0);
     // No sign-in was asked for in between, so it is theirs, and so is the page.
     expect(keepDraftsFor(ANA, { storage })).toBe(false);
-    expect([restore(KEY, { storage }), draftsWaiting()]).toEqual(["half a comment", false]);
+    expect(restore(KEY, { storage })).toBe("half a comment");
   });
 
   test("and then a sign-in is asked for: it is nobody's, and the page is not for who comes", () => {
@@ -311,6 +310,25 @@ describe("while Home has not said who is here", () => {
         "my own",
       ]);
     }
+  });
+
+  test("before the page is drawn there is nothing of nobody's on it: it is drawn for who comes", () => {
+    const storage = loaded();
+    waitForPerson({ drawn: false });
+    expect(keepDraftsFor(ANA, { storage })).toBe(false);
+    stash(KEY, "half a comment", { storage });
+    expect(restore(KEY, { storage })).toBe("half a comment");
+  });
+
+  test("a second sign-in before Home said who came first: what is on the page is nobody's", () => {
+    const storage = anas();
+    waitForPerson();
+    somebodySignedIn();
+    stash(KEY, "by who came", { storage });
+    waitForPerson();
+    // Ana again, but the one in between may have been anybody.
+    expect(keepDraftsFor(ANA, { storage })).toBe(true);
+    expect([restore(KEY, { storage }), storage.data.has(KEY)]).toEqual([null, false]);
   });
 
   test("on a page that was somebody's until their session ended, it is theirs at once", () => {

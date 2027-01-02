@@ -196,22 +196,29 @@ let leaving = false;
 const people = createPersonWatch({
   ask: async () => {
     const person = await personNow();
-    if (!leaving && document.querySelector("[data-assistant]") !== null) {
-      const panel = await guardedImport(() => import("./assistant/panel.js"));
-      panel?.keepAssistantFor(person);
-    }
+    if (person !== null) await keepPanelFor(person);
     return person;
   },
 });
 
+/** Tell the assistant's panel, when there is one, who is here; null when nobody can say. */
+async function keepPanelFor(person) {
+  if (leaving || document.querySelector("[data-assistant]") === null) return;
+  const panel = await guardedImport(() => import("./assistant/panel.js"));
+  panel?.keepAssistantFor(person);
+}
+
 /**
  * Who is signed in now, each time this tab signed in, whichever way, and before anything is
  * drawn for them: what it keeps of another person's conversation and what another person typed
- * is dropped, and a panel that was open for them closes. Null when Home did not say.
+ * is dropped, and a panel that was open for them closes, also when Home did not say who came,
+ * which is null. A check that is made again later closes none for that.
  */
-function meetPerson() {
+async function meetPerson() {
   void readAssistant();
-  return people.check();
+  const person = await people.check();
+  if (person === null) await keepPanelFor(null);
+  return person;
 }
 
 /** What is over the page while nobody can say whose it is. */
@@ -226,6 +233,7 @@ async function coverUntilKnown() {
     title: "Checking who is signed in",
     className: "modal card cover",
     initialFocus: "heading",
+    inFront: true,
     body: el("p", { text: "Home hasn't said yet. This page comes back when it has." }),
     actions: [
       el("button", {
@@ -344,7 +352,7 @@ async function boot() {
   installTooltips();
   const appRoot = document.getElementById("app");
   // Signed back in after a 401. The request that met it is sent again by
-  // api.js, so the view and anything typed into it stay as they are: only the
+  // api.js once this is done, so the view and anything typed into it stay as they are: only the
   // shell's own readings are taken again (the polls that ran while the session
   // was missing returned nothing). A view whose own load was refused, or a run
   // stream that ended with its session, is drawn again; neither holds a draft.
@@ -381,8 +389,38 @@ async function boot() {
   let reauth = null;
   /** The last return after a sign-in, until it has drawn what it draws. */
   let resumed = Promise.resolve();
+  /** Whether the page is on screen. Until then a sign-in is a step of its start, not a return. */
+  let drawn = false;
+  /** A request met a 401: sign the tab in again. Answers whether to send it once more. */
+  const meetEnded = (info) => {
+    if (signInShowing) return false;
+    if (reauth === null) {
+      const isReturn = drawn;
+      reauth = signIn
+        .recover({ drawn })
+        .then((ok) => {
+          if (isReturn && ok) resumed = resume();
+          else if (isReturn) askToSignIn();
+          return ok;
+        })
+        .finally(() => {
+          reauth = null;
+        });
+    }
+    return reauth.then(async (ok) => {
+      if (!ok) return false;
+      // Not before Home has said who came: what it brings may open over the page, and what
+      // somebody else asked for is not sent for who is here now. The check of who it is asks
+      // anew, so it never waits for itself.
+      await resumed;
+      if (leaving) return false;
+      if (info?.stream === true) dispatch(parseRoute(window.location.hash));
+      return true;
+    });
+  };
   const start = async () => {
     onAsk((opts) => openAssistant(opts));
+    onUnauthorized(meetEnded);
     await meetPerson();
     renderShell(appRoot, {
       openOverlay: () => openOverlay(),
@@ -392,6 +430,7 @@ async function boot() {
       pageMoved: () => pageMoved(),
       isSigningIn: () => signInShowing,
     });
+    drawn = true;
     // While nobody knows who is here, Home is asked again at once when it may answer.
     onReachChange((state) => {
       if (state === "up") people.nudge();
@@ -399,27 +438,6 @@ async function boot() {
     window.addEventListener("online", () => people.nudge());
     document.addEventListener("visibilitychange", () => {
       if (document.hidden !== true) people.nudge();
-    });
-    onUnauthorized((info) => {
-      if (signInShowing) return false;
-      if (reauth === null) {
-        reauth = signIn
-          .recover()
-          .then((ok) => {
-            if (ok) resumed = resume();
-            else askToSignIn();
-            return ok;
-          })
-          .finally(() => {
-            reauth = null;
-          });
-      }
-      return reauth.then((ok) => {
-        if (ok && info?.stream === true) {
-          void resumed.then(() => dispatch(parseRoute(window.location.hash)));
-        }
-        return ok;
-      });
     });
     startRouter((route, left) => {
       // Only `?inspect=` changed: the inspector opens or closes over the page as it

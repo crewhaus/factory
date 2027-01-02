@@ -712,6 +712,33 @@ describe("Wiki", () => {
     expect(page.text()).toContain("Roll back: There is no earlier version.");
   });
 
+  test("while a dialog is being read for, a change is not drawn under the button that opens it", async () => {
+    const operations = [{ op: "revise", supported: true, cliTwin: "crewhaus wiki write hours" }];
+    let text = "Nine.";
+    let given: (() => void) | undefined;
+    const now = () => ({ body: { item: article("hours", { operations }), body: text } });
+    home.answers["knowledge.items.get"] = now;
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki/hours`);
+    const edit = page.button("Edit");
+    home.answers["knowledge.items.get"] = () =>
+      new Promise((done) => {
+        given = () => done(now());
+      });
+    await press(edit);
+    const reads = home.of("knowledge.items.get").length;
+    text = "Ten.";
+    // Nobody is in the page, so what changed would be drawn at once.
+    fakeBody.focus();
+    home.answers["knowledge.items.get"] = now;
+    home.event("command.succeeded");
+    await settled(30);
+    expect([home.of("knowledge.items.get").length, page.button("Edit")]).toEqual([reads, edit]);
+    given?.();
+    await settled();
+    const dialog = under(fakeBody).find((n) => n.tag === "dialog") as FakeNode;
+    await press(under(dialog).find((n) => n.textContent === "Cancel") as FakeNode);
+  });
+
   test("one Home has no item for is still read, with nothing that changes it", async () => {
     home.restore();
     home = installFakeHome(
@@ -811,6 +838,26 @@ describe("Search", () => {
       ...shown,
       value: "",
     });
+  });
+
+  test("a kind that was chosen has an option also when no other is known", async () => {
+    let fails = false;
+    home.answers["search.query"] = () =>
+      fails ? refused(503, "unavailable", "Away.") : answer([hit("Terms")]);
+    const first = await open(renderKnowledgeSearch, `${BASE}/search`);
+    await ask(first, WORDS);
+    // Other words, whose search fails: which kinds they have is not known.
+    fails = true;
+    await ask(first, "other words");
+    fails = false;
+    const chosen = first.all("select")[0] as FakeNode;
+    chosen.value = "facts";
+    chosen.fire("change");
+    await settled();
+    const again = await open(renderKnowledgeSearch, `${BASE}/search`);
+    const node = again.all("select")[0] as FakeNode;
+    expect(node.children.map((n) => n.attrs["value"])).toEqual(["", "facts"]);
+    expect([node.value, node.parentNode?.hidden]).toEqual(["facts", false]);
   });
 
   test("says what is kept of what is typed, for somebody it is kept for", async () => {
@@ -1140,6 +1187,23 @@ describe("the inspector's views", () => {
     await press(back[1] as FakeNode);
     await press(under(fakeBody).find((n) => n.textContent === "Roll back") as FakeNode);
     expect(home.of("knowledge.wiki.rollback")[0]?.body).toEqual({ toVersion: 1, expectVersion: 3 });
+  });
+
+  test("a history whose item could not be read says why it offers no way back", async () => {
+    const why = "Home could not read this item, so it can't offer to roll it back. Try again.";
+    const rows = [1, 2].map((version) => ({ what: "version", version, body: `Text ${version}` }));
+    home.answers["knowledge.items.history"] = () => ({ body: { rows } });
+    home.answers["knowledge.items.get"] = () => refused(503, "unavailable", "Away.");
+    const content = await tab("history", "wiki~bot~-~hours");
+    expect(content.textContent).toContain(why);
+    expect(content.textContent).toContain("Text 1");
+    expect(buttons(content)).toEqual([]);
+    // Nothing rolls a fact back, so nothing is missing there.
+    home.answers["knowledge.items.history"] = () => ({ body: { rows: [{ what: "captured" }] } });
+    expect((await tab("history", mem(1))).textContent).not.toContain(why);
+    home.answers["knowledge.items.history"] = () => ({ body: { rows } });
+    home.answers["knowledge.items.get"] = () => ({ body: { item: article("hours") } });
+    expect((await tab("history", "wiki~bot~-~hours")).textContent).not.toContain(why);
   });
 
   test("a reader without content sees that it exists, and not what it says", async () => {

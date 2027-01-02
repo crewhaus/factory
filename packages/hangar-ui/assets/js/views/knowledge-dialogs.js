@@ -48,6 +48,9 @@ const NOT_MADE = "It did not go through.";
 /** A receipt Home could not settle: the change may or may not be there. */
 export const UNSEEN = "Home could not see whether this went through. Look again in a moment.";
 const HIDDEN = "Part of this is hidden here, so it can't be changed from Home.";
+const CHANGED_SINCE = "This changed since you opened it.";
+/** The longest value that is said as part of what describes its field. */
+const SHORT = 200;
 
 /** When a change a person made was last said. */
 let saidAt = Number.NEGATIVE_INFINITY;
@@ -106,12 +109,20 @@ function describe(control, id, on) {
  * `take(value)` is for a newer version, and answers whether the value is another one: a field
  * nobody changed takes it; a changed one keeps what was typed and shows the new value beside
  * it; one that may not hold it is read only from then on, and is in no request. `hidden` is for
- * a field whose own name has a hidden part.
+ * a field whose own name has a hidden part, and `isShown` for one whose new value the dialog
+ * shows itself. A long value stands beside the field to be read, and does not describe it: a
+ * description is read out whole each time the reader comes to the field.
  */
-export function editable(name, given, { mayBeCut = false, hidden = false, control } = {}) {
+export function editable(
+  name,
+  given,
+  { mayBeCut = false, hidden = false, isShown = false, control } = {},
+) {
   const node = el("div", { class: "know-editable" });
   fields += 1;
   const beside = el("p", { class: "muted", id: `know-beside-${fields}`, hidden: true });
+  const long = readable(`${name}, as it is there now`);
+  long.hidden = true;
   let value = given;
   let kind = null;
   let input = null;
@@ -145,10 +156,12 @@ export function editable(name, given, { mayBeCut = false, hidden = false, contro
     return isRead ? null : "Type a number.";
   };
   const changed = () => input !== null && (problem() !== null || read(input) !== opened);
-  /** Say beside the field what is known of its value, or nothing. */
-  const note = (words) => {
+  /** Say beside the field what is known of its value, or nothing; `whole` is a long one. */
+  const note = (words, whole = "") => {
     beside.textContent = words ?? "";
     beside.hidden = words === null;
+    long.textContent = whole;
+    long.hidden = whole === "";
     if (input !== null) describe(input, beside.id, words !== null);
   };
   const draw = () => {
@@ -160,7 +173,7 @@ export function editable(name, given, { mayBeCut = false, hidden = false, contro
     kind = may.kind;
     input = put(control ?? controlOf(kind), value);
     opened = read(input);
-    fill(node, [labelled(name, input), beside]);
+    fill(node, [labelled(name, input), beside, long]);
   };
   draw();
   return {
@@ -188,16 +201,24 @@ export function editable(name, given, { mayBeCut = false, hidden = false, contro
       const isOther = JSON.stringify(value) !== JSON.stringify(before);
       if (!typed || mayHold().why !== undefined) {
         draw();
-        note(isOther ? "This changed since you opened it." : null);
+        note(isOther ? CHANGED_SINCE : null);
       } else {
         opened = typeof value === "string" ? read(put(controlOf(kind), value)) : value;
         const now = value === null || value === "" ? "nothing" : String(value);
-        note(isOther ? `There now: ${now}` : null);
+        const isLong = now.length > SHORT || now.includes("\n");
+        if (!isOther) note(null);
+        else if (isShown) note(CHANGED_SINCE);
+        else if (isLong) note(`${CHANGED_SINCE} What is there now is under the field.`, now);
+        else note(`There now: ${now}`);
       }
       return isOther;
     },
   };
 }
+
+/** A place for a text to read, with a name, that a keyboard can reach and scroll. */
+const readable = (label, text = "") =>
+  el("pre", { class: "know-text", tabindex: "0", role: "region", "aria-label": label, text });
 
 let fields = 0;
 /** A control with its label, and what to know about it under it. */
@@ -570,12 +591,7 @@ async function rollBack(at) {
     versions.map((v) => [v, `Version ${v}`]),
     at.toVersion ?? versions[0],
   );
-  const shown = el("pre", {
-    class: "know-text",
-    tabindex: "0",
-    role: "region",
-    "aria-label": "That version's text",
-  });
+  const shown = readable("That version's text");
   const show = () => {
     const body = rows.find((row) => String(row?.version) === pick.value)?.body;
     shown.hidden = typeof body !== "string" || body === "";
@@ -626,7 +642,7 @@ async function edit(at) {
   const text = area(14);
   text.setAttribute("spellcheck", "true");
   const title = editable("Title", textOf(found.body.item.title), { mayBeCut: true });
-  const body = editable("Text", found.body.body, { control: text });
+  const body = editable("Text", found.body.body, { control: text, isShown: true });
   const key = draftKey(`${harness}/knowledge`, item.id);
   const draft = bindDraft(text, key, { base: () => version, late: (kept) => putBack(kept) });
 
@@ -641,13 +657,7 @@ async function edit(at) {
     d.stage(
       [
         heading,
-        el("pre", {
-          class: "know-text",
-          tabindex: "0",
-          role: "region",
-          "aria-label": named,
-          text: theirs,
-        }),
+        readable(named, theirs),
         el("h3", { text: "What you wrote" }),
         title.node,
         body.node,
@@ -937,7 +947,11 @@ function clearWorking(at) {
     session,
   );
   const named = line();
-  const nameField = labelled("Which spec", named, "One of the names in the message below.");
+  // The names, as Home gave them: they stay with the field whatever is said of an answer later.
+  const names = el("p", { class: "muted", id: "know-spec-names" });
+  describe(named, names.id, true);
+  const nameField = labelled("Which spec", named);
+  nameField.appendChild(names);
   nameField.hidden = true;
   const listed = el("div", {});
   let plan = null;
@@ -1005,7 +1019,12 @@ function clearWorking(at) {
       return;
     }
     if (!answer.ok) {
-      if (answer.error?.reason === "which_spec") nameField.hidden = false;
+      if (answer.error?.reason === "which_spec") {
+        nameField.hidden = false;
+        names.textContent = answer.error.message;
+        d.say("Type one of the names, then look again.", named);
+        return;
+      }
       d.say(answer.error?.message ?? "Home could not look.", nameField.hidden ? look : named);
       return;
     }

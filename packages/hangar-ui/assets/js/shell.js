@@ -38,7 +38,6 @@ import { shapeAccentVars, shapeLabel } from "./shapes.js";
 import { cliTwinFor, procRow } from "./supervision.js";
 import { badgeStrip } from "./ui/badges.js";
 import { onReachChange, reachWords } from "./ui/connectivity.js";
-import { draftsWaiting } from "./ui/draft.js";
 import { announce } from "./ui/live.js";
 import { createVersionGuard, fullLoad, guardedLoad, tabHasDraft } from "./ui/version-guard.js";
 
@@ -519,7 +518,7 @@ function watchVersionAndReach() {
   versionGuard = createVersionGuard({
     readVersion: () => api.version(),
     fullLoad,
-    hasDraft: () => draftsWaiting() || tabHasDraft(window.sessionStorage),
+    hasDraft: () => tabHasDraft(window.sessionStorage),
     onUpdated: () => {
       const words = "Home was updated. Reload to use the new version.";
       updated.replaceChildren(

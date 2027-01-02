@@ -66,11 +66,13 @@ export function closeAssistant() {
 
 /**
  * Close the panel unless it is open for this person: anyone else, or nobody known, closes
- * it. One that is still loading shows nothing yet, and asks who it is for itself.
+ * it. One that is still loading shows nothing yet, and asks who it is for itself. One that
+ * opened while Home did not say who is here is for who it says now.
  */
 export function keepAssistantFor(person) {
   if (open === null || open.person === undefined) return;
-  if (person === null || open.person !== person) open.close();
+  if (person !== null && open.person === null) void open.take(person);
+  else if (person === null || open.person !== person) open.close();
 }
 
 /** The harness an object is in: its own scope, itself, or the one its page named. */
@@ -366,9 +368,9 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
     keepQuestion(person, text);
   };
   /** Put words in the field; beside a question being typed, offer them instead. */
-  const fill = (text) => {
+  const fill = (text, { focus = true } = {}) => {
     // Nothing is in the field before Home has said whose it is.
-    if (me.person === undefined) {
+    if (typeof me.person !== "string") {
       question = text ?? question;
       return;
     }
@@ -389,7 +391,7 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
         button("Keep mine", false),
       );
     }
-    if (field.isConnected) field.focus();
+    if (focus && field.isConnected) field.focus();
   };
 
   const finish = () => {
@@ -468,6 +470,26 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
   open = me;
   titleNode?.focus();
   reading.textContent = "Loading…";
+  /** What the assistant could do when it was last read. */
+  let status = null;
+  /** Show whose conversation this is. Answers whether something can be asked. */
+  const show = (who) => {
+    person = who;
+    me.person = who;
+    transcript = readTranscript(ref, person);
+    turns.replaceChildren(...transcript.turns.map(drawn));
+    intro.hidden = transcript.turns.length > 0;
+    toEnd();
+    field.value = readQuestion(person);
+    return drawFoot(status);
+  };
+  me.take = async (who) => {
+    me.person = who;
+    status ??= await d.readAssistant();
+    if (closed || me.person !== who) return;
+    // Nobody asked for this now: focus stays where it is, and in the panel it is not moved.
+    if (show(who) && typeof question === "string") fill(question, { focus: false });
+  };
   const within = harnessIn(ref, harness);
   // Read again here: an owner may have turned it on or off since this tab signed in.
   me.ready = Promise.all([
@@ -476,21 +498,15 @@ export function openAssistant({ ref, harness, harnessName, question, opener, dep
     typeof name === "string" || within === null
       ? null
       : d.call("harnesses.get", { params: { h: within } }),
-  ]).then(([status, who, overview]) => {
+  ]).then(([read, who, overview]) => {
     if (closed) return;
     reading.textContent = "";
-    person = who;
-    me.person = who;
+    status = read;
     if (overview?.ok === true && typeof overview.body?.slug === "string") {
       name = overview.body.slug;
       if (titleNode !== null) titleNode.textContent = aboutHeading(ref, name);
     }
-    transcript = readTranscript(ref, person);
-    turns.replaceChildren(...transcript.turns.map(drawn));
-    intro.hidden = transcript.turns.length > 0;
-    toEnd();
-    field.value = readQuestion(person);
-    const asks = drawFoot(status);
+    const asks = show(who);
     const active = document.activeElement;
     const free = active === titleNode || active === null || active === document.body;
     if (asks && (free || typeof question === "string")) fill(question);
