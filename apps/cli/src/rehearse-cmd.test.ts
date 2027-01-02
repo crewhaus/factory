@@ -519,7 +519,8 @@ describe("how a rehearsal ends", () => {
         const { endedAt: _, ...row } = done;
         return { ...row, id, state: "running", holder: { ...done.holder, pid, startedAt } };
       };
-      const id = (n: number) => `${done.id.slice(0, -1)}${n}`;
+      // Never the finished one's own id, whatever that ends with.
+      const id = (n: number) => `${done.id.slice(0, -1)}${done.id.endsWith(String(n)) ? n + 2 : n}`;
       // This process, which is up: another rehearsal is refused, and nothing is made.
       const mine = running(id(1), done.holder.pid, done.holder.startedAt);
       expect(append(rehearsalsLedger(dir), mine as never).ok).toBe(true);
