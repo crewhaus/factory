@@ -22,6 +22,7 @@ import { hrefHarness } from "../router.js";
 import { confirmReady, openDialog } from "../ui/dialog.js";
 import { bindDraft, draftKey } from "../ui/draft.js";
 import { announce } from "../ui/live.js";
+import { markIn } from "../ui/marks.js";
 import { call, createAction, wasMade, whyNotMade } from "../v1.js";
 import { cliTwin, noteTwin } from "./control.js";
 import {
@@ -30,6 +31,7 @@ import {
   actionsOf,
   clearScopeOf,
   erasePlanModel,
+  erasureNote,
   isArchived,
   itemHref,
   notErased,
@@ -40,11 +42,12 @@ import {
   workingBody,
 } from "./knowledge-models.js";
 import { editorGate } from "./memory-fabric.js";
-import { dayWords } from "./project-live.js";
+import { NOT_UPDATED, dayWords } from "./project-live.js";
 
-const NOT_SAVED = "It was not saved.";
+const NOT_MADE = "It did not go through.";
 /** A receipt Home could not settle: the change may or may not be there. */
-export const UNSEEN = "Home could not see whether this was saved. Look again in a moment.";
+export const UNSEEN = "Home could not see whether this went through. Look again in a moment.";
+const HIDDEN = "Part of this is hidden here, so it can't be changed from Home.";
 
 /** When a change a person made was last said. */
 let saidAt = Number.NEGATIVE_INFINITY;
@@ -77,30 +80,44 @@ export function fieldOf(value, { mayBeCut = false } = {}) {
     return { why: "Home can't change this one. Change it where it is kept." };
   }
   const text = value ?? "";
-  if (!editorGate({ existing: true, article: { body: text, title: "" } }).canSave) {
-    return { why: "Part of this is hidden here, so it can't be changed from Home." };
-  }
+  if (markIn(text) !== null) return { why: HIDDEN };
   if (mayBeCut && text.endsWith("…")) {
     return { why: "Only the beginning of this is shown here, so it can't be changed from Home." };
   }
   return { kind: text.includes("\n") ? "lines" : "line" };
 }
 
+/** Add one id to what describes a control, or take it away. */
+function describe(control, id, on) {
+  const ids = (control.getAttribute("aria-describedby") ?? "")
+    .split(" ")
+    .filter((each) => each !== "" && each !== id);
+  if (on) ids.push(id);
+  if (ids.length === 0) control.removeAttribute("aria-describedby");
+  else control.setAttribute("aria-describedby", ids.join(" "));
+}
+
 /**
  * One field of a dialog: its control, or the reason it has none. It was changed when it reads
- * other than it did when it was opened, whatever the browser made of the value it was given.
- * `take(value)` is for a newer version: a field nobody changed takes its value; a changed one
- * keeps what was typed and shows the new value beside it; one that may not hold it is read only
- * from then on, and is in no request.
+ * other than it did when it was opened, whatever the browser made of the value it was given;
+ * until then it reads as the value itself. `problem()` is why what it holds can't be sent, as
+ * words in a number's field, which a browser reads as nothing.
+ *
+ * `take(value)` is for a newer version, and answers whether the value is another one: a field
+ * nobody changed takes it; a changed one keeps what was typed and shows the new value beside
+ * it; one that may not hold it is read only from then on, and is in no request. `hidden` is for
+ * a field whose own name has a hidden part.
  */
-export function editable(name, given, { mayBeCut = false, control } = {}) {
+export function editable(name, given, { mayBeCut = false, hidden = false, control } = {}) {
   const node = el("div", { class: "know-editable" });
-  const beside = el("p", { class: "muted", hidden: true });
+  fields += 1;
+  const beside = el("p", { class: "muted", id: `know-beside-${fields}`, hidden: true });
   let value = given;
   let kind = null;
   let input = null;
   /** What the control reads while nobody has changed it. */
   let opened = null;
+  const mayHold = () => (hidden ? { why: HIDDEN } : fieldOf(value, { mayBeCut }));
   const readOnly = (shown, why) => {
     input = null;
     fill(node, [
@@ -121,8 +138,21 @@ export function editable(name, given, { mayBeCut = false, control } = {}) {
     if (kind === "number") return from.value.trim() === "" ? null : Number(from.value);
     return from.value === "" && value === null ? null : from.value;
   };
+  const problem = () => {
+    if (input === null || kind !== "number") return null;
+    const typed = read(input);
+    const isRead = input.validity?.badInput !== true && (typed === null || Number.isFinite(typed));
+    return isRead ? null : "Type a number.";
+  };
+  const changed = () => input !== null && (problem() !== null || read(input) !== opened);
+  /** Say beside the field what is known of its value, or nothing. */
+  const note = (words) => {
+    beside.textContent = words ?? "";
+    beside.hidden = words === null;
+    if (input !== null) describe(input, beside.id, words !== null);
+  };
   const draw = () => {
-    const may = fieldOf(value, { mayBeCut });
+    const may = mayHold();
     if (may.why !== undefined) {
       readOnly(typeof value === "string" ? value : "", may.why);
       return;
@@ -133,38 +163,40 @@ export function editable(name, given, { mayBeCut = false, control } = {}) {
     fill(node, [labelled(name, input), beside]);
   };
   draw();
-  const field = {
+  return {
     node,
     get input() {
       return input;
     },
-    /** What it reads now, or the stored value where it can't be changed. */
-    read: () => (input === null ? value : read(input)),
-    changed: () => input !== null && read(input) !== opened,
+    /** What it reads now: the stored value itself, unless somebody changed it. */
+    read: () => (changed() ? read(input) : value),
+    changed,
+    problem,
     /** Put back what is stored: what was typed goes. */
     reset() {
       draw();
-      beside.hidden = true;
+      note(null);
     },
     take(next) {
       const before = value;
-      const typed = field.changed();
+      const typed = changed();
       if (next === undefined && !typed) {
         readOnly("", "This is not there any more.");
-        return;
+        return true;
       }
       value = next ?? null;
-      if (!typed || fieldOf(value, { mayBeCut }).why !== undefined) {
+      const isOther = JSON.stringify(value) !== JSON.stringify(before);
+      if (!typed || mayHold().why !== undefined) {
         draw();
-        beside.textContent = "This changed since you opened it.";
+        note(isOther ? "This changed since you opened it." : null);
       } else {
         opened = typeof value === "string" ? read(put(controlOf(kind), value)) : value;
-        beside.textContent = `There now: ${value === null || value === "" ? "nothing" : String(value)}`;
+        const now = value === null || value === "" ? "nothing" : String(value);
+        note(isOther ? `There now: ${now}` : null);
       }
-      beside.hidden = value === before;
+      return isOther;
     },
   };
-  return field;
 }
 
 let fields = 0;
@@ -173,7 +205,7 @@ function labelled(label, control, hint) {
   fields += 1;
   const id = `know-field-${fields}`;
   control.setAttribute("id", id);
-  if (hint !== undefined) control.setAttribute("aria-describedby", `${id}-hint`);
+  if (hint !== undefined) describe(control, `${id}-hint`, true);
   return el("div", { class: "know-field" }, [
     el("label", { for: id, text: label }),
     control,
@@ -206,6 +238,8 @@ function controlOf(kind) {
   if (kind === "number") return el("input", { class: "input", type: "number", step: "any" });
   return kind === "lines" ? area(4) : line();
 }
+/** The heading of what a person is asked to read before they go on: focus goes to it. */
+const planHeading = (text) => el("h3", { tabindex: "-1", text });
 const NOTHING_CHANGED = "Nothing was changed yet.";
 const button = (text, onClick, tone = "") =>
   el("button", { class: `btn${tone === "" ? "" : ` ${tone}`}`, type: "button", text, onClick });
@@ -225,19 +259,24 @@ export function twinOf({ command, operation }, label = null) {
  * Open the one dialog. Options:
  *
  *   title, says, body, go (the button), command   what it shows
+ *   busy            what it says while the change is made
  *   lead            a button before that one, for a change that is looked at first
- *   request()       the call to make, or `{problem, at}`: what is missing, and where
+ *   request()       the call to make, or what is missing: `{problem, at}`, where `at` is the
+ *                   field that is wrong, or `{problem, focus}` when no field is
  *   refused(answer, d)   may answer true: the dialog dealt with this refusal itself
  *   made(answer, d, words)   may answer true: the dialog goes on showing something
  *   done            what is said when it worked
- *   host            `{opener, began(), ended({made, item})}`: the page it is over. `item` is the
- *                   one to show now: another id when the change gave it one, null when it is gone
+ *   host            `{opener, began(), ended({made, item}), stale(words)}`: the page it is over.
+ *                   `item` is the one to show now: another id when the change gave it one, null
+ *                   when it is gone. `ended` answers false when the page could not be read
+ *                   again, and `stale` is then given what to say on it
  *
  * Answers `{node, say, stage, close, send, go}`.
  */
 export function changeDialog(opts) {
   const { title, says, request, refused, made, done, host } = opts;
-  const status = el("p", { class: "know-status", role: "status" });
+  fields += 1;
+  const status = el("p", { class: "know-status", role: "status", id: `know-status-${fields}` });
   const body = el("div", { class: "know-dialog-body" });
   const row = el("div", { class: "know-dialog-actions" });
   const go = button(
@@ -248,6 +287,14 @@ export function changeDialog(opts) {
   let sent = null;
   let running = false;
   let outcome = { made: false };
+  /** The field the status line is about, while it is wrong. */
+  let wrong = null;
+  const right = () => {
+    if (wrong === null) return;
+    wrong.removeAttribute("aria-invalid");
+    describe(wrong, status.id, false);
+    wrong = null;
+  };
 
   /** Nothing closes it while a change is on its way: nobody would hear how it went. */
   const leave = (words) =>
@@ -261,26 +308,47 @@ export function changeDialog(opts) {
       fill(status, [document.createTextNode(message), ...more]);
       (at ?? go).focus();
     },
-    /** What the dialog shows now: its parts, and its buttons beside Cancel. */
-    stage(parts, buttons, { closing = "Cancel", focus } = {}) {
+    /** What the status line said is about something else by now. */
+    hush() {
+      if (!running) status.textContent = "";
+    },
+    /** Say what is wrong with one field: it says so itself until it is changed. */
+    wrong(message, field) {
+      right();
+      wrong = field;
+      field.setAttribute("aria-invalid", "true");
+      describe(field, status.id, true);
+      field.addEventListener("input", () => {
+        if (wrong === field) right();
+      });
+      d.say(message, field);
+    },
+    /**
+     * What the dialog shows now: its parts, and its buttons beside Cancel. `say` is for the
+     * status line, which was there before the words: they are heard wherever focus goes.
+     */
+    stage(parts, buttons, { closing = "Cancel", focus, say = "" } = {}) {
+      right();
       fill(body, parts);
       fill(row, [...buttons, leave(closing)]);
-      status.textContent = "";
+      status.textContent = say;
       (focus ?? buttons[0] ?? row.children[0]).focus();
     },
     /** How it went, when there is more to do or to read than one line: said, and it stays. */
-    result(words, parts, buttons, closing) {
-      d.stage([el("p", { text: words }), ...parts], buttons, { closing });
+    result(words, parts, buttons, { closing, focus } = {}) {
+      d.stage([el("p", { text: words }), ...parts], buttons, { closing, focus });
       tellChange(words);
     },
     /** Something changed, or may have: the page under the dialog is read again. */
     changed(more = {}) {
       outcome = { ...outcome, made: true, ...more };
     },
-    busy(on) {
-      running = on;
-      if (on) go.setAttribute("aria-disabled", "true");
-      else go.removeAttribute("aria-disabled");
+    /** Hold the dialog while something is asked, and say what. */
+    busy(words, pressed = go) {
+      running = words !== null;
+      status.textContent = words ?? "";
+      if (running) pressed.setAttribute("aria-disabled", "true");
+      else pressed.removeAttribute("aria-disabled");
     },
     get running() {
       return running;
@@ -288,31 +356,27 @@ export function changeDialog(opts) {
     close: () => dialog.close(),
     async send() {
       if (running) return;
+      right();
       const asked = request();
       if (asked.problem !== undefined) {
-        asked.at?.setAttribute("aria-invalid", "true");
-        d.say(asked.problem, asked.at);
+        if (asked.at === undefined) d.say(asked.problem, asked.focus);
+        else d.wrong(asked.problem, asked.at);
         return;
       }
-      for (const field of dialog.node.querySelectorAll("textarea"))
-        field.removeAttribute("aria-invalid");
-      for (const field of dialog.node.querySelectorAll("input"))
-        field.removeAttribute("aria-invalid");
       const same = JSON.stringify([asked.operation, asked.params, asked.body]);
       if (sent?.same !== same) {
         const { operation, params, body: given } = asked;
         sent = { same, action: createAction(operation, { params, body: given }) };
       }
-      d.busy(true);
-      status.textContent = "Saving…";
+      d.busy(opts.busy);
       const answer = await sent.action.run();
-      d.busy(false);
+      d.busy(null);
       d.settle(answer);
     },
     settle(answer) {
       const closed = !dialog.node.isConnected;
       if (!wasMade(answer)) {
-        const why = whyNotMade(answer) ?? NOT_SAVED;
+        const why = whyNotMade(answer) ?? NOT_MADE;
         if (closed) announce(why, { assertive: true });
         else if (refused?.(answer, d) !== true) d.refuse(answer, why);
         return;
@@ -365,8 +429,12 @@ export function changeDialog(opts) {
     onClose: () => {
       const { words, ...rest } = outcome;
       // The page draws first, so what is said is the last thing said.
-      void Promise.resolve(host?.ended?.(rest)).then(() => {
-        if (words !== undefined) tellChange(words);
+      void Promise.resolve(host?.ended?.(rest)).then((drew) => {
+        const isStale = rest.made && drew === false;
+        const told = [words, isStale ? NOT_UPDATED : undefined].filter((w) => w !== undefined);
+        if (told.length === 0) return;
+        if (isStale) host.stale?.(told.join(" "));
+        tellChange(told.join(" "));
       });
     },
   });
@@ -391,6 +459,7 @@ function offered(kind, { item, harness, action, host }, more) {
     title: row.title,
     says: row.says,
     go: row.go,
+    busy: row.busy,
     done: row.done,
     harness,
     host,
@@ -400,11 +469,10 @@ function offered(kind, { item, harness, action, host }, more) {
   });
 }
 
-/** A change that can't be started, and why. */
+/** A change that can't be started, and why: said, since focus goes to the way out. */
 function cannot(kind, at, why) {
-  offered(kind, at, { command: null }).stage([el("p", { text: why, role: "status" })], [], {
-    closing: "Close",
-  });
+  offered(kind, at, { command: null }).stage([el("p", { text: why })], [], { closing: "Close" });
+  announce(why);
 }
 
 /** A reason, kept with the history. */
@@ -420,6 +488,8 @@ function correct(at) {
   const said = textOf(at.detail?.text);
   const whole = said !== "" && fieldOf(said).why === undefined;
   const text = area(5, whole ? said : "");
+  // As the field reads it: a browser writes line ends its own way.
+  const opened = text.value.trim();
   text.setAttribute("aria-required", "true");
   const why = reasonField("correct", { required: true });
   offered("correct", at, {
@@ -437,7 +507,7 @@ function correct(at) {
     request: () => {
       const values = { text: text.value.trim(), reason: why.node.value.trim() };
       if (values.text === "") return { problem: "Say what is true now.", at: text };
-      if (values.text === said.trim()) {
+      if (values.text === opened) {
         return { problem: "This is what the fact says already. Say what is true now.", at: text };
       }
       if (values.reason === "") return { problem: SAY_WHY, at: why.node };
@@ -474,7 +544,16 @@ function putBack(at) {
 
 async function rollBack(at) {
   const { item, harness } = at;
-  const read = at.history ?? (await call("knowledge.items.history", { params: paramsOf(at) })).body;
+  let read = at.history;
+  if (read === undefined) {
+    const answer = await call("knowledge.items.history", { params: paramsOf(at) });
+    if (isLeft(at)) return;
+    if (!answer.ok) {
+      cannot("rollback", at, `Home could not read its versions. ${answer.error.message}`);
+      return;
+    }
+    read = answer.body;
+  }
   const rows = Array.isArray(read?.rows) ? read.rows : [];
   let versions = versionsOf(read, item);
   // Thredz keeps its own history and numbers it without a gap. Home reads none of it here.
@@ -483,6 +562,10 @@ async function rollBack(at) {
       { length: Math.min(item.version - 1, 50) },
       (_, i) => item.version - 1 - i,
     );
+  if (versions.length === 0) {
+    cannot("rollback", at, "There is no earlier version.");
+    return;
+  }
   const pick = choice(
     versions.map((v) => [v, `Version ${v}`]),
     at.toVersion ?? versions[0],
@@ -500,16 +583,10 @@ async function rollBack(at) {
   };
   pick.addEventListener("change", show);
   show();
-  const none = versions.length === 0;
   offered("rollback", at, {
-    body: none
-      ? [el("p", { text: "There is no earlier version." })]
-      : [labelled("Version to go back to", pick), shown],
-    focus: none ? undefined : pick,
-    request: () =>
-      none
-        ? { problem: "There is no earlier version." }
-        : requestOf("rollback", item, { toVersion: Number(pick.value) }, harness),
+    body: [labelled("Version to go back to", pick), shown],
+    focus: pick,
+    request: () => requestOf("rollback", item, { toVersion: Number(pick.value) }, harness),
   });
 }
 
@@ -538,6 +615,7 @@ async function edit(at) {
   const { item, harness } = at;
   const readNow = () => call("knowledge.items.get", { params: paramsOf(at) });
   const found = await readNow();
+  if (isLeft(at)) return;
   const why = noEdit(found);
   if (why !== null) {
     cannot("revise", at, why);
@@ -552,18 +630,17 @@ async function edit(at) {
   const key = draftKey(`${harness}/knowledge`, item.id);
   const draft = bindDraft(text, key, { base: () => version, late: (kept) => putBack(kept) });
 
-  const editing = (words = "") => {
-    d.stage([title.node, el("p", { class: "muted", text: words }), body.node], [d.go], {
-      focus: text,
-    });
-  };
-  /** Both texts, each under its name. What is sent from here replaces the one shown. */
-  const conflict = (words, theirs) => {
+  const editing = (say) => d.stage([title.node, body.node], [d.go], { focus: text, say });
+  /**
+   * Both texts, each under its name, and the reader on the one they have not read. What is sent
+   * from here replaces it.
+   */
+  const conflict = (say, theirs) => {
     const named = `Version ${version}, which is there now`;
+    const heading = planHeading(named);
     d.stage(
       [
-        el("p", { text: words }),
-        el("h3", { text: named }),
+        heading,
         el("pre", {
           class: "know-text",
           tabindex: "0",
@@ -584,12 +661,15 @@ async function edit(at) {
           editing("This is the version that is there now.");
         }),
       ],
-      { focus: text },
+      { focus: heading, say },
     );
   };
   /** The article moved: what nobody changed is the new version's, and the rest is a choice. */
   const moved = async (words) => {
+    d.busy("Reading the newer version…");
     const next = await readNow();
+    d.busy(null);
+    if (!d.node.isConnected) return;
     if (!next.ok) {
       d.say("This article changed, and Home could not read it again. Try once more.", text);
       return;
@@ -597,8 +677,10 @@ async function edit(at) {
     const no = noEdit(next);
     if (no !== null) {
       // What was typed stays in front of the reader, and there is nothing to send it with.
-      d.stage([el("p", { text: words }), el("p", { text: no }), body.node], [], {
+      d.stage([title.node, body.node], [], {
         closing: "Close",
+        focus: text,
+        say: `${words} ${no}`,
       });
       return;
     }
@@ -611,7 +693,7 @@ async function edit(at) {
 
   const d = offered("revise", at, {
     request: () => {
-      if (!body.changed() && !title.changed()) return { problem: NOTHING_CHANGED, at: text };
+      if (!body.changed() && !title.changed()) return { problem: NOTHING_CHANGED, focus: text };
       if (body.read().trim() === "") return { problem: "An article needs a text.", at: text };
       const named = title.changed() ? title.read().trim() : undefined;
       if (named === "") return { problem: "An article needs a title.", at: title.input };
@@ -624,7 +706,7 @@ async function edit(at) {
     },
     refused: (answer, here) => {
       if (answer.status === 400) {
-        here.say(whyNotMade(answer) ?? NOT_SAVED, text);
+        here.wrong(whyNotMade(answer) ?? NOT_MADE, text);
         return true;
       }
       if (answer.status !== 412) return false;
@@ -672,7 +754,7 @@ function saveToThredz(at) {
         !Object.hasOwn(current, "thredzVersion")
       )
         return false;
-      const why = whyNotMade(answer) ?? NOT_SAVED;
+      const why = whyNotMade(answer) ?? NOT_MADE;
       if (!Number.isSafeInteger(current.thredzVersion)) {
         there = undefined;
         d.go.textContent = OFFERS["save-to-thredz"].go;
@@ -698,13 +780,11 @@ function withUndo(d, { words, label, done, request }) {
   const undo = createAction(request.operation, { params: request.params, body: request.body });
   const back = button(label, async () => {
     if (d.running) return;
-    d.busy(true);
-    back.setAttribute("aria-disabled", "true");
+    d.busy(OFFERS.restore.busy, back);
     const answer = await undo.run();
-    d.busy(false);
-    back.removeAttribute("aria-disabled");
+    d.busy(null, back);
     if (!wasMade(answer)) {
-      d.say(whyNotMade(answer) ?? NOT_SAVED, back);
+      d.say(whyNotMade(answer) ?? NOT_MADE, back);
       return;
     }
     if (answer.body?.receipt?.state === "unknown") {
@@ -714,7 +794,7 @@ function withUndo(d, { words, label, done, request }) {
     d.changed({ words: done, item: undefined });
     d.close();
   });
-  d.result(words, [], [back], "Done");
+  d.result(words, [], [back], { closing: "Done" });
 }
 
 function trash(at) {
@@ -751,13 +831,15 @@ async function recordNow({ item, harness }) {
     return { why: textOf(answer?.note) || "Home could not read this record from Thredz." };
   }
   const custom = record.customFields;
+  const own = ["title", "status"];
   return {
     updatedAt: record.updatedAt,
     fields: [
-      ...["title", "status"]
-        .filter((name) => Object.hasOwn(record, name))
-        .map((n) => [n, record[n]]),
-      ...Object.entries(custom !== null && typeof custom === "object" ? custom : {}),
+      ...own.filter((name) => Object.hasOwn(record, name)).map((n) => [n, record[n]]),
+      // One of its own with such a name can't be told from the record's in a change.
+      ...Object.entries(custom !== null && typeof custom === "object" ? custom : {}).filter(
+        ([name]) => !own.includes(name),
+      ),
     ],
   };
 }
@@ -765,12 +847,16 @@ async function recordNow({ item, harness }) {
 async function editFields(at) {
   const { item, harness } = at;
   const first = await recordNow(at);
+  if (isLeft(at)) return;
   if (first.why !== undefined) {
     cannot("revise-fields", at, first.why);
     return;
   }
   let { updatedAt } = first;
-  const rows = new Map(first.fields.map(([name, value]) => [name, editable(name, value)]));
+  // A name with a hidden part is not the field's name: a value sent under it makes another field.
+  const rowOf = (name, value) => editable(name, value, { hidden: markIn(name) !== null });
+  const rows = new Map(first.fields.map(([name, value]) => [name, rowOf(name, value)]));
+  const firstField = () => [...rows.values()].find((row) => row.input !== null)?.input;
   const list = el("div", {});
   const draw = () =>
     fill(
@@ -780,26 +866,35 @@ async function editFields(at) {
   draw();
   offered("revise-fields", at, {
     body: [list],
-    focus: [...rows.values()].find((row) => row.input !== null)?.input,
+    focus: firstField(),
     request: () => {
       const changed = [...rows].filter(([, row]) => row.changed());
-      if (changed.length === 0) return { problem: NOTHING_CHANGED };
+      if (changed.length === 0) return { problem: NOTHING_CHANGED, focus: firstField() };
+      const unread = changed.find(([, row]) => row.problem() !== null)?.[1];
+      if (unread !== undefined) return { problem: unread.problem(), at: unread.input };
       const fields = Object.fromEntries(changed.map(([name, row]) => [name, row.read()]));
       return requestOf("revise-fields", item, { fields, updatedAt }, harness);
     },
     refused: (answer, d) => {
       if (answer.status !== 412) return false;
+      d.busy("Reading the record again…");
       void recordNow(at).then((next) => {
+        d.busy(null);
+        if (!d.node.isConnected) return undefined;
         if (next.why !== undefined) return d.say(next.why);
         ({ updatedAt } = next);
         const values = new Map(next.fields);
-        for (const [name, row] of rows) row.take(values.get(name));
+        const others = [...rows].filter(([name, row]) => row.take(values.get(name)));
+        const names = others.map(([name]) => name);
         for (const [name, value] of values) {
-          if (!rows.has(name)) rows.set(name, editable(name, value));
+          if (rows.has(name)) continue;
+          rows.set(name, rowOf(name, value));
+          names.push(name);
         }
         draw();
+        const which = names.length === 0 ? "" : `: ${names.join(", ")}`;
         return d.say(
-          "This record changed since you opened it. Look at the fields again, then save.",
+          `This record changed since you opened it${which}. Look at the fields again, then save.`,
         );
       });
       return true;
@@ -844,7 +939,7 @@ function clearWorking(at) {
   const named = line();
   const nameField = labelled("Which spec", named, "One of the names in the message below.");
   nameField.hidden = true;
-  const listed = el("div", { role: "group", "aria-label": "What would move" });
+  const listed = el("div", {});
   let plan = null;
   const chosen = () => ({
     scope: what.value,
@@ -858,56 +953,64 @@ function clearWorking(at) {
     listed,
   ];
   const twin = el("div", {});
-  /** Draw a list of files, and the button that goes with it: look first, then move. */
+  /**
+   * Draw a list of files, and the button that goes with it: look first, then move. Answers
+   * where the reader goes on: the list's heading, and never the button that moves.
+   */
   const drawPlan = (next) => {
     plan = next;
     fill(twin, cliTwin(clearCommand(chosen())));
     const files = Array.isArray(plan?.files) ? plan.files : [];
+    const heading = files.length === 0 ? null : planHeading("What would move");
     fill(
       listed,
-      plan === null
+      heading === null
         ? []
-        : files.length === 0
-          ? [el("p", { text: "There is nothing here to clear." })]
-          : [
-              el("h3", { text: "What would move" }),
-              el(
-                "ul",
-                { class: "know-files" },
-                files.map((file) =>
-                  el("li", {}, [el("code", { text: String(file.path) }), ` ${size(file.size)}`]),
-                ),
+        : [
+            heading,
+            el(
+              "ul",
+              { class: "know-files" },
+              files.map((file) =>
+                el("li", {}, [el("code", { text: String(file.path) }), ` ${size(file.size)}`]),
               ),
-              el("p", { text: `You can restore them for ${plan.restorableDays} days.` }),
-            ],
+            ),
+            el("p", { text: `You can restore them for ${plan.restorableDays} days.` }),
+          ],
     );
     d.go.hidden = files.length === 0;
     look.hidden = files.length > 0;
+    return heading ?? look;
+  };
+  /** What the list comes to. */
+  const planWords = () => {
+    const n = Array.isArray(plan?.files) ? plan.files.length : 0;
+    return n === 0
+      ? "There is nothing here to clear."
+      : `${n} ${n === 1 ? "file" : "files"} would move. Nothing has moved yet.`;
   };
   const see = async () => {
     if (d.running) return;
-    d.busy(true);
-    look.setAttribute("aria-disabled", "true");
     const asked = chosen();
+    d.busy("Looking…", look);
     const answer = await call("knowledge.working.plan", {
       params: { h: harness },
       body: workingBody(asked),
     });
-    d.busy(false);
-    look.removeAttribute("aria-disabled");
+    d.busy(null, look);
     if (!d.node.isConnected) return;
     // A choice made while Home looked is about something else.
-    if (JSON.stringify(asked) !== JSON.stringify(chosen())) return;
+    if (JSON.stringify(asked) !== JSON.stringify(chosen())) {
+      d.say("You chose something else meanwhile. Look again.", look);
+      return;
+    }
     if (!answer.ok) {
       if (answer.error?.reason === "which_spec") nameField.hidden = false;
       d.say(answer.error?.message ?? "Home could not look.", nameField.hidden ? look : named);
       return;
     }
-    drawPlan(answer.body);
-    d.say(
-      plan.files.length === 0 ? "" : "Nothing has moved yet.",
-      plan.files.length === 0 ? look : d.go,
-    );
+    const place = drawPlan(answer.body);
+    d.say(planWords(), place);
   };
   const look = button("See what would move", () => void see(), "btn-primary");
   const d = offered("clear", at, {
@@ -920,10 +1023,11 @@ function clearWorking(at) {
       requestOf("clear", item, { ...chosen(), fingerprint: plan?.fingerprint }, harness),
     refused: (answer, here) => {
       if (answer.status !== 412) return false;
-      drawPlan(answer.error?.current ?? null);
+      const next = answer.error?.current ?? null;
+      const place = drawPlan(next);
       here.say(
-        "Something changed since you looked. This is what would move now.",
-        d.go.hidden ? look : d.go,
+        `Something changed since you looked. ${next === null ? "Look again." : planWords()}`,
+        place,
       );
       return true;
     },
@@ -944,7 +1048,10 @@ function clearWorking(at) {
   });
   drawPlan(null);
   for (const field of [what, whose, named]) {
-    field.addEventListener(field === named ? "input" : "change", () => drawPlan(null));
+    field.addEventListener(field === named ? "input" : "change", () => {
+      drawPlan(null);
+      d.hush();
+    });
   }
 }
 
@@ -956,6 +1063,10 @@ function clearWorking(at) {
 function erase(at) {
   const { item, harness } = at;
   const name = textOf(at.registryName);
+  if (name === "") {
+    cannot("erase", at, "Home could not say this harness's name, which is typed here. Try again.");
+    return;
+  }
   const also = el("input", { type: "checkbox" });
   const typed = line();
   typed.setAttribute("spellcheck", "false");
@@ -966,7 +1077,7 @@ function erase(at) {
     lines.length === 0
       ? []
       : [
-          el("h3", { text: title }),
+          planHeading(title),
           el(
             "ul",
             {},
@@ -981,48 +1092,55 @@ function erase(at) {
       confirmReady({ level: "typed", confirmName: name, typed: typed.value }).ready;
     d.go.hidden = !ready;
   };
+  /** Draw the dry run. Answers where the reader goes on: its first heading. */
   const drawPlan = (next) => {
     plan = next;
     typed.value = "";
     const m = model();
-    fill(
-      shown,
+    const lists =
       plan === null
         ? []
         : [
-            ...list("Will delete", m.will),
-            ...list("Can't delete", m.cannot),
             ...list(
               "Refused",
               m.refusals.map((r) => `${r.item}: ${r.reason}`),
             ),
-            m.will.length === 0 && m.refusals.length === 0
-              ? el("p", { text: "There is nothing here to delete." })
-              : null,
-          ],
-    );
+            ...list("Will delete", m.will),
+            ...list("Can't delete", m.cannot),
+          ];
+    fill(shown, lists);
     typedField.hidden = !(plan !== null && m.ready);
     look.hidden = plan !== null;
     sync();
+    return lists[0] ?? also;
+  };
+  /** What the dry run comes to. */
+  const planWords = () => {
+    const m = model();
+    if (m.refusals.length > 0) return "Some of this can't be deleted, so nothing will be.";
+    if (m.will.length === 0) return "There is nothing here to delete.";
+    return `It would delete ${m.will.join(", ")}. Nothing is deleted yet.`;
   };
   const see = async () => {
     if (d.running) return;
-    d.busy(true);
-    look.setAttribute("aria-disabled", "true");
     const includeSources = also.checked;
+    d.busy("Looking…", look);
     const answer = await call("knowledge.erase.plan", {
       params: { h: harness },
       body: { items: [item.id], includeSources },
     });
-    d.busy(false);
-    look.removeAttribute("aria-disabled");
-    if (!d.node.isConnected || includeSources !== also.checked) return;
+    d.busy(null, look);
+    if (!d.node.isConnected) return;
+    if (includeSources !== also.checked) {
+      d.say("You chose something else meanwhile. Look again.", look);
+      return;
+    }
     if (!answer.ok) {
       d.say(answer.error?.message ?? "Home could not look.", look);
       return;
     }
-    drawPlan(answer.body);
-    d.say("Nothing is deleted yet.", typedField.hidden ? also : typed);
+    const place = drawPlan(answer.body);
+    d.say(planWords(), place);
   };
   const look = button("See what it would delete", () => void see(), "btn-primary");
   const d = offered("erase", at, {
@@ -1045,33 +1163,47 @@ function erase(at) {
         harness,
       ),
     refused: (answer, here) => {
-      const left = notErased(answer.body?.receipt);
       if (answer.ok === true) {
-        // It ran, and some of it is still there. What is left is named, and it is not "deleted".
+        // It ran and did not finish. What is left is named, and it is not "deleted". Where
+        // Home names no place that still holds any, its own sentence says what is wrong.
+        const receipt = answer.body?.receipt;
+        const left = notErased(receipt);
+        const whole = erasureNote(receipt);
+        const lists =
+          left.length === 0 && whole !== null
+            ? []
+            : list("Still there", left.length === 0 ? ["Home could not say what."] : left);
         here.changed();
         here.result(
-          "Not everything was deleted.",
-          list("Still there", left.length === 0 ? ["Home could not say what."] : left),
+          lists.length === 0
+            ? "The deletion did not finish as it should."
+            : "Not everything was deleted.",
+          [...(whole === null ? [] : [el("p", { text: whole })]), ...lists],
           [],
-          "Close",
+          { closing: "Close", focus: lists[0] },
         );
+        if (whole !== null) tellChange(`The deletion did not finish as it should. ${whole}`);
         return true;
       }
       const next = answer.error?.current;
       if (next === undefined || !Array.isArray(next.targets)) return false;
-      drawPlan(next);
-      here.say(whyNotMade(answer) ?? NOT_SAVED, typedField.hidden ? also : typed);
+      const place = drawPlan(next);
+      here.say(`${whyNotMade(answer) ?? NOT_MADE} ${planWords()}`, place);
       return true;
     },
     made: (_answer, here, words) => {
       const { will, cannot } = model();
       here.changed({ item: null });
-      here.result(words, [...list("Deleted", will), ...list("Still there", cannot)], [], "Close");
+      const lists = [...list("Deleted", will), ...list("Still there", cannot)];
+      here.result(words, lists, [], { closing: "Close", focus: lists[0] });
       return true;
     },
   });
   drawPlan(null);
-  also.addEventListener("change", () => drawPlan(null));
+  also.addEventListener("change", () => {
+    drawPlan(null);
+    d.hush();
+  });
   typed.addEventListener("input", sync);
 }
 
@@ -1079,12 +1211,40 @@ function erase(at) {
 // From an offer to its dialog
 // ---------------------------------------------------------------------------
 
+/** Those that read what they show before they can show it. */
+const READS_FIRST = new Set(["rollback", "revise", "revise-fields"]);
+/** The one being opened, while that read runs. */
+let opening = null;
+
 /**
  * Open the dialog of one action. `at` is `{action, item, harness, host}`, and what some of them
  * need: `detail` (`items.get`), `history`, `toVersion`, `registryName` (the name Home compares
  * before it deletes).
+ *
+ * One that reads first answers a promise of its opening. Until then no other opens, however
+ * often a button is pressed, and the page under it stays as it is.
  */
 export function openChange(at) {
+  const held = opening !== null && opening.opener?.isConnected !== false;
+  if (held) return opening.done;
+  if (!READS_FIRST.has(at.action.kind)) return show(at);
+  at.host?.began?.();
+  const mine = { opener: at.host?.opener, done: null };
+  opening = mine;
+  mine.done = Promise.resolve(show(at)).finally(() => {
+    if (opening === mine) opening = null;
+  });
+  return mine.done;
+}
+
+/** Whether the page a dialog was asked for on has gone while it was read for. */
+function isLeft({ host }) {
+  if (host?.opener?.isConnected !== false) return false;
+  void host.ended?.({ made: false });
+  return true;
+}
+
+function show(at) {
   switch (at.action.kind) {
     case "correct":
       return correct(at);
@@ -1124,17 +1284,42 @@ export function pageHost(page, opener, focus) {
     began: () => page.began(focus),
     ended: ({ made }) =>
       page.ended(focus, { redraw: made, from: opener, focus: `[data-focus="${focus}"]` }),
+    stale: (words) => page.tell(words),
   };
 }
 
-/** A button that opens an action's dialog. It names its item, for a reader who hears it alone. */
+/** How long an opening may take before the button says so. */
+const SLOW_MS = 300;
+
+/**
+ * A button that opens an action's dialog. It names its item, for a reader who hears it alone.
+ * `open(button)` may answer a promise of the opening: the button is held until then, and says so
+ * when it takes long.
+ */
 export function changeButton(action, { named, focus, open }) {
   const label = action.label;
   const node = el("button", { class: "btn", type: "button", dataset: { focus } }, [
     label,
     named === undefined ? null : el("span", { class: "sr-only", text: `: ${named}` }),
   ]);
-  node.addEventListener("click", () => open(node));
+  node.addEventListener("click", async () => {
+    if (node.getAttribute("aria-disabled") === "true") return;
+    const opened = open(node);
+    if (typeof opened?.then !== "function") return;
+    node.setAttribute("aria-disabled", "true");
+    const wait = el("span", { text: " Opening…" });
+    const slow = setTimeout(() => {
+      node.appendChild(wait);
+      announce("Opening…");
+    }, SLOW_MS);
+    try {
+      await opened;
+    } finally {
+      clearTimeout(slow);
+      wait.remove();
+      node.removeAttribute("aria-disabled");
+    }
+  });
   return node;
 }
 
@@ -1150,8 +1335,9 @@ export function offersNode(item, { harness, hostOf, ...more }) {
   const reasons = new Map();
   for (const a of actions.filter((each) => !usable.includes(each) && each.kind !== null)) {
     const why = reasons.get(a.reason) ?? { labels: [], commands: [] };
-    why.labels.push(a.label.replace(/…$/, ""));
-    if (a.command !== null) why.commands.push(a.command);
+    const label = a.label.replace(/…$/, "");
+    why.labels.push(label);
+    if (a.command !== null) why.commands.push([a.command, label]);
     reasons.set(a.reason, why);
   }
   const rows = [
@@ -1163,19 +1349,21 @@ export function offersNode(item, { harness, hostOf, ...more }) {
           named,
           focus,
           open: (opener) =>
-            void openChange({ action, item, harness, host: hostOf(opener, focus), ...more }),
+            openChange({ action, item, harness, host: hostOf(opener, focus), ...more }),
         }),
         twinOf(action, action.label.replace(/…$/, "")),
       ];
     }),
     ...[...reasons].map(([reason, { labels, commands }]) => [
       el("span", {}, [el("strong", { text: labels.join(", ") }), `: ${reason}`]),
-      ...commands.map((command) => cliTwin(command)),
+      ...commands.map(([command, label]) => cliTwin(command, null, label)),
     ]),
     // What this console does not know yet: its command when it has one, else why not.
     ...actions
       .filter((a) => a.kind === null && (a.command !== null || a.reason !== null))
-      .map((a) => (a.command !== null ? cliTwin(a.command) : el("span", { text: a.reason }))),
+      .map((a) =>
+        a.command !== null ? cliTwin(a.command, null, a.op) : el("span", { text: a.reason }),
+      ),
   ];
   return rows.length === 0
     ? null

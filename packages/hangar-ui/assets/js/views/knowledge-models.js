@@ -163,10 +163,13 @@ export const refOfItem = (harness, id) => `${harness}/knowledge/${id}`;
 export const itemHref = (page, harness, id, tab) =>
   withInspect(page, refOfItem(harness, id), tab === undefined ? {} : { tab });
 
-/** An article's page, when it is one of this harness's own. */
+/** An article's page, when it is one of this harness's own. Personal data has no page. */
 export function articleHref(harness, item) {
   const { store, partition, localId } = idParts(item?.id);
-  return store === "wiki" && item?.ref?.backend !== "thredz" && partition === "-"
+  return store === "wiki" &&
+    item?.category !== "person" &&
+    item?.ref?.backend !== "thredz" &&
+    partition === "-"
     ? hrefHarness(harness, "knowledge", "wiki", localId)
     : null;
 }
@@ -269,7 +272,10 @@ export function rowModel(item, { now, harness, page }) {
 
 const WHY = "Why (kept with the history)";
 
-/** Each change Home offers on an item: its operation, its button, and what it says. */
+/**
+ * Each change Home offers on an item: its operation, its button, what it says, and what it
+ * says while it runs.
+ */
 export const OFFERS = Object.freeze({
   correct: {
     operation: "knowledge.facts.correct",
@@ -277,6 +283,7 @@ export const OFFERS = Object.freeze({
     title: "Correct this fact",
     says: "The harness stops using the old fact. Earlier runs keep showing what they saw.",
     go: "Save the correction",
+    busy: "Saving…",
     done: "Correction saved.",
     reason: WHY,
   },
@@ -286,6 +293,7 @@ export const OFFERS = Object.freeze({
     title: "Forget this fact",
     says: "It stops being used and stays in the history with your reason.",
     go: "Forget it",
+    busy: "Forgetting…",
     done: "The harness stopped using it.",
     reason: WHY,
   },
@@ -295,6 +303,7 @@ export const OFFERS = Object.freeze({
     title: "Mark this as personal data",
     says: "It leaves search and is never shared. Only an owner can delete it.",
     go: "Mark it",
+    busy: "Marking…",
     done: "Marked as personal data.",
   },
   unmark: {
@@ -303,6 +312,7 @@ export const OFFERS = Object.freeze({
     title: "This is not personal data",
     says: "It can be found by search again, and shared where this harness shares what it knows.",
     go: "Take the mark off",
+    busy: "Taking the mark off…",
     done: "It is not marked as personal data any more.",
   },
   archive: {
@@ -311,6 +321,7 @@ export const OFFERS = Object.freeze({
     title: "Archive this article",
     says: "The harness stops reading it. Every version stays.",
     go: "Archive it",
+    busy: "Archiving…",
     done: "Archived. The harness stopped reading it.",
   },
   unarchive: {
@@ -319,6 +330,7 @@ export const OFFERS = Object.freeze({
     title: "Restore this article",
     says: "The harness reads it again.",
     go: "Restore it",
+    busy: "Restoring…",
     done: "Restored. The harness reads it again.",
   },
   restore: {
@@ -327,6 +339,7 @@ export const OFFERS = Object.freeze({
     title: "Put this back",
     says: "What was cleared with it goes back too.",
     go: "Put it back",
+    busy: "Putting it back…",
     done: "Put back.",
   },
   rollback: {
@@ -335,6 +348,7 @@ export const OFFERS = Object.freeze({
     title: "Roll back this article",
     says: "An earlier version's text becomes a new version. Nothing is lost.",
     go: "Roll back",
+    busy: "Rolling back…",
     done: "Rolled back. The earlier text is the newest version now.",
   },
   revise: {
@@ -343,6 +357,7 @@ export const OFFERS = Object.freeze({
     title: "Edit this article",
     says: "Saving makes a new version. The one before stays.",
     go: "Save",
+    busy: "Saving…",
     done: "Article saved.",
   },
   signals: {
@@ -351,6 +366,7 @@ export const OFFERS = Object.freeze({
     title: "Mark this article as checked",
     says: "It says a person read this version and agrees with it.",
     go: "Mark it",
+    busy: "Marking…",
     done: "Marked as checked.",
   },
   "revise-fields": {
@@ -359,6 +375,7 @@ export const OFFERS = Object.freeze({
     title: "Edit this record's fields",
     says: "Only the fields you change are sent to Thredz.",
     go: "Save the fields",
+    busy: "Saving…",
     done: "Record saved.",
   },
   "save-to-thredz": {
@@ -367,6 +384,7 @@ export const OFFERS = Object.freeze({
     title: "Save this article to Thredz",
     says: "It is added to the wiki this harness reads. The copy here stays.",
     go: "Save to Thredz",
+    busy: "Saving to Thredz…",
     done: "Saved to Thredz. The harness reads it from now on.",
   },
   trash: {
@@ -375,6 +393,7 @@ export const OFFERS = Object.freeze({
     title: "Move this article to Thredz's trash",
     says: "Thredz keeps it for 30 days.",
     go: "Move it to the trash",
+    busy: "Moving it to the trash…",
     done: "Moved to Thredz's trash.",
   },
   retire: {
@@ -383,6 +402,7 @@ export const OFFERS = Object.freeze({
     title: "Retire this lesson",
     says: "New runs don't get this lesson.",
     go: "Retire it",
+    busy: "Retiring…",
     done: "Retired. New runs don't get it.",
     reason: "Why (optional)",
   },
@@ -392,6 +412,7 @@ export const OFFERS = Object.freeze({
     title: "Clear working memory",
     says: "What the harness is in the middle of moves to the trash.",
     go: "Move to the trash",
+    busy: "Moving to the trash…",
     done: "Working memory cleared.",
   },
   erase: {
@@ -400,6 +421,7 @@ export const OFFERS = Object.freeze({
     title: "Delete personal data",
     says: "This can't be undone. Look at what it deletes first.",
     go: "Delete it",
+    busy: "Deleting…",
     done: "Deleted.",
   },
 });
@@ -639,18 +661,33 @@ export function erasePlanModel(plan, now) {
   };
 }
 
+const sentence = (words) => `${capital(words)}${/[.!?]$/.test(words) ? "" : "."}`;
+
+/**
+ * What is wrong with a deletion as a whole, in Home's own sentence: no place still holds
+ * anything that Home knows of. Null when its receipt names places, or says nothing.
+ */
+export function erasureNote(receipt) {
+  const whole = listOf(receipt?.effects).find(
+    (effect) => effect?.status === "failed" && effect.kind === "erasure",
+  );
+  const note = text(whole?.note);
+  return note === null ? null : sentence(note);
+}
+
 /** What a deletion that did not finish left behind, a line each. Never that it was deleted. */
 export function notErased(receipt) {
   const left = listOf(receipt?.effects).filter(
-    (effect) => effect?.status === "failed" && effect.kind !== "index",
+    (effect) =>
+      effect?.status === "failed" &&
+      effect.kind !== "index" &&
+      !(effect.kind === "erasure" && text(effect.note) !== null),
   );
   return left.map((effect) => {
     const what = own(ERASED_WORDS, effect.kind)?.[1];
     const note = text(effect.note);
     const name = what === undefined ? "Not all of it was deleted" : `Not deleted: ${what}`;
-    return note === null
-      ? `${name}.`
-      : `${name}. ${capital(note)}${/[.!?]$/.test(note) ? "" : "."}`;
+    return note === null ? `${name}.` : `${name}. ${sentence(note)}`;
   });
 }
 
@@ -747,6 +784,8 @@ export function versionsOf(answer, item) {
 
 /** Why Home believes an item, from `knowledge.items.why`. */
 export function whyModel(answer, { now, page, harness, can = {} }) {
+  // What could not be read is not a no: the button is there, and Home answers it.
+  const mayKeep = can === null || can["h.memory.write"] === true;
   const evidence = answer?.evidence ?? {};
   const session = text(answer?.origin?.session);
   const evicts = whenModel(evidence.evictsAt, now, { dayOnly: true });
@@ -771,7 +810,7 @@ export function whyModel(answer, { now, page, harness, can = {} }) {
           ? "This conversation is kept."
           : null,
     keep:
-      evidence.status === "available" && evicts !== null && can["h.memory.write"] === true
+      evidence.status === "available" && evicts !== null && mayKeep
         ? {
             label: "Keep it",
             operation: "knowledge.evidence.keep",
@@ -918,9 +957,8 @@ export function summaryModel(answer, { now, harness, page }) {
     notes,
     truncated:
       truncated === null ? null : { words: truncated, command: text(answer.truncated.verb) },
-    wikiInThredz: listOf(answer?.backends).some(
-      (b) => b?.tier === "wiki" && b.backend === "thredz",
-    ),
+    // Of what is kept there Home holds only the names it has seen.
+    inThredz: listOf(answer?.backends).some((b) => b?.backend === "thredz"),
   };
 }
 

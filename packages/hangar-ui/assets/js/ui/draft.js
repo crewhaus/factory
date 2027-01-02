@@ -15,6 +15,10 @@
  * none until it knows who is signed in ({@link keepDraftsFor}), and again from
  * the moment a sign-in is asked for ({@link waitForPerson}). When somebody else
  * is signed in, or nobody is, every draft in it goes.
+ *
+ * Until it is known who is here, what is typed waits in the page itself: the app
+ * asks again until Home says. On a page that was somebody's until their session
+ * ended, it is theirs and goes to the storage at once.
  */
 
 /** Every draft key starts with this. */
@@ -32,6 +36,10 @@ const DRAFTS_OF = "hangar.drafts-of";
 let person;
 /** The last person this page was for, while it is not known who it is for now. */
 let before;
+/** Somebody has signed in since, and Home has not said who. */
+let handedOver = false;
+/** A sign-in was asked for on a page nobody knows whose it was: what is on it is nobody's. */
+let nobodys = false;
 /** What was typed while that was not known, by its key. An empty text clears the draft. */
 const unclaimed = new Map();
 /** What fields that were bound meanwhile do once it is. */
@@ -87,21 +95,25 @@ function storageOf(opts) {
 /**
  * Keep `value` under `key`, for who is signed in. `opts.field` is checked with {@link canStash};
  * `opts.storage` replaces `sessionStorage` in a test. Returns `{ ok, reason }`; an empty value
- * clears the draft. While it is not known who is signed in, the text waits in this page for it.
+ * clears the draft. While it is not known who is signed in, the text goes to who the page was
+ * for, or waits in this page when that is not known either.
  */
 export function stash(key, value, opts = {}) {
   if (opts.field !== undefined && !canStash(opts.field)) return { ok: false, reason: "secret" };
   const text = String(value ?? "");
   const fits = byteLength(text) <= DRAFT_CAP_BYTES;
   const verdict = fits ? { ok: true, reason: null } : { ok: false, reason: "too-large" };
-  if (person === undefined) {
+  if (person === null || nobodys) return { ok: false, reason: "nobody" };
+  const owner = person ?? (handedOver ? undefined : before);
+  const storage = storageOf(opts);
+  const wait = () => {
     unclaimed.set(key, fits ? text : "");
     return verdict;
-  }
-  if (person === null) return { ok: false, reason: "nobody" };
-  const storage = storageOf(opts);
+  };
+  if (owner === undefined) return wait();
   if (storage === null) return { ok: false, reason: "no-storage" };
   try {
+    if (person === undefined && storage.getItem(DRAFTS_OF) !== owner) return wait();
     if (text === "" || !fits) storage.removeItem(key);
     else storage.setItem(key, text);
     return verdict;
@@ -129,24 +141,44 @@ export function clearDraft(key, opts = {}) {
 }
 
 /**
- * A sign-in was asked for: from now on nobody knows who is here, so no draft is shown, none is
- * deleted, and what is typed waits.
+ * A sign-in was asked for: from now on nobody knows who is here, so no draft is shown and none
+ * is deleted. When it was not known before either, what is typed on the page is nobody's: it
+ * is kept for no one, and the page is not for whoever comes ({@link keepDraftsFor}).
  */
 export function waitForPerson() {
+  if (person === undefined && (before === undefined || handedOver)) {
+    nobodys = true;
+    unclaimed.clear();
+  }
   if (typeof person === "string") before = person;
   person = undefined;
 }
+
+/** Somebody signed in. Until Home says who, what is typed waits and is in no one's storage. */
+export function somebodySignedIn() {
+  if (person === undefined) handedOver = true;
+}
+
+/** Whether something typed waits in this page, and would be lost with it. */
+export const draftsWaiting = () => [...unclaimed.values()].some((text) => text !== "");
 
 /**
  * Keep this tab's drafts for `who`, the id of whoever is signed in now; `null` is nobody. What
  * anyone else typed goes, and so does what nobody can say who typed. Only an identity check that
  * answered calls it: one that failed leaves every draft where it is, and shows none.
+ *
+ * Answers whether the page on screen is not this person's: it was drawn for, or typed on by,
+ * somebody else, or by nobody knows who. The app loads it again then.
  */
 export function keepDraftsFor(who, opts = {}) {
+  const last = typeof person === "string" ? person : before;
+  const others = who !== null && (nobodys || (last !== undefined && last !== who));
   // What was typed on a page while it changed hands was typed by who it was for until then.
-  if (who === null || (before !== undefined && before !== who)) unclaimed.clear();
+  if (who === null || others) unclaimed.clear();
   person = who;
   before = undefined;
+  handedOver = false;
+  nobodys = false;
   const storage = storageOf(opts);
   try {
     if (storage !== null && (who === null || storage.getItem(DRAFTS_OF) !== who)) {
@@ -163,6 +195,7 @@ export function keepDraftsFor(who, opts = {}) {
   const bound = [...waiting];
   waiting.clear();
   for (const take of bound) take();
+  return others;
 }
 
 /**

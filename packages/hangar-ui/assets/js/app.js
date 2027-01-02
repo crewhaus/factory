@@ -14,12 +14,13 @@
  */
 
 import { ApiError, onUnauthorized } from "./api.js";
-import { onAsk, personNow, readAssistant, refOfPage } from "./assistant/ask.js";
+import { onAsk, onSomebodyElse, personNow, readAssistant, refOfPage } from "./assistant/ask.js";
 import { clear, el } from "./dom.js";
 import { bindingSheet, globalKey, inboxOn, initialKeyState, keyShape } from "./keys.js";
 import { createNavigator } from "./navigation.js";
 import { notifications } from "./notify.js";
 import { openOmnibox } from "./omnibox.js";
+import { createPersonWatch } from "./person-watch.js";
 import { applyPrefs, applyTheme, readPrefs, readTheme } from "./prefs.js";
 import { parseRoute, startRouter, withoutInspect } from "./router.js";
 import {
@@ -34,7 +35,9 @@ import {
   renderShell,
 } from "./shell.js";
 import * as signIn from "./sign-in.js";
+import { onReachChange } from "./ui/connectivity.js";
 import { openDialog } from "./ui/dialog.js";
+import { somebodySignedIn } from "./ui/draft.js";
 import { installLive } from "./ui/live.js";
 import { dismissTooltip, installTooltips } from "./ui/tooltip.js";
 import {
@@ -186,25 +189,62 @@ function closeAssistant() {
   void guardedImport(() => import("./assistant/panel.js")).then((panel) => panel?.closeAssistant());
 }
 
-/** Who the page on screen was drawn for, once Home said. */
-let drawnFor = null;
+/** The page on screen is somebody else's, and is being loaded again. */
+let leaving = false;
+
+/** Who is signed in, asked again until Home says. */
+const people = createPersonWatch({
+  ask: async () => {
+    const person = await personNow();
+    if (!leaving && document.querySelector("[data-assistant]") !== null) {
+      const panel = await guardedImport(() => import("./assistant/panel.js"));
+      panel?.keepAssistantFor(person);
+    }
+    return person;
+  },
+});
 
 /**
  * Who is signed in now, each time this tab signed in, whichever way, and before anything is
  * drawn for them: what it keeps of another person's conversation and what another person typed
- * is dropped, and a panel that was open for them closes. Answers whether it is somebody else
- * than the page on screen was drawn for.
+ * is dropped, and a panel that was open for them closes. Null when Home did not say.
  */
-async function meetPerson() {
+function meetPerson() {
   void readAssistant();
-  const person = await personNow();
-  const other = person !== null && drawnFor !== null && person !== drawnFor;
-  if (person !== null) drawnFor = person;
-  if (document.querySelector("[data-assistant]") !== null) {
-    const panel = await guardedImport(() => import("./assistant/panel.js"));
-    panel?.keepAssistantFor(person);
-  }
-  return other;
+  return people.check();
+}
+
+/** What is over the page while nobody can say whose it is. */
+let cover = null;
+
+/**
+ * Cover the page until Home says who is here: it was drawn for whoever was signed in before.
+ * It is still there underneath, for when it was them.
+ */
+async function coverUntilKnown() {
+  cover ??= openDialog({
+    title: "Checking who is signed in",
+    className: "modal card cover",
+    initialFocus: "heading",
+    body: el("p", { text: "Home hasn't said yet. This page comes back when it has." }),
+    actions: [
+      el("button", {
+        class: "btn",
+        type: "button",
+        text: "Reload",
+        onClick: () => window.location.reload(),
+      }),
+    ],
+    // Closed any other way than by the answer: the page is not shown, it is loaded again.
+    onClose: () => {
+      if (cover !== null) window.location.reload();
+    },
+  });
+  await people.known();
+  if (leaving || cover === null) return;
+  const open = cover;
+  cover = null;
+  open.close();
 }
 
 function openOverlay() {
@@ -296,6 +336,10 @@ function drawSheet() {
 
 async function boot() {
   initTheme();
+  onSomebodyElse(() => {
+    leaving = true;
+    window.location.reload();
+  });
   installLive();
   installTooltips();
   const appRoot = document.getElementById("app");
@@ -304,13 +348,12 @@ async function boot() {
   // shell's own readings are taken again (the polls that ran while the session
   // was missing returned nothing). A view whose own load was refused, or a run
   // stream that ended with its session, is drawn again; neither holds a draft.
-  // For somebody else the page is loaded again: nothing the one before had open or had
-  // typed is theirs.
+  // For somebody else the page is loaded again (`onSomebodyElse`): nothing the one before had
+  // open or had typed is theirs. While nobody can say, it is covered.
   const resume = async () => {
-    if (await meetPerson()) {
-      window.location.reload();
-      return;
-    }
+    somebodySignedIn();
+    if ((await meetPerson()) === null) await coverUntilKnown();
+    if (leaving) return;
     if (document.hidden !== true) notifications.start();
     loadNavCounts();
     notifications.refresh();
@@ -320,6 +363,7 @@ async function boot() {
   // draft survives and focus goes back to it once the tab is signed in.
   const askToSignIn = () => {
     signInShowing = true;
+    people.pause();
     notifications.stop();
     openSignInDialog({
       message: SESSION_ENDED,
@@ -347,6 +391,14 @@ async function boot() {
       redispatch: () => dispatch(parseRoute(window.location.hash)),
       pageMoved: () => pageMoved(),
       isSigningIn: () => signInShowing,
+    });
+    // While nobody knows who is here, Home is asked again at once when it may answer.
+    onReachChange((state) => {
+      if (state === "up") people.nudge();
+    });
+    window.addEventListener("online", () => people.nudge());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden !== true) people.nudge();
     });
     onUnauthorized((info) => {
       if (signInShowing) return false;

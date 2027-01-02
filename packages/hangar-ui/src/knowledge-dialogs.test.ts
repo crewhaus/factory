@@ -60,6 +60,9 @@ let restoreDom: () => void;
 let home: ReturnType<typeof installFakeHome>;
 let opener: FakeNode;
 let ended: { made: boolean; item?: string | null }[];
+/** What the page answers when it is read again, and what it was given to show when it could not. */
+let drew: boolean | undefined;
+let stale: string[];
 const memory = new Map<string, string>();
 const draftsKept = () => [...memory.keys()].filter((key) => key.startsWith("hangar.draft.")).length;
 
@@ -83,11 +86,16 @@ beforeEach(() => {
   keepDraftsFor("prn_1");
   resetDiscovery();
   ended = [];
+  drew = undefined;
+  stale = [];
   opener = fakeBody.appendChild(new FakeNode("button"));
   opener.focus();
   home = installFakeHome({});
 });
 afterEach(() => home.restore());
+
+/** A mark as Home leaves it for a value under a credential's name. */
+const REDACTED = ["[redac", "ted]"].join("");
 
 const all = (tag: string) => under(fakeBody).filter((n) => n.tag === tag);
 const dialog = () => all("dialog")[0];
@@ -118,6 +126,34 @@ const status = () =>
     .filter((n) => n.attrs["role"] === "status" && n.attrs["data-live"] === undefined)
     .map((n) => n.textContent)
     .join("");
+const focused = () => fakeDocument.activeElement;
+/** What a screen reader hears of a field beside its name: the words its description points at. */
+const describedBy = (node: FakeNode | undefined) =>
+  (node?.attrs["aria-describedby"] ?? "")
+    .split(" ")
+    .filter((id) => id !== "")
+    .map((id) => fakeDocument.getElementById(id)?.textContent ?? `nothing has the id ${id}`)
+    .join(" | ");
+/** Run `fn` with text areas that read back with a browser's own line ends. */
+async function withBrowserLineEnds(fn: () => Promise<void>): Promise<void> {
+  const made = fakeDocument.createElement;
+  fakeDocument.createElement = (tag: string) => {
+    const node = made(tag);
+    if (tag !== "textarea") return node;
+    let held = "";
+    return Object.defineProperty(node, "value", {
+      get: () => held,
+      set: (next: string) => {
+        held = String(next).replaceAll("\r\n", "\n");
+      },
+    });
+  };
+  try {
+    await fn();
+  } finally {
+    fakeDocument.createElement = made;
+  }
+}
 const type = (node: FakeNode | undefined, value: string) => {
   if (node === undefined) throw new Error("no such field");
   node.value = value;
@@ -134,7 +170,11 @@ async function open(op: string, item: Over | null, more: Over = {}, cliTwin: str
   const action = item === null ? dialogs.CLEAR_ALL : actionOf(item, offer, HRN);
   const host = {
     opener,
-    ended: (outcome: { made: boolean; item?: string | null }) => void ended.push(outcome),
+    ended: (outcome: { made: boolean; item?: string | null }) => {
+      ended.push(outcome);
+      return Promise.resolve(drew);
+    },
+    stale: (words: string) => void stale.push(words),
   };
   dialogs.openChange({ action, item, harness: HRN, host, ...more });
   await settled();
@@ -158,9 +198,21 @@ describe("a correction", () => {
   });
 
   test("a fact with a hidden part starts empty, and says to write the whole of it", async () => {
-    await start("The key is *** for now");
-    expect(fields("textarea")[0]?.value).toBe("");
-    expect(dialog()?.textContent).toContain("Part of this fact is hidden here");
+    for (const mark of ["***", REDACTED, "«ACME_HOST»"]) {
+      await start(`The key is ${mark} for now`);
+      expect([mark, fields("textarea")[0]?.value]).toEqual([mark, ""]);
+      expect(describedBy(fields("textarea")[0])).toContain("Part of this fact is hidden here");
+      await press("Cancel");
+    }
+  });
+
+  test("a fact is the same one however the browser writes its line ends", async () => {
+    await withBrowserLineEnds(async () => {
+      await start("One.\r\nTwo.");
+      await press(SAVE);
+    });
+    expect(status()).toContain("This is what the fact says already.");
+    expect(home.calls).toEqual([]);
   });
 
   test("what is missing is asked for where it is missing, and nothing is sent", async () => {
@@ -174,6 +226,21 @@ describe("a correction", () => {
     expect(fakeDocument.activeElement).toBe(fields("input")[0] as FakeNode);
     expect(fields("input")[0]?.attrs["aria-invalid"]).toBe("true");
     expect(home.calls).toEqual([]);
+  });
+
+  test("only the field that is wrong says so, with the reason, and only until it is changed", async () => {
+    await start();
+    const [text, why] = [fields("textarea")[0], fields("input")[0]];
+    const invalid = () => [text, why].map((node) => node?.attrs["aria-invalid"] === "true");
+    await press(SAVE);
+    expect([invalid(), describedBy(text)]).toEqual([[true, false], status()]);
+    type(text, "Two days.");
+    expect([invalid(), describedBy(text)]).toEqual([[false, false], ""]);
+    await press(SAVE);
+    expect([invalid(), describedBy(why)]).toEqual([
+      [false, true],
+      "Say why. It is kept with the history.",
+    ]);
   });
 
   test("a refusal keeps the dialog and the text; the same answers ask about the same change", async () => {
@@ -209,7 +276,7 @@ describe("a correction", () => {
     home.answers["knowledge.facts.correct"] = () => changed({}, { state: "failed" });
     fill();
     await press(SAVE);
-    expect(status()).toBe("It was not saved.");
+    expect(status()).toBe("It did not go through.");
     expect(dialog()).toBeDefined();
     expect(said.join(" ")).not.toContain("saved.");
   });
@@ -258,6 +325,7 @@ describe("a correction", () => {
       });
     fill();
     await press(SAVE);
+    expect(status()).toBe("Saving…");
     await press("Cancel");
     expect(dialog()).toBeDefined();
     let held = false;
@@ -272,6 +340,54 @@ describe("a correction", () => {
     go(changed());
     await settled();
     expect(dialog()).toBeUndefined();
+  });
+});
+
+describe("a page that could not be read again after a change", () => {
+  test("is said to be older than the change, aloud and on the page", async () => {
+    drew = false;
+    home.answers["knowledge.facts.forget"] = () => changed();
+    await open("forget", fact());
+    type(fields("input")[0], "Wrong");
+    await press("Forget it");
+    const words =
+      "The harness stopped using it. This page could not be updated. Reload it to see what changed.";
+    await heard(words);
+    expect(stale).toEqual([words]);
+  });
+
+  test("and says nothing when nothing was changed", async () => {
+    drew = false;
+    await open("forget", fact());
+    await press("Cancel");
+    await Bun.sleep(100);
+    expect([said, stale]).toEqual([[], []]);
+  });
+});
+
+describe("a change says what it is doing", () => {
+  test("in the words of that change, and an outcome nobody saw in words that fit any", async () => {
+    const waits: ((answer: unknown) => void)[] = [];
+    const hold = () => new Promise((done) => void waits.push(done)) as never;
+    for (const op of ["knowledge.wiki.archive", "knowledge.facts.forget", "knowledge.erase"]) {
+      home.answers[op] = hold;
+    }
+    const finish = async () => {
+      waits.pop()?.(changed({}, { state: "unknown" }));
+      await settled();
+      expect(status()).toBe(dialogs.UNSEEN);
+      expect(dialogs.UNSEEN).not.toMatch(/saved/i);
+      await press("Cancel");
+    };
+    await open("archive", article());
+    await press("Archive it");
+    expect(status()).toBe("Archiving…");
+    await finish();
+    await open("forget", fact());
+    type(fields("input")[0], "Wrong");
+    await press("Forget it");
+    expect(status()).toBe("Forgetting…");
+    await finish();
   });
 });
 
@@ -303,6 +419,21 @@ describe("an article's text", () => {
     type(fields("textarea")[0], "New");
     await press("Save");
     expect(Object.keys(revised()[0] as object).sort()).toEqual(["body", "expectVersion"]);
+  });
+
+  test("a text nobody changed goes back as it is stored, line ends included", async () => {
+    const stored = "One.\r\nTwo.\r\n";
+    home.answers["knowledge.items.get"] = () => at(4, stored);
+    home.answers["knowledge.wiki.revise"] = () => changed();
+    await withBrowserLineEnds(async () => {
+      await open("revise", article());
+      expect(fields("textarea")[0]?.value).toBe("One.\nTwo.\n");
+      await press("Save");
+      expect(status()).toBe("Nothing was changed yet.");
+      type(fields("input")[0], "Billing");
+      await press("Save");
+    });
+    expect(revised()).toEqual([{ title: "Billing", body: stored, expectVersion: 4 }]);
   });
 
   test("nothing is sent while nothing was changed; a changed title goes with the text as it is", async () => {
@@ -345,6 +476,9 @@ describe("an article's text", () => {
     now = at(5, "Theirs", "Their title");
     await press("Save");
     expect(fields("textarea")[0]?.value).toBe("Theirs");
+    expect(status()).toContain("What you see is the newer one, with what you changed.");
+    expect(describedBy(fields("input")[0])).toBe("There now: Their title");
+    expect(describedBy(fields("textarea")[0])).toBe("This changed since you opened it.");
     expect(dialog()?.textContent).toContain("There now: Their title");
     await press("Save");
     expect(revised()[1]).toEqual({ title: "Mine", body: "Theirs", expectVersion: 5 });
@@ -358,18 +492,48 @@ describe("an article's text", () => {
     type(fields("textarea")[0], "Mine");
     now = at(5, "The key is ***.");
     await press("Save");
-    expect(dialog()?.textContent).toContain("it is read-only here");
+    expect(status()).toStartWith("It changed. ");
+    expect(status()).toContain("it is read-only here");
     expect(fields("textarea")[0]?.value).toBe("Mine");
     expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
     expect(revised()).toHaveLength(1);
   });
 
-  test("with a hidden part it is read only, and says why", async () => {
-    home.answers["knowledge.items.get"] = () => at(4, "The key is ***.");
+  test("with a hidden part it is read only, and says why, also to who can't see it", async () => {
+    for (const hidden of ["The key is ***.", `{"password": "${REDACTED}"}`, "On «ACME_HOST»."]) {
+      said.length = 0;
+      home.answers["knowledge.items.get"] = () => at(4, hidden);
+      await open("revise", article());
+      expect([hidden, fields("textarea")]).toEqual([hidden, []]);
+      expect(dialog()?.textContent).toContain("it is read-only here");
+      expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
+      await heard("it is read-only here");
+      await press("Close");
+    }
+  });
+
+  test("pressed again while it is read, it opens once; a page that was left opens none", async () => {
+    let answer: (given: unknown) => void = () => undefined;
+    const held = () =>
+      new Promise((done) => {
+        answer = done;
+      }) as never;
+    home.answers["knowledge.items.get"] = held;
     await open("revise", article());
-    expect(fields("textarea")).toEqual([]);
-    expect(dialog()?.textContent).toContain("it is read-only here");
-    expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
+    await open("revise", article());
+    await open("archive", article());
+    expect(all("dialog")).toHaveLength(0);
+    answer(at(4, BODY));
+    await settled();
+    expect(all("dialog")).toHaveLength(1);
+    expect(home.of("knowledge.items.get")).toHaveLength(1);
+    await press("Cancel");
+    await open("revise", article());
+    opener.remove();
+    answer(at(4, BODY));
+    await settled();
+    expect(all("dialog")).toHaveLength(0);
+    expect(ended).toEqual([{ made: false }, { made: false }]);
   });
 
   test("one that moved shows both texts, and is saved only in front of them", async () => {
@@ -387,7 +551,9 @@ describe("an article's text", () => {
     await press("Save");
     expect(revised()).toHaveLength(1);
     const words = dialog()?.textContent ?? "";
-    expect(words).toContain("This article changed since you opened it.");
+    // The status line says it, and the reader is on the text they have not read.
+    expect(status()).toBe("This article changed since you opened it.");
+    expect([focused().tag, focused().textContent]).toEqual(["h3", "Version 5, which is there now"]);
     expect(words).toContain("Version 5, which is there now");
     expect(words).toContain("Theirs, saved meanwhile");
     expect(fields("textarea")[0]?.value).toBe("Mine");
@@ -405,6 +571,7 @@ describe("an article's text", () => {
     now = at(5, "Theirs");
     await press("Save");
     await press("Use the version that is there");
+    expect(status()).toBe("This is the version that is there now.");
     expect(fields("textarea")[0]?.value).toBe("Theirs");
     expect(draftsKept()).toBe(0);
   });
@@ -432,7 +599,7 @@ describe("an article's text", () => {
     await press("Cancel");
     await open("revise", article());
     expect(fields("textarea")[0]?.value).toBe("Half a thought");
-    expect(dialog()?.textContent).toContain("It isn't saved yet.");
+    expect(status()).toContain("It isn't saved yet.");
     await press("Cancel");
     home.answers["knowledge.items.get"] = () => at(6, "Six");
     await open("revise", article());
@@ -497,6 +664,19 @@ describe("rolling back", () => {
     expect(fields("select")[0]?.children.map((n) => n.attrs["value"])).toEqual(["3", "2", "1"]);
   });
 
+  test("versions that could not be read are not said to be none, and there is nothing to press", async () => {
+    home.answers["knowledge.items.history"] = () => refused(503, "unavailable", "Home is busy.");
+    await open("rollback", article());
+    expect(dialog()?.textContent).toContain("Home could not read its versions. Home is busy.");
+    expect(dialog()?.textContent).not.toContain("There is no earlier version.");
+    expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
+    await press("Close");
+    home.answers["knowledge.items.history"] = () => ({ body: { rows: [{ version: 3 }] } });
+    await open("rollback", article());
+    expect(dialog()?.textContent).toContain("There is no earlier version.");
+    expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
+  });
+
   test("a version that moved is not written over: the way on is to look", async () => {
     home.answers["knowledge.items.history"] = () => ({ body: { rows: [{ version: 1 }] } });
     home.answers["knowledge.wiki.rollback"] = () =>
@@ -542,6 +722,18 @@ describe("sending an article to Thredz", () => {
     });
     expect(ended).toEqual([{ made: true, item: undefined }]);
     await heard("It is back in the wiki.");
+  });
+
+  test("a way back that nobody saw land is not called done", async () => {
+    home.answers["knowledge.thredz.trash"] = () => changed({ item: "wiki~-~c~billing-faq" });
+    home.answers["knowledge.thredz.untrash"] = () => changed({}, { state: "unknown" });
+    await open("trash", hosted());
+    await press("Move it to the trash");
+    await press("Put it back");
+    expect(status()).toBe(dialogs.UNSEEN);
+    expect(dialog()).toBeDefined();
+    await Bun.sleep(100);
+    expect(said.join(" | ")).not.toContain("It is back in the wiki.");
   });
 
   test("left in the trash, it is gone from the page", async () => {
@@ -609,6 +801,30 @@ describe("a record's fields", () => {
     expect(sent()).toEqual([{ fields: { seats: 5 }, expectUpdatedAt: "2026-12-01T00:00:00.000Z" }]);
   });
 
+  test("what a number's field can't read is asked for again, and never sent as no value", async () => {
+    await start({ seats: 4 });
+    const seats = control("seats") as FakeNode & { validity?: { badInput: boolean } };
+    // "1e" over 4: the browser reads no number, and answers an empty value.
+    seats.value = "";
+    seats.validity = { badInput: true };
+    await press(GO);
+    expect([status(), focused(), sent()]).toEqual(["Type a number.", seats, []]);
+    expect(seats.attrs["aria-invalid"]).toBe("true");
+    // Emptied on purpose, it has no value.
+    seats.validity = { badInput: false };
+    await press(GO);
+    expect(sent()).toEqual([{ fields: { seats: null }, expectUpdatedAt: expect.any(String) }]);
+  });
+
+  test("a field hidden for its name, or whose name is hidden, is read only and in no request", async () => {
+    await start({ api_key: REDACTED, "on «ACME_HOST»": "x", plan: "basic" });
+    expect([control("api_key"), control("on «ACME_HOST»")]).toEqual([undefined, undefined]);
+    expect(dialog()?.textContent).toContain(`api_key: ${REDACTED}. Part of this is hidden here`);
+    type(control("plan"), "pro");
+    await press(GO);
+    expect(sent()).toEqual([{ fields: { plan: "pro" }, expectUpdatedAt: expect.any(String) }]);
+  });
+
   test("after the record moved, an untouched field follows it, whatever its kind, and is not sent", async () => {
     await start({ seats: 4, active: false, plan: "basic" });
     type(control("plan"), "pro");
@@ -617,7 +833,11 @@ describe("a record's fields", () => {
     expect([control("seats")?.value, control("active")?.checked]).toEqual(["9", true]);
     // What was typed is kept, with what is there now beside it.
     expect(control("plan")?.value).toBe("pro");
-    expect(dialog()?.textContent).toContain("There now: team");
+    expect(describedBy(control("plan"))).toBe("There now: team");
+    // Which fields those are is said, and each says it itself.
+    expect(status()).toContain("since you opened it: seats, active, plan. Look at the fields");
+    expect(describedBy(control("seats"))).toBe("This changed since you opened it.");
+    expect(describedBy(control("title"))).toBe("");
     await press(GO);
     expect(sent()[1]).toEqual({ fields: { plan: "pro" }, expectUpdatedAt: AT2 });
   });
@@ -655,6 +875,7 @@ describe("a record's fields", () => {
       ["a\nb", "lines"],
       [null, "line"],
       ["***", "none"],
+      [`a ${REDACTED} b`, "none"],
       ["«ACME_HOST»", "none"],
       [["a"], "none"],
       [{ a: 1 }, "none"],
@@ -681,12 +902,15 @@ describe("clearing working memory", () => {
     await open("clear", null);
     expect(shownButtons().map((n) => n.textContent)).toEqual([LOOK, "Cancel"]);
     await press(LOOK);
+    // On the list, and not on the button that moves: a second Enter does nothing.
+    expect([focused().tag, focused().textContent]).toEqual(["h3", "What would move"]);
+    expect(status()).toBe("1 file would move. Nothing has moved yet.");
     expect(home.of("knowledge.working.plan")[0]?.body).toEqual({ scope: "all" });
     expect(dialog()?.textContent).toContain("plans/plan-0000.md 2 KB");
     expect(dialog()?.textContent).toContain("You can restore them for 7 days.");
     expect(shownButtons().map((n) => n.textContent)).toEqual([MOVE, "Cancel"]);
     type(fields("select")[0], "plans");
-    expect(shownButtons().map((n) => n.textContent)).toEqual([LOOK, "Cancel"]);
+    expect([shownButtons().map((n) => n.textContent), status()]).toEqual([[LOOK, "Cancel"], ""]);
     expect(dialog()?.textContent).toContain("crewhaus state clear --scope plans");
   });
 
@@ -701,7 +925,10 @@ describe("clearing working memory", () => {
     await press(LOOK);
     await press(MOVE);
     expect(home.of("knowledge.working.clear")).toHaveLength(1);
-    expect(status()).toContain("Something changed since you looked.");
+    expect(status()).toBe(
+      "Something changed since you looked. 2 files would move. Nothing has moved yet.",
+    );
+    expect([focused().tag, focused().textContent]).toEqual(["h3", "What would move"]);
     expect(dialog()?.textContent).toContain("plans/plan-0001.md");
     await press(MOVE);
     expect(home.of("knowledge.working.clear")[1]?.body).toMatchObject({ fingerprint: "f2" });
@@ -710,6 +937,23 @@ describe("clearing working memory", () => {
     expect(home.of("knowledge.working.restore")[0]?.body).toEqual({
       stamp: "2026-12-20T12-00-00-1",
     });
+  });
+
+  test("a list that came after the choice changed is about something else, and is not drawn", async () => {
+    let answer: (given: unknown) => void = () => undefined;
+    home.answers["knowledge.working.plan"] = () =>
+      new Promise((done) => {
+        answer = done;
+      }) as never;
+    await open("clear", null);
+    await press(LOOK);
+    expect(status()).toBe("Looking…");
+    type(fields("select")[0], "plans");
+    answer({ body: plan("f1", 1) });
+    await settled();
+    expect(dialog()?.textContent).not.toContain("plans/plan-0000.md");
+    expect(shownButtons().map((n) => n.textContent)).toEqual([LOOK, "Cancel"]);
+    expect(status()).toBe("You chose something else meanwhile. Look again.");
   });
 
   test("from an item it names that item's spec and its conversation", async () => {
@@ -727,7 +971,7 @@ describe("clearing working memory", () => {
       session,
       spec: "bot",
     });
-    expect(dialog()?.textContent).toContain("There is nothing here to clear.");
+    expect(status()).toBe("There is nothing here to clear.");
     expect(shownButtons().map((n) => n.textContent)).toEqual([LOOK, "Cancel"]);
   });
 
@@ -766,6 +1010,10 @@ describe("deleting personal data", () => {
     await start();
     expect(can()).toBe(false);
     await press(LOOK);
+    expect([focused().tag, focused().textContent]).toEqual(["h3", "Will delete"]);
+    expect(status()).toBe(
+      "It would delete 1 line about it in the fact file. Nothing is deleted yet.",
+    );
     expect(dialog()?.textContent).toContain("1 line about it in the fact file");
     expect(dialog()?.textContent).toContain("Backups you made.");
     expect(can()).toBe(false);
@@ -786,13 +1034,18 @@ describe("deleting personal data", () => {
   });
 
   test("a refusal in the dry run, or nothing to delete, keeps it away whatever is typed", async () => {
-    for (const over of [
-      { refusals: [{ item: FACT, reason: "It is not marked." }] },
-      { targets: [] },
-    ]) {
+    for (const [over, heading, words] of [
+      [
+        { refusals: [{ item: FACT, reason: "It is not marked." }] },
+        "Refused",
+        "Some of this can't be deleted, so nothing will be.",
+      ],
+      [{ targets: [] }, "Can't delete", "There is nothing here to delete."],
+    ] as const) {
       home.answers["knowledge.erase.plan"] = () => ({ body: plan(over) });
       await start();
       await press(LOOK);
+      expect([focused().textContent, status()]).toEqual([heading, words]);
       type(typed(), "bot");
       expect(can()).toBe(false);
       await press("Cancel");
@@ -816,6 +1069,8 @@ describe("deleting personal data", () => {
     await press(GO);
     expect(dialog()?.textContent).toContain("2 lines about it in the fact file");
     expect([typed()?.value, can()]).toEqual(["", false]);
+    expect(status()).toStartWith("This changed since the dry run. It would delete 2 lines");
+    expect(focused().textContent).toBe("Will delete");
     type(typed(), "bot");
     await press(GO);
     expect(home.of("knowledge.erase")[1]?.body).toEqual({
@@ -828,6 +1083,46 @@ describe("deleting personal data", () => {
     await heard("Deleted.");
     await press("Close");
     expect(ended).toEqual([{ made: true, item: null }]);
+  });
+
+  test("one whose record could not be written says that, and not that anything is left", async () => {
+    const note = "The data was deleted, but the record of it could not be written.";
+    home.answers["knowledge.erase.plan"] = () => ({ body: plan() });
+    home.answers["knowledge.erase"] = () =>
+      changed({}, { state: "failed", effects: [{ kind: "erasure", status: "failed", note }] });
+    await start();
+    await press(LOOK);
+    type(typed(), "bot");
+    await press(GO);
+    const words = dialog()?.textContent ?? "";
+    expect(words).toContain("The deletion did not finish as it should.");
+    expect(words).toContain(note);
+    expect(words).not.toMatch(/Still there|Not (all|everything)/);
+    await heard(`The deletion did not finish as it should. ${note}`);
+  });
+
+  test("a dry run that came after the choice changed is not drawn", async () => {
+    let answer: (given: unknown) => void = () => undefined;
+    home.answers["knowledge.erase.plan"] = () =>
+      new Promise((done) => {
+        answer = done;
+      }) as never;
+    await start();
+    await press(LOOK);
+    expect(status()).toBe("Looking…");
+    const also = fields("input").find((n) => n.attrs["type"] === "checkbox") as FakeNode;
+    also.checked = true;
+    also.fire("change");
+    answer({ body: plan() });
+    await settled();
+    expect(dialog()?.textContent).not.toContain("Will delete");
+    expect(status()).toBe("You chose something else meanwhile. Look again.");
+  });
+
+  test("with no name to type there is nothing to go on with, and it says why", async () => {
+    await open("erase", fact({ category: "person" }), {});
+    expect(dialog()?.textContent).toContain("Home could not say this harness's name");
+    expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
   });
 
   test("one that did not finish names what is left, and never says Deleted", async () => {
@@ -887,7 +1182,42 @@ describe("what an item offers, as a list", () => {
     expect(node.textContent).toContain("Correct, Forget: It was replaced.");
     expect(node.textContent).toContain("crewhaus memory mark mem_1 --personal");
     expect(node.textContent).toContain("crewhaus datasets verify x");
+    const copies = under(node).filter((n) => n.tag === "button" && n.textContent === "copy");
+    expect(copies.map((n) => n.attrs["aria-label"])).toEqual([
+      "Copy the Mark as personal data command",
+      "Copy the verify command",
+    ]);
     expect(buttons.some((n) => n.disabled)).toBe(false);
+  });
+
+  test("a button whose dialog is being read for is held, and says so when it takes long", async () => {
+    let done: () => void = () => undefined;
+    let opened = 0;
+    const node = fakeBody.appendChild(
+      dialogs.changeButton(actionOf(article(), { op: "revise", supported: true }, HRN), {
+        named: "Billing FAQ",
+        focus: "x",
+        open: () => {
+          opened += 1;
+          return new Promise<void>((end) => {
+            done = end;
+          });
+        },
+      }) as FakeNode,
+    );
+    node.click();
+    node.click();
+    expect([opened, node.attrs["aria-disabled"]]).toEqual([1, "true"]);
+    await heard("Opening…");
+    expect(node.textContent).toBe("Edit: Billing FAQ Opening…");
+    done();
+    await settled();
+    expect([node.attrs["aria-disabled"], node.textContent]).toEqual([
+      undefined,
+      "Edit: Billing FAQ",
+    ]);
+    node.click();
+    expect(opened).toBe(2);
   });
 
   test("one with no command names the request that does the same", () => {

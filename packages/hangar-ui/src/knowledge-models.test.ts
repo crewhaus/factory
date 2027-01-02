@@ -498,6 +498,29 @@ describe("deleting personal data", () => {
   });
 });
 
+describe("a deletion that is wrong as a whole", () => {
+  test("is Home's own sentence, and names nothing as left", () => {
+    const receipt = {
+      effects: [{ kind: "erasure", status: "failed", note: "the record could not be written" }],
+    };
+    expect([M.erasureNote(receipt), M.notErased(receipt)]).toEqual([
+      "The record could not be written.",
+      [],
+    ]);
+    const places = { effects: [{ kind: "trash", status: "failed" }] };
+    expect([M.erasureNote(places), M.erasureNote(undefined)]).toEqual([null, null]);
+  });
+});
+
+describe("every change", () => {
+  test("has words for while it runs", () => {
+    const rows = Object.entries(M.OFFERS) as [string, { busy?: string }][];
+    expect(rows.length).toBeGreaterThan(10);
+    for (const [kind, row] of rows)
+      expect([kind, row.busy]).toEqual([kind, expect.stringMatching(/^[A-Z].+…$/)]);
+  });
+});
+
 describe("where an item was used", () => {
   const run = "run_01m76e6f05hp514w9j4v3qymka";
 
@@ -690,7 +713,7 @@ describe("the Summary", () => {
       { words: "12 facts", href: `${PAGE}?type=facts&status=all` },
       { words: "1 article", href: `${PAGE}?type=wiki&status=all` },
     ]);
-    expect([model.search, model.wikiInThredz, model.saved]).toEqual([
+    expect([model.search, model.inThredz, model.saved]).toEqual([
       "Up to date, 1h ago.",
       true,
       null,

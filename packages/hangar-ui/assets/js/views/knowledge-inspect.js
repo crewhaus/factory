@@ -22,6 +22,7 @@ import {
   tellChange,
   twinOf,
 } from "./knowledge-dialogs.js";
+import { canOf } from "./knowledge-items.js";
 import {
   USE_FOOTNOTE,
   actionsOf,
@@ -152,15 +153,14 @@ const same = (op, params) =>
 /** Why Home believes it, and the conversation behind it while there is one. */
 async function drawWhy(content, at) {
   const params = { h: at.harness, item: at.item };
-  const [answer, me] = await Promise.all([call("knowledge.items.why", { params }), call("me.get")]);
+  const [answer, can] = await Promise.all([call("knowledge.items.why", { params }), canOf()]);
   if (at.signal.aborted) return;
   if (!answer.ok) return refusal(content, answer);
-  const can = me.ok && typeof me.body?.can === "object" ? me.body.can : {};
   const model = whyModel(answer.body, {
     now: Date.now(),
     page: at.page,
     harness: at.harness,
-    can: can ?? {},
+    can,
   });
   const talk = (words) =>
     model.session === null || model.session.gone
@@ -318,7 +318,9 @@ async function drawHistory(content, at) {
           text:
             item?.ref?.backend === "thredz"
               ? "Its versions are kept in Thredz."
-              : "No history is kept of this.",
+              : item === null
+                ? "Home could not read this item, so it can't say where its history is kept."
+                : "No history is kept of this.",
         })
       : el(
           "ol",
@@ -347,7 +349,7 @@ async function drawHistory(content, at) {
                       named: `version ${row.rollback}`,
                       focus: `rollback-${row.rollback}`,
                       open: (opener) =>
-                        void openChange({
+                        openChange({
                           action,
                           item,
                           harness: at.harness,

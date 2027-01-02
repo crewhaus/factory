@@ -12,7 +12,6 @@ import { api } from "../api.js";
 import { el, mdBlocks, statusBadge } from "../dom.js";
 import { hrefHarness } from "../router.js";
 import { emptyFor } from "../ui/empty.js";
-import { announce } from "../ui/live.js";
 import { call } from "../v1.js";
 import { archivedLine, offersNode, pageHost } from "./knowledge-dialogs.js";
 import {
@@ -29,6 +28,7 @@ import {
   articleId,
   emptyOf,
   itemHref,
+  noTextWords,
   rowModel,
   specNameOf,
 } from "./knowledge-models.js";
@@ -50,6 +50,30 @@ function articleRow(item, at) {
       row.updated === null ? null : [" · ", timeNode(row.dated, row.updated, "")],
     ]),
   ]);
+}
+
+/**
+ * A list with no article in it. Of a wiki in Thredz Home holds only names it has seen there, so
+ * it never says that there are none.
+ */
+function noArticles(hosted) {
+  if (hosted === true) {
+    return {
+      cause: "no-data",
+      message: "Home has no article names from Thredz.",
+      detail:
+        "Open its Thredz workspace to see them. Home may not have looked yet, or looking is turned off in Connections, Thredz.",
+    };
+  }
+  if (hosted === null) {
+    return { cause: "no-data", message: "Home has no article names of this harness." };
+  }
+  return {
+    cause: "no-data",
+    message: "No articles yet.",
+    detail: "The harness writes them as it works, or you can add one.",
+    verb: WRITE_ONE,
+  };
 }
 
 export async function renderKnowledgeWiki(root, ctx) {
@@ -87,20 +111,14 @@ export async function renderKnowledgeWiki(root, ctx) {
         ]),
       );
     }
+    if (hosted === null) {
+      host.appendChild(el("p", { text: "Home could not tell where this harness keeps its wiki." }));
+    }
     if (items.length === 0) {
-      host.appendChild(
-        emptyFor(
-          list.empty?.reason === undefined || ["filtered", "no-data"].includes(list.empty.reason)
-            ? {
-                cause: "no-data",
-                message: "No articles yet.",
-                detail: "The harness writes them as it works, or you can add one.",
-                ...(hosted ? {} : { verb: WRITE_ONE }),
-              }
-            : emptyOf(list.empty),
-        ),
-      );
-    } else if (hosted) {
+      const isBare =
+        list.empty?.reason === undefined || ["filtered", "no-data"].includes(list.empty.reason);
+      host.appendChild(emptyFor(isBare ? noArticles(hosted) : emptyOf(list.empty)));
+    } else if (hosted === true) {
       const sync = () => {
         there.hidden = lists.there.children.length === 0;
         here.hidden = lists.here.children.length === 0;
@@ -119,11 +137,8 @@ export async function renderKnowledgeWiki(root, ctx) {
         moreButton({
           next: list.next,
           read: (cursor) => ask({ limit: String(PAGE_ROWS), cursor }),
-          again: (more) => {
-            if (more.snapshotAt === list.snapshotAt) return false;
-            void live.refresh().then(() => announce("The list changed, so it starts again."));
-            return true;
-          },
+          live,
+          isOther: (more) => more.snapshotAt !== list.snapshotAt,
           add: (more) => {
             const added = more.items.map((item) => {
               const row = articleRow(item, at);
@@ -142,7 +157,8 @@ export async function renderKnowledgeWiki(root, ctx) {
     }
     for (const node of [
       notesList(list.notes),
-      hosted
+      // Offered only where it is known that the harness reads what is written here.
+      hosted !== false
         ? null
         : el("p", {}, [
             el("a", {
@@ -163,8 +179,10 @@ export async function renderKnowledgeWiki(root, ctx) {
         call("knowledge.summary", { params: { h: ctx.id } }),
       ]);
       if (!list.ok) return errorOf(list);
-      const backends = summary.ok ? (summary.body?.backends ?? []) : [];
-      const hosted = backends.some((b) => b?.tier === "wiki" && b.backend === "thredz");
+      // Null when Home could not say: that is neither here nor in Thredz.
+      const hosted = summary.ok
+        ? (summary.body?.backends ?? []).some((b) => b?.tier === "wiki" && b.backend === "thredz")
+        : null;
       return { list: list.body, hosted };
     },
     draw,
@@ -205,7 +223,9 @@ function drawArticle(host, answer, ctx, page) {
       row.checked ? " · Checked" : null,
       row.updated === null ? null : [" · ", timeNode(row.dated, row.updated, "")],
     ]),
-    el("article", { class: "know-article" }, [mdBlocks(String(body ?? ""))]),
+    typeof body === "string" && body !== ""
+      ? el("article", { class: "know-article" }, [mdBlocks(body)])
+      : el("p", { text: noTextWords(item) }),
   );
   const offers = offersNode(item, {
     harness: ctx.id,
@@ -238,7 +258,13 @@ async function renderArticle(root, ctx, slug) {
       const answer = await call("knowledge.items.get", { params });
       if (answer.ok) return answer.body;
       if (answer.status !== 404) return errorOf(answer);
-      const plain = await api.wikiArticle(ctx.id, slug).catch(() => null);
+      let plain = null;
+      try {
+        plain = await api.wikiArticle(ctx.id, slug);
+      } catch (err) {
+        // Only "not there" says that there is none.
+        if (err?.status !== 404) return { error: { status: err?.status ?? 0 } };
+      }
       return plain === null
         ? { error: { status: 404, message: "Nothing here yet: there is no article by that name." } }
         : { plain };

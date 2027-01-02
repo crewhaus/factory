@@ -47,6 +47,7 @@ import { hrefHarness } from "../router.js";
 import { confirmAction } from "../ui/dialog.js";
 import { emptyFor } from "../ui/empty.js";
 import { announce } from "../ui/live.js";
+import { markIn } from "../ui/marks.js";
 import { panelNav } from "../ui/panels.js";
 import { setPressed, toggleBtn } from "../ui/toggle.js";
 import { clampText, fmtRelativeTime } from "../util.js";
@@ -94,27 +95,22 @@ function idOf(row) {
 // write safety (pure — unit-tested in hangar-ui/src/thredz-views.test.ts)
 // ---------------------------------------------------------------------------
 
-/** What the server's value-shape masker leaves behind. Text carrying it is
- *  not safe to write back — the mask would replace what it hid. */
-export const MASK_MARK = "***";
-
 /**
  * Whether a served article body may be written back at all.
  *
- * Every Thredz article is served through the server's `maskText`, so a body
- * carrying the mask mark is a VIEW rather than the article: saving it would
- * persist `***` over a real span — upstream, in a workspace other people
- * read. The local wiki editor holds exactly this line (`memory-fabric.js`);
+ * Every Thredz article is served masked, so a body carrying a mark is a VIEW
+ * rather than the article: saving it would persist the mark over a real
+ * span — upstream, in a workspace other people read. The local wiki editor holds exactly this line (`memory-fabric.js`);
  * the hosted one is not allowed to be looser.
  */
 export function maskedEditGuard(bodyText) {
-  if (typeof bodyText !== "string" || !bodyText.includes(MASK_MARK)) {
+  if (markIn(bodyText) === null) {
     return { readOnly: false, reason: null };
   }
   return {
     readOnly: true,
     reason:
-      "this body contains a masked credential-shaped span; saving from the console would persist the mask over what it hid — edit this article in the Thredz workspace",
+      "this body contains a masked span; saving from the console would persist the mask over what it hid — edit this article in the Thredz workspace",
   };
 }
 
@@ -270,6 +266,8 @@ async function write(fn, okMessage) {
 // keys and what they reach
 // ---------------------------------------------------------------------------
 
+const NO_WORKSPACE = "This harness has no Thredz workspace.";
+
 /**
  * Each key a harness uses with Thredz: whose it is, where its value comes from (never the
  * value), and what it can read and change. What it can't is a word and the reason, in Thredz's
@@ -277,7 +275,7 @@ async function write(fn, okMessage) {
  */
 export function keysView(status) {
   if (status.declared !== true) {
-    return [el("p", { text: str(status.note, "This harness has no Thredz workspace.") })];
+    return [el("p", { text: str(status.note, NO_WORKSPACE) })];
   }
   const keys = list(status, "identities").map(identityModel);
   const left = leftOutWords(status.leftOut);
@@ -310,19 +308,32 @@ export function keysView(status) {
   ];
 }
 
-/** Read one harness's keys into `host`. Answers what Home said, or null when it said nothing. */
-async function readKeys(host, harness) {
-  host.replaceChildren(
-    el("p", { class: "muted", role: "status", text: "Asking Thredz what each key can do…" }),
-  );
+/** What each key's answer comes to, in a line: for somebody who hears it and stays where they are. */
+export function keysSaid(status) {
+  if (status.declared !== true) return str(status.note, NO_WORKSPACE);
+  const keys = list(status, "identities").map(identityModel);
+  return keys.length === 0
+    ? "No key was found."
+    : keys.map(({ name, reach }) => `${name}: ${reach.toLowerCase()}.`).join(" ");
+}
+
+/**
+ * Read one harness's keys into `host`. Answers what Home said, or null when it said nothing.
+ * `tell` says the wait and the answer, where a person asked for them.
+ */
+async function readKeys(host, harness, tell = () => undefined) {
+  const wait = "Asking Thredz what each key can do…";
+  host.replaceChildren(el("p", { class: "muted", text: wait }));
+  tell(wait);
   const answer = await call("knowledge.thredz.status", { params: { h: harness } });
   if (!answer.ok) {
-    host.replaceChildren(
-      el("p", { role: "status", text: answer.error?.message ?? "Home could not answer." }),
-    );
+    const why = answer.error?.message ?? "Home could not answer.";
+    host.replaceChildren(el("p", { text: why }));
+    if (host.isConnected) tell(why);
     return null;
   }
   host.replaceChildren(...keysView(answer.body).filter((node) => node !== null));
+  if (host.isConnected) tell(keysSaid(answer.body));
   return answer.body;
 }
 
@@ -714,9 +725,9 @@ function editorCard(ctx, slug, article, version, reload) {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     clear(conflict);
-    const stillMasked = maskedEditGuard(body.value);
-    if (stillMasked.readOnly) {
-      toast(stillMasked.reason);
+    // What was read decides. A mark a person types is the server's to compare with what is stored.
+    if (masked.readOnly) {
+      toast(masked.reason);
       return;
     }
     const edit = wikiEditBody(body.value, version, visibility.value, message.value);
@@ -1970,7 +1981,8 @@ function namesSwitch(host) {
       if (host.children.length > 0) return;
       const me = await call("me.get");
       if (host.children.length > 0) return;
-      const may = me.ok && me.body?.can?.["home.settings.manage"] === true;
+      // Where Home did not say, the switch is there, and Home answers it.
+      const may = !me.ok || me.body?.can?.["home.settings.manage"] === true;
       host.append(
         ...(may
           ? [
@@ -2015,7 +2027,7 @@ function checkKeysCard(harnesses) {
       fold.addEventListener("toggle", () => {
         if (!fold.open || asked) return;
         asked = true;
-        void readKeys(body, h.id).then((answer) => {
+        void readKeys(body, h.id, announce).then((answer) => {
           // One that could not be read is asked again the next time it is opened.
           if (answer === null) asked = false;
           else void names.show(answer.index);

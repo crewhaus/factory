@@ -209,8 +209,9 @@ The target is WCAG 2.2 AA, held by tests rather than intentions:
   tables scroll inside a named region a keyboard can reach, so the page
   reflows at 320 px. A background refresh updates rows in place
   (`js/ui/keyed.js`), so an open editor and its typing survive; unsent prose
-  survives a reload in this tab (`js/ui/draft.js`), and a field that can
-  hold a secret is never kept. A wiki draft keeps the version it was typed
+  survives a reload in this tab (`js/ui/draft.js`) for the person who typed
+  it: who is signed in is asked until Home says (`js/person-watch.js`). A
+  field that can hold a secret is never kept. A wiki draft keeps the version it was typed
   against, so a restored one saves against that version and a newer one
   comes back as a conflict instead of being written over. After a spec
   conflict, an edit that needed the spec's name typed asks for it again.

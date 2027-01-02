@@ -19,7 +19,7 @@ import * as router from "../assets/js/router.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { tellChange } from "../assets/js/views/knowledge-dialogs.js";
+import { UNSEEN, tellChange } from "../assets/js/views/knowledge-dialogs.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { mountKnowledgeTab } from "../assets/js/views/knowledge-inspect.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -164,6 +164,9 @@ const heard = async (words: string) => {
   expect(said.join(" | ")).toContain(words);
 };
 
+const STARTS_AGAIN = "The list changed, so it starts again.";
+const NOT_UPDATED = "This page could not be updated. Reload it to see what changed.";
+
 describe("Memory", () => {
   const items = () =>
     home.of("knowledge.items.list").filter((call) => call.query["status"] !== "deleted-restorable");
@@ -233,6 +236,47 @@ describe("Memory", () => {
     await press(page.button("Show more"));
     expect(rows(page).map((n) => n.dataset["item"])).toEqual([mem(9), mem(1)]);
     await heard("The list changed, so it starts again.");
+  });
+
+  test("and when it can't be read again it says so, and not that it started again", async () => {
+    let gone = false;
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      call.query["status"] === "deleted-restorable"
+        ? list([])
+        : call.query["cursor"] === "c1"
+          ? list([fact(9)], { snapshotAt: "two" })
+          : gone
+            ? refused(503, "unavailable", "Home is busy.")
+            : list([fact(1)], { total: 2, next: "c1" });
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    gone = true;
+    await press(page.button("Show more"));
+    expect(rows(page).map((n) => n.dataset["item"])).toEqual([mem(1)]);
+    expect(page.text()).toContain(`The list changed. ${NOT_UPDATED}`);
+    await Bun.sleep(100);
+    expect(said).not.toContain(STARTS_AGAIN);
+  });
+
+  test("read again after a change, it is read as far as it was shown", async () => {
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      call.query["status"] === "deleted-restorable"
+        ? list([])
+        : call.query["cursor"] === "c1"
+          ? list([fact(2)], { total: 2 })
+          : list([fact(1)], { total: 2, next: "c1" });
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    await press(page.button("Show more"));
+    home.event("command.succeeded");
+    await settled(30);
+    expect(items().at(-1)?.query).toEqual({ status: "live", limit: "51" });
+  });
+
+  test("a row opens the inspector, an article's too", async () => {
+    home.answers["knowledge.items.list"] = () => list([article("hours")]);
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    expect(page.link("Article hours")?.attrs["href"]).toBe(
+      `${BASE}/memory?inspect=${encodeURIComponent(`${HRN}/knowledge/wiki~bot~-~hours`)}`,
+    );
   });
 
   test("a filter writes the address, draws the list once, and keeps the reader on it", async () => {
@@ -315,6 +359,9 @@ describe("Memory", () => {
     const page = await open(renderKnowledgeItems, `${BASE}/memory`);
     expect(page.text()).toContain("gone for good on 2 January 2099");
     expect(page.button("Clear working memory…")).toBeDefined();
+    expect(page.button("copy").attrs["aria-label"]).toBe(
+      "Copy the Restore Cleared plan plan-0001 command",
+    );
     await press(page.button("Restore"));
     const dialog = under(fakeBody).find((n) => n.tag === "dialog") as FakeNode;
     const back = under(dialog).find((n) => n.textContent === "Put it back") as FakeNode;
@@ -346,6 +393,57 @@ describe("Memory", () => {
     await settled(30);
     later.mockRestore();
     await heard("Memory updated.");
+  });
+
+  test("a list that can't be read after a change says so, and keeps what it showed", async () => {
+    const offered = [{ op: "forget", supported: true, cliTwin: "crewhaus memory forget mem_1" }];
+    const cleared = fact(0, {
+      id: "plans~bot~-~plan-0001@0123456789ab",
+      ref: { store: "plans", backend: "local", spec: "bot", localId: "plan-0001" },
+      lifecycle: "deleted-restorable",
+      operations: [
+        {
+          op: "restore",
+          supported: true,
+          cliTwin: "crewhaus state restore --trash 2026-07-13T19-04-12",
+        },
+      ],
+    });
+    let gone = false;
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      gone
+        ? refused(503, "unavailable", "Home is busy.")
+        : list(
+            call.query["status"] === "deleted-restorable"
+              ? [cleared]
+              : [fact(1, { operations: offered })],
+          );
+    home.answers["knowledge.working.restore"] = () => {
+      gone = true;
+      return changed();
+    };
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    await press(page.button("Restore"));
+    await press(under(fakeBody).find((n) => n.textContent === "Put it back") as FakeNode);
+    expect(page.text()).toContain(`Put back. ${NOT_UPDATED}`);
+    await heard(`Put back. ${NOT_UPDATED}`);
+    // Once it can be read, the page says nothing of that any more.
+    gone = false;
+    home.event("command.succeeded");
+    await settled(30);
+    expect(page.text()).not.toContain(NOT_UPDATED);
+  });
+
+  test("what could not be read is not said to be a no", async () => {
+    home.answers["me.get"] = () => refused(503, "unavailable", "Home is busy.");
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      call.query["status"] === "deleted-restorable"
+        ? refused(503, "unavailable", "Home is busy.")
+        : list([fact(1)]);
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    expect(page.text()).not.toContain("Facts are hidden");
+    expect(page.button("Clear working memory…")).toBeDefined();
+    expect(page.text()).toContain("Home could not read what was cleared and can be restored.");
   });
 
   test("a reader who may not read content is told that facts are hidden", async () => {
@@ -411,6 +509,19 @@ describe("Summary", () => {
     expect(page.text()).not.toContain("Needs a look");
   });
 
+  test("a harness that keeps its memory in Thredz is never said to have kept nothing", async () => {
+    const none = (backend: string) =>
+      summary({ total: 0, stores: {}, backends: [{ tier: "wiki", backend, message: "." }] });
+    home.answers["knowledge.summary"] = () => none("local");
+    expect((await open(renderKnowledgeSummary, BASE)).text()).toContain(
+      "This harness hasn't kept anything yet.",
+    );
+    home.answers["knowledge.summary"] = () => none("thredz");
+    const page = await open(renderKnowledgeSummary, BASE);
+    expect(page.text()).not.toContain("hasn't kept anything");
+    expect(page.text()).toContain("once Home has looked there");
+  });
+
   test("an article saved here goes to Thredz against the version on screen", async () => {
     const offer = [{ op: "save-to-thredz", supported: true, cliTwin: null }];
     const items = [article("billing", { version: 4, operations: offer })];
@@ -424,6 +535,9 @@ describe("Summary", () => {
     const page = await open(renderKnowledgeSummary, BASE);
     expect(page.text()).toContain("Needs a look");
     expect(page.text()).toContain("One article is damaged.");
+    expect(page.all("button").map((n) => n.attrs["aria-label"])).toContain(
+      "Copy the Save Article billing to Thredz command",
+    );
     await press(page.button("Save to Thredz…"));
     const go = under(fakeBody).find((n) => n.textContent === "Save to Thredz") as FakeNode;
     const reads = home.of("knowledge.summary").length;
@@ -473,6 +587,106 @@ describe("Wiki", () => {
       .find((n) => n.attrs["aria-label"] === "Kept here, not read by this harness");
     expect(part?.textContent).toContain("Article hours");
     expect(part?.textContent).not.toContain("Hours in Thredz");
+  });
+
+  test("a next page of a list that changed starts it again, as far as it was shown", async () => {
+    home.answers["knowledge.summary"] = summaryWith("local");
+    let since = false;
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      since
+        ? list([article("new")], { snapshotAt: "two" })
+        : call.query["cursor"] === "c1"
+          ? list([article("two")], { total: 3, next: "c2" })
+          : list([article("one")], { total: 3, next: "c1" });
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki`);
+    await press(page.button("Show more"));
+    expect(page.link("Article two")).toBeDefined();
+    since = true;
+    await press(page.button("Show more"));
+    expect([page.link("Article new") !== undefined, page.link("Article one")]).toEqual([
+      true,
+      undefined,
+    ]);
+    expect(home.of("knowledge.items.list").at(-1)?.query).toEqual({ type: "wiki", limit: "51" });
+    await heard(STARTS_AGAIN);
+  });
+
+  test("an empty list of a wiki in Thredz never says that there are no articles", async () => {
+    const filtered = { empty: { reason: "filtered", remedy: "Remove a filter." } };
+    home.answers["knowledge.items.list"] = () => list([], filtered);
+    home.answers["knowledge.summary"] = summaryWith("thredz");
+    const there = await open(renderKnowledgeWiki, `${BASE}/wiki`);
+    expect(there.text()).toContain("Home has no article names from Thredz.");
+    expect(there.text()).toContain("looking is turned off in Connections, Thredz.");
+    expect(there.text()).not.toMatch(/No articles yet|add one|crewhaus wiki write/);
+    home.answers["knowledge.summary"] = summaryWith("local");
+    const here = await open(renderKnowledgeWiki, `${BASE}/wiki`);
+    expect(here.text()).toContain("No articles yet.");
+    expect(here.text()).toContain("crewhaus wiki write");
+  });
+
+  test("where Home can't say where the wiki is kept, the page claims neither and offers no writing", async () => {
+    home.answers["knowledge.summary"] = () => refused(503, "unavailable", "Home is busy.");
+    home.answers["knowledge.items.list"] = () => list([article("hours")]);
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki`);
+    expect(page.text()).toContain("Home could not tell where this harness keeps its wiki.");
+    expect(page.link("Article hours")).toBeDefined();
+    expect(page.link("Write an article")).toBeUndefined();
+    home.answers["knowledge.items.list"] = () => list([]);
+    expect((await open(renderKnowledgeWiki, `${BASE}/wiki`)).text()).not.toMatch(
+      /No articles yet|add one/,
+    );
+  });
+
+  test("one about a person has no page to link to, and its page says why it has no text", async () => {
+    const personal = article("p4c31b58877d7cdd2", { category: "person", title: "Personal data" });
+    home.answers["knowledge.summary"] = summaryWith("local");
+    home.answers["knowledge.items.list"] = () => list([personal]);
+    const wiki = await open(renderKnowledgeWiki, `${BASE}/wiki`);
+    expect(wiki.link("Personal data")?.attrs["href"]).toContain("?inspect=");
+    home.answers["knowledge.items.get"] = () => ({ body: { item: personal } });
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki/p4c31b58877d7cdd2`);
+    expect(page.all("article")).toEqual([]);
+    expect(page.text()).toContain("This is personal data, so what it says isn't shown.");
+  });
+
+  test("an article that could not be read is not read another way", async () => {
+    home.restore();
+    home = installFakeHome(
+      { "knowledge.items.get": () => refused(503, "unavailable", "Home is busy.") },
+      { [`/api/h/${HRN}/memory/wiki/hours`]: { title: "Hours", body: "Nine to five." } },
+    );
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki/hours`);
+    expect(page.text()).not.toContain("Nine to five.");
+    expect(page.text()).toContain("Home is busy.");
+  });
+
+  test("there is no article by a name only when Home says that there is none", async () => {
+    home.answers["knowledge.items.get"] = () => refused(404, "item_unknown", "No item.");
+    const none = "there is no article by that name";
+    expect((await open(renderKnowledgeWiki, `${BASE}/wiki/hours`)).text()).toContain(none);
+    const given = globalThis.fetch;
+    globalThis.fetch = (async (path: string, init?: RequestInit) =>
+      String(path).includes("/memory/wiki/")
+        ? new Response("{}", { status: 503 })
+        : given(path, init)) as typeof fetch;
+    try {
+      const page = await open(renderKnowledgeWiki, `${BASE}/wiki/hours`);
+      expect(page.text()).not.toContain(none);
+      expect(page.text()).toContain("Can't reach Home right now.");
+    } finally {
+      globalThis.fetch = given;
+    }
+  });
+
+  test("the name typed before a deletion is the one it is registered under", async () => {
+    const operations = [{ op: "erase", supported: true, cliTwin: null }];
+    home.answers["knowledge.items.get"] = () => ({
+      body: { item: article("hours", { operations }), body: "Nine." },
+    });
+    const page = await open(renderKnowledgeWiki, `${BASE}/wiki/hours`);
+    await press(page.button("Delete personal data…"));
+    expect(fakeBody.textContent).toContain("Type registered to confirm");
   });
 
   test("an article is asked for by the harness's spec and its name; what it offers is drawn", async () => {
@@ -567,10 +781,101 @@ describe("Search", () => {
     expect(other.text()).not.toContain("Terms");
   });
 
+  test("and finds it narrowed as it was, with the kind it is narrowed to in sight", async () => {
+    home.answers["search.query"] = () => answer([hit("Terms")]);
+    const first = await open(renderKnowledgeSearch, `${BASE}/search`);
+    await ask(first, WORDS);
+    const kindOf = (page: typeof first) => {
+      const node = page.all("select")[0] as FakeNode;
+      return {
+        value: node.value,
+        hidden: node.parentNode?.hidden,
+        rows: node.children.map((n) => n.textContent),
+      };
+    };
+    const narrow = async (page: typeof first, to: string) => {
+      const node = page.all("select")[0] as FakeNode;
+      node.value = to;
+      node.fire("change");
+      await settled();
+    };
+    await narrow(first, "facts");
+    const again = await open(renderKnowledgeSearch, `${BASE}/search`);
+    expect(home.of("search.query").at(-1)?.body).toMatchObject({ q: WORDS, kinds: ["facts"] });
+    const shown = { value: "facts", hidden: false, rows: ["Every kind", "Facts (1)"] };
+    expect(kindOf(again)).toEqual(shown);
+    // It can be widened from there, and a reader who comes back finds that too.
+    await narrow(again, "");
+    expect(home.of("search.query").at(-1)?.body).toEqual({ q: WORDS, harness: HRN, limit: 20 });
+    expect(kindOf(await open(renderKnowledgeSearch, `${BASE}/search`))).toEqual({
+      ...shown,
+      value: "",
+    });
+  });
+
+  test("says what is kept of what is typed, for somebody it is kept for", async () => {
+    const hint = (page: Awaited<ReturnType<typeof open>>) =>
+      page.all("p").find((n) => n.id === "know-search-kept")?.textContent ?? "";
+    const known = hint(await open(renderKnowledgeSearch, `${BASE}/search`));
+    expect(known).toBe(
+      "What you type is sent to Home only. This tab remembers your last search until you close or reload it.",
+    );
+    home.answers["me.get"] = () => refused(503, "unavailable", "Home is busy.");
+    const unknown = hint(await open(renderKnowledgeSearch, `${BASE}/search`));
+    expect(unknown).toBe("What you type is sent to Home only.");
+  });
+
+  test("a next page of an answer that changed starts it again, and repeats no result", async () => {
+    const two = [hit("One"), hit("Two", { ref: `${HRN}/knowledge/${mem(2)}` })];
+    for (const [what, second] of [
+      ["the first page again", answer(two, { total: 3, next: "n1" })],
+      ["another number of results", answer([hit("New", { ref: "x/knowledge/y" })], { total: 9 })],
+    ] as const) {
+      said.length = 0;
+      home.answers["search.query"] = (call: HomeCall) =>
+        (call.body as Over)["cursor"] === undefined
+          ? answer(two, { total: 3, next: "n1" })
+          : second;
+      const page = await open(renderKnowledgeSearch, `${BASE}/search`);
+      await ask(page, "terms");
+      await press(page.button("Show more"));
+      const titles = page.links().map(([words]) => words);
+      expect([what, titles]).toEqual([what, ["One", "Two"]]);
+      await heard(STARTS_AGAIN);
+      expect(said.join(" ")).not.toMatch(/\d of \d shown/);
+    }
+  });
+
+  test("a search that failed says whose results are on the page, and why in Home's words", async () => {
+    home.answers["search.query"] = () => refused(503, "unavailable", "Home is busy.");
+    const page = await open(renderKnowledgeSearch, `${BASE}/search`);
+    await ask(page, "terms");
+    expect(page.text()).toContain(
+      "Home could not search now: Home is busy. Try again in a moment.",
+    );
+    home.answers["search.query"] = (call: HomeCall) =>
+      (call.body as Over)["cursor"] === undefined
+        ? answer([hit("One")], { total: 2, next: "n1" })
+        : answer([hit("Two", { ref: `${HRN}/knowledge/${mem(2)}` })], { total: 2 });
+    await ask(page, "terms");
+    expect(page.text()).not.toContain("could not search");
+    const found = home.answers["search.query"];
+    home.answers["search.query"] = () => refused(503, "unavailable", "Home is busy.");
+    await ask(page, "others");
+    expect(page.link("One")).toBeDefined();
+    expect(page.text()).toContain("These are the results of the search before.");
+    // More of them is more of that search.
+    home.answers["search.query"] = found;
+    await press(page.button("Show more"));
+    expect(home.of("search.query").at(-1)?.body).toMatchObject({ q: "terms", cursor: "n1" });
+  });
+
   test("a kind narrows it, a next page is added, and nothing found says so", async () => {
     home.answers["search.query"] = (call: HomeCall) => {
       const body = call.body as Over;
-      if (body["cursor"] === "n1") return answer([hit("Two")], { total: 2 });
+      if (body["cursor"] === "n1") {
+        return answer([hit("Two", { ref: `${HRN}/knowledge/${mem(2)}` })], { total: 2 });
+      }
       return answer([hit("One")], { total: 2, next: "n1" });
     };
     const page = await open(renderKnowledgeSearch, `${BASE}/search`);
@@ -630,6 +935,32 @@ describe("Usage", () => {
   });
 });
 
+describe("Usage, when it changed", () => {
+  test("a next page starts all three again, as far as each was shown", async () => {
+    let since = false;
+    home.answers["knowledge.summary"] = () => ({ body: { usageRecorded: true } });
+    home.answers["knowledge.items.list"] = (call: HomeCall) => {
+      if (call.query["used"] !== "most") return list([]);
+      if (since) return list([fact(7)], { snapshotAt: "two" });
+      return call.query["cursor"] === undefined
+        ? list([fact(1)], { total: 3, next: "u1" })
+        : list([fact(2)], { total: 3, next: "u2" });
+    };
+    const page = await open(renderKnowledgeUsage, `${BASE}/usage`);
+    await press(page.button("Show more: used most"));
+    since = true;
+    await press(page.button("Show more: used most"));
+    expect([page.link("Fact 7") !== undefined, page.link("Fact 1")]).toEqual([true, undefined]);
+    const limits = home.of("knowledge.items.list").slice(-3);
+    expect(limits.map((call) => [call.query["used"], call.query["limit"]])).toEqual([
+      ["most", "21"],
+      ["idle", "20"],
+      ["older", "20"],
+    ]);
+    await heard(STARTS_AGAIN);
+  });
+});
+
 describe("the inspector's views", () => {
   const reopened: [string | null, unknown][] = [];
   async function tab(name: string, item: string) {
@@ -664,6 +995,46 @@ describe("the inspector's views", () => {
     await press(under(fakeBody).find((n) => n.textContent === "Mark it") as FakeNode);
     expect(home.of("knowledge.facts.mark")[0]?.body).toEqual({ category: "person" });
     expect(reopened).toEqual([[`${HRN}/knowledge/${handle}`, undefined]]);
+  });
+
+  test("what is put back from the trash has another id there, so the panel closes", async () => {
+    const id = "plans~bot~-~plan-0001@0123456789ab";
+    const operations = [
+      {
+        op: "restore",
+        supported: true,
+        cliTwin: "crewhaus state restore --trash 2026-07-13T19-04-12",
+      },
+    ];
+    const ref = { store: "plans", backend: "local", spec: "bot", localId: "plan-0001" };
+    const item = fact(1, { id, ref, operations, lifecycle: "deleted-restorable" });
+    home.answers["knowledge.items.get"] = () => ({ body: { item } });
+    home.answers["knowledge.working.restore"] = () => changed({ item: id });
+    const content = await tab("summary", id);
+    await press(buttons(content)[0] as FakeNode);
+    await press(under(fakeBody).find((n) => n.textContent === "Put it back") as FakeNode);
+    expect(reopened).toEqual([[null, undefined]]);
+  });
+
+  test("the name typed before a deletion is the one it is registered under", async () => {
+    home.restore();
+    const operations = [{ op: "erase", supported: true, cliTwin: null }];
+    home = installFakeHome(
+      {
+        "knowledge.items.get": () => ({
+          body: { item: fact(1, { operations, category: "person" }) },
+        }),
+      },
+      {
+        [`/api/h/${HRN}`]: {
+          entry: { specName: "registered" },
+          inventory: { specName: "bot" },
+        },
+      },
+    );
+    const content = await tab("summary", mem(1));
+    await press(buttons(content)[0] as FakeNode);
+    expect(fakeBody.textContent).toContain("Type registered to confirm");
   });
 
   test("something in a space or of a role says whose it is, and never links the Thredz page", async () => {
@@ -716,6 +1087,24 @@ describe("the inspector's views", () => {
     expect(home.of("knowledge.evidence.keep")[0]?.params).toEqual({ h: HRN, item: mem(1) });
     expect(content.textContent).toContain("This conversation is kept.");
     await heard("The conversation is kept.");
+  });
+
+  test("a conversation nobody saw kept is not called kept; a right nobody could read hides nothing", async () => {
+    home.answers["me.get"] = () => refused(503, "unavailable", "Home is busy.");
+    home.answers["knowledge.items.why"] = () => ({
+      body: {
+        item: mem(1),
+        why: "From a conversation.",
+        origin: { kind: "conversation", session: "sess_0123456789abcdef" },
+        evidence: { status: "available", evictsAt: "2099-01-02T00:00:00.000Z" },
+      },
+    });
+    home.answers["knowledge.evidence.keep"] = () => changed({}, { state: "unknown" });
+    const content = await tab("why", mem(1));
+    await press(buttons(content).find((n) => n.textContent === "Keep it") as FakeNode);
+    expect(content.textContent).toContain(UNSEEN);
+    await Bun.sleep(100);
+    expect(said.join(" | ")).not.toContain("is kept");
   });
 
   test("a use that is not on record is said with its reason, and no footnote about runs", async () => {

@@ -44,6 +44,7 @@ import {
 import { hrefHarness } from "../router.js";
 import { confirmAction } from "../ui/dialog.js";
 import { bindDraft, draftKey } from "../ui/draft.js";
+import { markIn } from "../ui/marks.js";
 import { panelNav } from "../ui/panels.js";
 import { fmtCount, fmtPct, fmtRelativeTime, fmtUsd, usdFromMicros } from "../util.js";
 import { writeTwin } from "./control.js";
@@ -68,18 +69,6 @@ export const PANEL_IDS = Object.freeze(PANELS.map(([id]) => id));
 // ---------------------------------------------------------------------------
 
 const DAY_MS = 86_400_000;
-
-/** What the server's value-shape masker leaves behind. Text carrying it is
- *  not safe to write back — the mask would replace what it hid. */
-const MASK_MARK = "***";
-
-/**
- * What the harness env scrubber leaves behind: a value from the harness's env,
- * secret or not, served as its variable's name in guillemets. Any name without
- * a space counts, because an inherited variable can be `ProgramFiles(x86)`.
- * A real `«word»` also matches, and refusing that costs only an edit here.
- */
-const SCRUB_MARK = /«[^«»\s]+»/;
 
 /** Human TTL countdown for a fact. Null when the fact has no expiry. */
 export function ttlLabel(expiresInMs) {
@@ -131,8 +120,7 @@ export function editorGate({ existing, article }) {
     return { canSave: false, status: "too long", why: "This article is too long to edit here." };
   }
   const title = typeof article.title === "string" ? article.title : "";
-  const hidden = (text) => text.includes(MASK_MARK) || SCRUB_MARK.test(text);
-  if (hidden(article.body) || hidden(title)) {
+  if (markIn(article.body) !== null || markIn(title) !== null) {
     return {
       canSave: false,
       status: "hidden text",

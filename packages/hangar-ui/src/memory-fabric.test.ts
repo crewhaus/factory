@@ -290,6 +290,24 @@ describe("editorGate", () => {
     }
   });
 
+  test("a value hidden for its name cannot be saved back either", () => {
+    const body = `{"password": "${["[redac", "ted]"].join("")}"}`;
+    expect(fabric.editorGate({ existing: true, article: { ...article, body } })).toEqual(
+      hiddenText,
+    );
+  });
+
+  test("the marks are the ones the server leaves", () => {
+    const pattern = (path: string): string => {
+      const source = readFileSync(new URL(path, import.meta.url), "utf8");
+      return /\nconst MARK_RE = (\/.+\/);\n/.exec(source)?.[1] ?? `no MARK_RE in ${path}`;
+    };
+    expect(pattern("../assets/js/ui/marks.js")).toBe(
+      pattern("../../hangar-server/src/masked-values.ts"),
+    );
+    expect(pattern("../assets/js/ui/marks.js")).toStartWith("/");
+  });
+
   test("a quotation in spaced guillemets is ordinary text", () => {
     const body = "Elle a dit « bonjour » et «\u00a0merci\u00a0».";
     expect(fabric.editorGate({ existing: true, article: { ...article, body } }).canSave).toBe(true);

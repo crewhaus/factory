@@ -6,9 +6,11 @@ import {
   clearDraft,
   decodeVersioned,
   draftKey,
+  draftsWaiting,
   encodeVersioned,
   keepDraftsFor,
   restore,
+  somebodySignedIn,
   stash,
   waitForPerson,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -271,6 +273,66 @@ describe("whose a draft is", () => {
     const storage = typed();
     keepDraftsFor(BEN, { storage: memoryStorage() });
     expect(restore(ADVICE, { storage })).toBeNull();
+  });
+});
+
+describe("while Home has not said who is here", () => {
+  const KEY = draftKey("h/hrn_1/advisor/a1", "comment");
+  /** A tab that was just loaded: nobody is known, and nobody was. */
+  const loaded = (storage = memoryStorage()) => {
+    keepDraftsFor(null, { storage: memoryStorage() });
+    waitForPerson();
+    return storage;
+  };
+
+  test("what is typed waits, and is in the storage once a later check says who it is", () => {
+    const storage = loaded();
+    expect(stash(KEY, "half a comment", { storage }).ok).toBe(true);
+    expect([storage.data.size, draftsWaiting()]).toEqual([0, true]);
+    // No sign-in was asked for in between, so it is theirs, and so is the page.
+    expect(keepDraftsFor(ANA, { storage })).toBe(false);
+    expect([restore(KEY, { storage }), draftsWaiting()]).toEqual(["half a comment", false]);
+  });
+
+  test("and then a sign-in is asked for: it is nobody's, and the page is not for who comes", () => {
+    for (const who of [BEN, ANA]) {
+      const storage = loaded();
+      stash(KEY, "half a comment", { storage });
+      waitForPerson();
+      // The field still holds it, and every key pressed in it would keep all of it.
+      expect(stash(KEY, "half a comment, and more", { storage }).ok).toBe(false);
+      somebodySignedIn();
+      expect([who, keepDraftsFor(who, { storage })]).toEqual([who, true]);
+      expect([restore(KEY, { storage }), storage.data.has(KEY)]).toEqual([null, false]);
+      // From here on the page is theirs.
+      stash(KEY, "my own", { storage });
+      expect([keepDraftsFor(who, { storage }), restore(KEY, { storage })]).toEqual([
+        false,
+        "my own",
+      ]);
+    }
+  });
+
+  test("on a page that was somebody's until their session ended, it is theirs at once", () => {
+    const storage = anas();
+    waitForPerson();
+    stash(KEY, "after it ended", { storage });
+    expect([storage.data.get(KEY), restore(KEY, { storage })]).toEqual(["after it ended", null]);
+    somebodySignedIn();
+    // Whoever this is, it is not known to be Ana.
+    stash(KEY, "by who came", { storage });
+    expect(storage.data.get(KEY)).toBe("after it ended");
+    expect(keepDraftsFor(BEN, { storage })).toBe(true);
+    expect([restore(KEY, { storage }), storage.data.has(KEY)]).toEqual([null, false]);
+  });
+
+  test("the page says it is another's for everyone but who it was for", () => {
+    const storage = anas();
+    expect(keepDraftsFor(ANA, { storage })).toBe(false);
+    waitForPerson();
+    expect(keepDraftsFor(ANA, { storage })).toBe(false);
+    expect(keepDraftsFor(BEN, { storage })).toBe(true);
+    expect(keepDraftsFor(null, { storage })).toBe(false);
   });
 });
 

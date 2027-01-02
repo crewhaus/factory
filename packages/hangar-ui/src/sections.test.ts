@@ -14,6 +14,8 @@ import * as routerModule from "../assets/js/router.js";
 import * as sectionsModule from "../assets/js/sections/index.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { SHAPE_ACCENTS } from "../assets/js/shapes.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { PANEL_IDS } from "../assets/js/views/memory-fabric.js";
 
 type Gate = { shapes: string[]; why: string; plain?: string };
 type Row = {
@@ -163,6 +165,25 @@ describe("the sections", () => {
       sub: "wiki",
       wikiSlug: "notes",
     });
+  });
+
+  test("Memory is the list, and the older panels under their own names", () => {
+    const knowledge = SECTIONS.find((s) => s.id === "knowledge") as Section;
+    const memory = knowledge.views.find((r) => r.id === "memory") as Row;
+    const render = memory.render as (modules: unknown, root: null, ctx: unknown) => string;
+    const modules = [
+      { renderKnowledgeItems: () => "the list", renderMemoryTools: () => "the panels" },
+      { PANEL_IDS },
+    ];
+    const at = (address: string) =>
+      render(modules, null, { route: router.parseRoute(`#/h/x/knowledge/memory${address}`) });
+    expect(PANEL_IDS.length).toBeGreaterThan(4);
+    for (const id of PANEL_IDS) expect([id, at(`/${id}`)]).toEqual([id, "the panels"]);
+    expect([at(""), at("/nothing-has-this-name"), at("?type=wiki")]).toEqual([
+      "the list",
+      "the list",
+      "the list",
+    ]);
   });
 });
 

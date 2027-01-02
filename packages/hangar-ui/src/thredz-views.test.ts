@@ -19,7 +19,6 @@ import { join } from "node:path";
 import { resetDiscovery } from "../assets/js/v1.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import {
-  MASK_MARK,
   keyStanding,
   maskedEditGuard,
   proxyState,
@@ -33,10 +32,17 @@ import {
   clearFakeDom,
   fakeBody,
   installFakeDom,
+  said,
   settled,
   under,
 } from "./__test__/fake-dom";
 import { type HomeCall, changed, installFakeHome, refused } from "./__test__/fake-home";
+
+/** Wait until the live region has said something with these words in it. */
+const heard = async (words: string) => {
+  for (let i = 0; i < 200 && !said.some((line) => line.includes(words)); i++) await Bun.sleep(5);
+  expect(said.join(" | ")).toContain(words);
+};
 
 const VIEW_PATH = join(import.meta.dir, "..", "assets", "js", "views", "thredz.js");
 
@@ -119,10 +125,12 @@ describe("maskedEditGuard", () => {
   test("a body carrying the mask mark is read-only, and it says why", () => {
     // Served text is MASKED. Saving it back would persist `***` over the
     // real span — upstream, in a workspace other people read.
-    const guard = maskedEditGuard(`export GITHUB_TOKEN=${MASK_MARK}\nrestart the worker`);
-    expect(guard.readOnly).toBe(true);
-    expect(String(guard.reason)).toContain("persist the mask");
-    expect(String(guard.reason)).toContain("Thredz workspace");
+    for (const mark of ["***", "[redacted]", "«GITHUB_TOKEN»"]) {
+      const guard = maskedEditGuard(`export GITHUB_TOKEN=${mark}\nrestart the worker`);
+      expect([mark, guard.readOnly]).toEqual([mark, true]);
+      expect(String(guard.reason)).toContain("persist the mask");
+      expect(String(guard.reason)).toContain("Thredz workspace");
+    }
   });
 
   test("an ordinary body is editable, and a missing one is not a crash", () => {
@@ -371,6 +379,21 @@ describe("the Thredz page as Home answers it", () => {
       ]);
       expect(root.textContent).toContain("The crew's key");
       expect(toggle()?.attrs["aria-pressed"]).toBe("false");
+      // Whoever pressed it stays on that line, and hears what came of it.
+      await heard("The crew's key: reachable.");
+    });
+
+    test("the wait and a failure are heard too", async () => {
+      const { open } = await connections({ "home.settings.manage": true });
+      let answer: (given: unknown) => void = () => undefined;
+      home.answers["knowledge.thredz.status"] = () =>
+        new Promise((done) => {
+          answer = done;
+        }) as never;
+      await open();
+      await heard("Asking Thredz what each key can do…");
+      answer(refused(503, "unavailable", "Home is busy."));
+      await heard("Home is busy.");
     });
 
     test("the switch says what Home did, and goes back when Home refused", async () => {
@@ -385,6 +408,14 @@ describe("the Thredz page as Home answers it", () => {
       await settled();
       expect(toggle()?.attrs["aria-pressed"]).toBe("true");
       expect(root.textContent).toContain("Ask an owner.");
+    });
+
+    test("where Home could not say who may change it, nobody is told that they can't", async () => {
+      const { root, open, toggle } = await connections({});
+      home.answers["me.get"] = () => refused(503, "unavailable", "Home is busy.");
+      await open();
+      expect(toggle()).toBeDefined();
+      expect(root.textContent).not.toContain("An owner can change this.");
     });
 
     test("a person who can't change it reads how it is set", async () => {

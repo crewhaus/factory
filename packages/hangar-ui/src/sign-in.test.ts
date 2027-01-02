@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { ApiError, api, onUnauthorized } from "../assets/js/api.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { personNow } from "../assets/js/assistant/ask.js";
+import { onSomebodyElse, personNow } from "../assets/js/assistant/ask.js";
 import {
   QUESTION_DRAFT,
   TRANSCRIPT,
@@ -445,6 +445,36 @@ describe("two people, one after the other in one tab", () => {
     expect(DRAFTS.map((key) => restore(key))).toEqual(["ANA-TEXT", "ANA-TEXT"]);
   });
 
+  test("a check that failed is no answer: whoever comes next is told apart when one succeeds", async () => {
+    let loadedAgain = 0;
+    onSomebodyElse(() => {
+      loadedAgain += 1;
+    });
+    try {
+      for (const [who, times] of [
+        [ANA, 0],
+        [BEN, 1],
+      ] as const) {
+        const later = spyOn(Date, "now").mockReturnValue(Date.now() + 10_800_000 * (times + 1));
+        expect(await recover()).toBe(true);
+        later.mockRestore();
+        now = who;
+        respond = () => refusal(503, "unavailable");
+        resetDiscovery();
+        expect(await personNow()).toBeNull();
+        expect([who, loadedAgain]).toEqual([who, 0]);
+        respond = home;
+        resetDiscovery();
+        // Whatever asks next, the page and what was typed on it are compared there.
+        expect(await personNow()).toBe(who);
+        expect([who, loadedAgain]).toEqual([who, times]);
+        expect(drafts()).toEqual(times === 0 ? DRAFTS : []);
+      }
+    } finally {
+      onSomebodyElse(null);
+    }
+  });
+
   test("when Home does not say who it is, nothing is shown, and nobody else's is given up", async () => {
     respond = () => refusal(503, "unavailable");
     resetDiscovery();
@@ -489,10 +519,15 @@ describe("two people, one after the other in one tab", () => {
         new RegExp(`const ${name} = async \\(\\) => \\{[^}]*await meetPerson\\(\\)`),
       );
     }
-    // The start draws the shell after the answer, and a return to another person's page loads
-    // it again instead of drawing over it.
+    // The start draws the shell after the answer. A return draws nothing over another person's
+    // page, which is loaded again, and covers the page while nobody can say whose it is.
     expect(app).toMatch(/await meetPerson\(\);\s*renderShell\(/);
-    expect(app).toMatch(/if \(await meetPerson\(\)\) \{\s*window\.location\.reload\(\);\s*return;/);
+    expect(app).toMatch(
+      /somebodySignedIn\(\);\s*if \(\(await meetPerson\(\)\) === null\) await coverUntilKnown\(\);\s*if \(leaving\) return;/,
+    );
+    expect(app).toMatch(
+      /onSomebodyElse\(\(\) => \{\s*leaving = true;\s*window\.location\.reload\(\);/,
+    );
     expect(app.match(/meetPerson\(\)/g)).toHaveLength(3);
     const ends = [...app.matchAll(/onSignedIn: ([^\n]*)/g)].map(([, to]) => to);
     expect(ends).toEqual(["() => {", "start });", "start });"]);

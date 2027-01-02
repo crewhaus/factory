@@ -3814,3 +3814,7 @@ dialog.assistant-full .assistant-body {
   max-width: 100%;
   text-decoration: underline;
 }
+/* Over a page while nobody can say whose it is: nothing of it shows through. */
+dialog.cover::backdrop {
+  background: var(--bg, Canvas);
+}

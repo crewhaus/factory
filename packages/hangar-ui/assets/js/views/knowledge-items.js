@@ -45,7 +45,7 @@ import {
   statesShown,
   storeWord,
 } from "./knowledge-models.js";
-import { errorFor, livePage, reader, timeNode } from "./project-live.js";
+import { NOT_UPDATED, errorFor, livePage, reader, timeNode } from "./project-live.js";
 
 // ---------------------------------------------------------------------------
 // What every Knowledge page shares
@@ -71,11 +71,18 @@ export const knowledgeWants = (event) => WANTED.has(event);
 /** The address of the page under any open inspector. */
 export const pageHash = () => withoutInspect(pageNow());
 
-/** What Home says this person can do on some harness. It hides a control, and proves nothing. */
+/**
+ * What Home says this person can do on some harness, or null when it did not say. It hides a
+ * control, and proves nothing.
+ */
 export async function canOf() {
   const me = await call("me.get");
-  return me.ok && typeof me.body?.can === "object" && me.body.can !== null ? me.body.can : {};
+  if (!me.ok) return null;
+  return typeof me.body?.can === "object" && me.body.can !== null ? me.body.can : {};
 }
+
+/** Whether a control for it is drawn: Home answers for one it could not say this of before. */
+export const mayTry = (can, permission) => can === null || can[permission] === true;
 
 export const errorOf = (answer) => ({
   error: { status: answer.status, message: answer.error?.message },
@@ -100,8 +107,10 @@ export function knowledgePage(root, ctx, { title, lead, above = [], name, read, 
   clear(root);
   const heading = el("h2", { tabindex: "-1", text: title });
   const body = el("div", { class: "project-page know-page" }, [skeleton(4)]);
-  for (const node of [heading, lead === undefined ? null : el("p", { text: lead }), ...above, body])
-    if (node !== null) root.appendChild(node);
+  /** What a change did, while the page under it is older than that. Its dialog says it aloud. */
+  const older = el("p", { class: "know-status" });
+  const parts = [heading, lead === undefined ? null : el("p", { text: lead }), ...above, older];
+  for (const node of [...parts, body]) if (node !== null) root.appendChild(node);
   const page = livePage({
     ctx,
     heading,
@@ -114,12 +123,19 @@ export function knowledgePage(root, ctx, { title, lead, above = [], name, read, 
       // The change a person just made is said by its dialog, and not talked over.
       updated: () => (justTold() ? null : `${label ?? title} updated.`),
     },
-    read: reader(read),
+    read: reader(async () => {
+      const answer = await read();
+      if (answer.error === undefined) older.textContent = "";
+      return answer;
+    }),
     draw: (host, answer, live) => {
       if (answer.error !== undefined) host.appendChild(errorFor(answer.error, live));
       else draw(host, answer, live);
     },
   });
+  page.tell = (words) => {
+    older.textContent = words;
+  };
   return { page, heading, body };
 }
 
@@ -149,7 +165,7 @@ export function itemRow(row, more = []) {
     el("span", { class: "chip", text: row.kind }),
     " ",
     el("a", {
-      href: row.article ?? row.href,
+      href: row.href,
       dataset: { focus: `open-${row.id}` },
       text: row.title,
     }),
@@ -181,8 +197,12 @@ export function itemRow(row, more = []) {
  * The button that adds the next page to a list. `read(cursor)` answers a page, and `add(page)`
  * draws it and answers its first new node. Focus goes there, and how many there are now is
  * said once.
+ *
+ * `isOther(page)` says that the answer is of another list than the one on screen: something
+ * changed since, that place is in no list any more, and Home answered its first page. Then
+ * `live`, the page, is read again from the start.
  */
-export function moreButton({ next, read, add, again, label = "Show more", said }) {
+export function moreButton({ next, read, add, isOther, live, label = "Show more", said }) {
   let cursor = next;
   const status = el("span", { class: "muted", role: "status" });
   const button = el("button", { class: "btn", type: "button", text: label });
@@ -196,7 +216,11 @@ export function moreButton({ next, read, add, again, label = "Show more", said }
       status.textContent = answer.error?.message ?? "Home could not read more.";
       return;
     }
-    if (again?.(answer.body) === true) return;
+    if (isOther(answer.body)) {
+      if (await live.refresh()) announce("The list changed, so it starts again.");
+      else status.textContent = `The list changed. ${NOT_UPDATED}`;
+      return;
+    }
     const first = add(answer.body);
     cursor = answer.body.next;
     first?.focus();
@@ -308,21 +332,24 @@ const count = (n) => `${n} ${n === 1 ? "item" : "items"}`;
 /** What was cleared and can be put back, and the button that clears. */
 function workingPart(answer, ctx, page) {
   const now = Date.now();
-  const may = answer.can["h.memory.write"] === true;
-  const cleared = answer.cleared.map((item) => ({
+  const may = mayTry(answer.can, "h.memory.write");
+  const cleared = (answer.cleared ?? []).map((item) => ({
     item,
     row: rowModel(item, { now, harness: ctx.id, page: pageHash() }),
     action: actionsOf(item, ctx.id).find((a) => a.kind === "restore") ?? null,
   }));
-  if (!may && cleared.length === 0) return null;
+  if (!may && cleared.length === 0 && answer.cleared !== null) return null;
   const open = (action, item, focus) => (opener) =>
-    void openChange({ action, item, harness: ctx.id, host: pageHost(page, opener, focus) });
+    openChange({ action, item, harness: ctx.id, host: pageHost(page, opener, focus) });
   return part("Working memory", [
     el("p", {
       class: "muted",
       text: "What the harness is in the middle of: its focus, plans and goals.",
     }),
     may ? changeButton(CLEAR_ALL, { focus: "clear", open: open(CLEAR_ALL, null, "clear") }) : null,
+    answer.cleared === null
+      ? el("p", { text: "Home could not read what was cleared and can be restored." })
+      : null,
     cleared.length === 0
       ? null
       : [
@@ -344,11 +371,11 @@ function workingPart(answer, ctx, page) {
                           focus: `restore-${item.id}`,
                           open: open(action, item, `restore-${item.id}`),
                         }),
-                        twinOf(action),
+                        twinOf(action, `Restore ${row.title}`),
                       ]
                     : [
                         el("span", { class: "muted", text: ` · ${action.reason}` }),
-                        action.command === null ? null : twinOf(action),
+                        action.command === null ? null : twinOf(action, `Restore ${row.title}`),
                       ],
               ]),
             ),
@@ -381,14 +408,18 @@ function toolLinks(ctx) {
   ]);
 }
 
-/** What was cleared, asked for apart: the list above may be showing something else. */
+/**
+ * What was cleared, asked for apart: the list above may be showing something else. Null when
+ * Home could not read it.
+ */
 async function clearedOf(ctx, filters) {
   if (filters.scope === "tenant") return [];
   const answer = await call("knowledge.items.list", {
     params: { h: ctx.id },
     query: { status: "deleted-restorable", limit: "50" },
   });
-  return answer.ok && Array.isArray(answer.body?.items) ? answer.body.items : [];
+  if (!answer.ok) return null;
+  return Array.isArray(answer.body?.items) ? answer.body.items : [];
 }
 
 export async function renderKnowledgeItems(root, ctx) {
@@ -447,7 +478,8 @@ export async function renderKnowledgeItems(root, ctx) {
           }),
     ]);
     const parts = [
-      answer.can["h.read.content"] === true
+      // Only when Home said so: a right that could not be read is not one that is missing.
+      answer.can === null || answer.can["h.read.content"] === true
         ? null
         : el("p", { text: "Facts are hidden: you can see names here, not what they say." }),
       of.scope === "tenant" ? null : workingPart(answer, ctx, live),
@@ -458,12 +490,8 @@ export async function renderKnowledgeItems(root, ctx) {
           ? moreButton({
               next: list.next,
               read: (cursor) => ask(listQuery(of, cursor)),
-              // Something changed since: that place is in no list, and Home answered the first page.
-              again: (more) => {
-                if (more.snapshotAt === list.snapshotAt) return false;
-                void live.refresh().then(() => announce("The list changed, so it starts again."));
-                return true;
-              },
+              live,
+              isOther: (more) => more.snapshotAt !== list.snapshotAt,
               add: (more) => {
                 const added = more.items.map((item) => itemRow(rowModel(item, at)));
                 rows.append(...added);

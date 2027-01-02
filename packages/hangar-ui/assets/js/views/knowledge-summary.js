@@ -38,14 +38,14 @@ function savedPart(saved, ctx, page) {
                     named: title,
                     focus,
                     open: (opener) =>
-                      void openChange({
+                      openChange({
                         action,
                         item,
                         harness: ctx.id,
                         host: pageHost(page, opener, focus),
                       }),
                   }),
-                  twinOf(action),
+                  twinOf(action, `Save ${title} to Thredz`),
                 ])
               : el("p", { class: "muted", text: action.reason }),
         ]);
@@ -77,8 +77,15 @@ function drawSummary(host, answer, ctx, page) {
         ? [
             emptyFor({
               cause: "no-data",
-              message: "This harness hasn't kept anything yet.",
-              detail: "Facts appear when it remembers something while it works.",
+              ...(model.inThredz
+                ? {
+                    message: "Home has nothing of this harness to list.",
+                    detail: "What it keeps in Thredz is listed by name once Home has looked there.",
+                  }
+                : {
+                    message: "This harness hasn't kept anything yet.",
+                    detail: "Facts appear when it remembers something while it works.",
+                  }),
             }),
           ]
         : [

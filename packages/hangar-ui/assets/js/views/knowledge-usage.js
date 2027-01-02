@@ -8,7 +8,6 @@
 
 import { el, scrollRegion } from "../dom.js";
 import { emptyFor } from "../ui/empty.js";
-import { announce } from "../ui/live.js";
 import { call } from "../v1.js";
 import { cliTwin } from "./control.js";
 import { errorOf, knowledgePage, moreButton, pageHash, part, readAs } from "./knowledge-items.js";
@@ -64,11 +63,8 @@ function usedPart({ used, title, empty }, list, { ask, shown, live }) {
           next: list.next,
           label: `Show more: ${title.toLowerCase()}`,
           read: (cursor) => ask(used, { cursor, limit: String(USED_ROWS) }),
-          again: (more) => {
-            if (more.snapshotAt === list.snapshotAt) return false;
-            void live.page.refresh().then(() => announce("The list changed, so it starts again."));
-            return true;
-          },
+          live: live.page,
+          isOther: (more) => more.snapshotAt !== list.snapshotAt,
           add: (more) => {
             const added = more.items.map((item) => usedLine(item, at));
             body.append(...added);
