@@ -1,7 +1,8 @@
 /**
  * Runs that stopped short, under one harness's run history: an interrupted or failed run
- * offers [Retry] (`runs.retry`), a run Home retried once on its own says so, and a queued
- * run that waited past its queue limit offers [Start again] (`runs create --from`, queued).
+ * offers [Retry] (`runs.retry`), a run Home retried once on its own says so, that retry
+ * offers [Retry] itself when it stopped short too, and a queued run that waited past its
+ * queue limit offers [Start again] (`runs create --from`, queued).
  * Every action shows its CLI twin, the command it sends; a refused retry shows Home's words
  * and the command it names. A button is disabled while its request is in flight, and every
  * press of one sends the same idempotency key. What happened is announced in the console's
@@ -20,6 +21,8 @@ export const RECOVERY_COPY = Object.freeze({
   failed: "Failed before it finished.",
   retried: "Interrupted, and retried once automatically.",
   retryOfOlder: "Started once automatically after an earlier run was interrupted.",
+  retryStopped:
+    "Started automatically after an earlier run was interrupted, and it stopped short too.",
   expired: "Cancelled: it waited longer than its queue limit.",
   started: "Started again. It is queued to run.",
   nothingLeft: "Nothing else stopped short.",
@@ -31,7 +34,9 @@ export const RECOVERY_COPY = Object.freeze({
  * `{runId, kind, words, action, target, twin}`, where `action` is `retry`, `inspect` or
  * `start-again` and `target` is the run [Inspect] opens. A run another listed run names in
  * `attemptOf` was already started again: it offers nothing more, and when Home retried it
- * on its own its row says so and opens the attempt. Pure.
+ * on its own its row says so and opens the attempt. When that attempt stopped short too, the
+ * run it retried adds no row: the attempt's own row offers [Retry], unless another listed run
+ * was started from either, which then speaks for the work. Pure.
  */
 export function recoveryItems(runs, harness) {
   const list = (Array.isArray(runs) ? runs : []).filter(
@@ -40,15 +45,33 @@ export function recoveryItems(runs, harness) {
   const listed = new Set(list.map((run) => run.id));
   /** Each run that was started again, and the attempt that started it. */
   const attempts = new Map();
+  /** The runs more than one listed run was started from. */
+  const startedTwice = new Set();
   for (const run of list) {
-    if (typeof run.attemptOf === "string" && run.attemptOf !== "" && !attempts.has(run.attemptOf)) {
-      attempts.set(run.attemptOf, run);
-    }
+    if (typeof run.attemptOf !== "string" || run.attemptOf === "") continue;
+    if (attempts.has(run.attemptOf)) startedTwice.add(run.attemptOf);
+    else attempts.set(run.attemptOf, run);
   }
+  /** Home's own attempt, when it stopped short too. */
+  const retryStopped = (run) =>
+    run.trigger?.kind === "retry" && (run.state === "interrupted" || run.state === "failed");
   const out = [];
   for (const run of list) {
     const id = run.id;
     const trigger = run.trigger && typeof run.trigger === "object" ? run.trigger : {};
+    if (retryStopped(run)) {
+      // Started again already, from it or from the run it retried: nothing is left to offer.
+      if (attempts.has(id) || startedTwice.has(run.attemptOf)) continue;
+      out.push({
+        runId: id,
+        kind: run.state,
+        words: RECOVERY_COPY.retryStopped,
+        action: "retry",
+        target: id,
+        twin: `crewhaus runs retry ${id} --harness ${harness}`,
+      });
+      continue;
+    }
     if (trigger.kind === "retry") {
       // Its own run's row speaks for it when that run is listed too.
       if (typeof run.attemptOf === "string" && listed.has(run.attemptOf)) continue;
@@ -66,7 +89,8 @@ export function recoveryItems(runs, harness) {
     if (run.state === "interrupted" || run.state === "failed") {
       if (attempt !== undefined) {
         const auto = attempt.trigger && attempt.trigger.kind === "retry";
-        if (!auto) continue;
+        // A stopped attempt's own row says both, or the run started after it does.
+        if (!auto || retryStopped(attempt)) continue;
         out.push({
           runId: id,
           kind: "retried",

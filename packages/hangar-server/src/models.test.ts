@@ -401,10 +401,14 @@ describe("GET /api/h/:id/models", () => {
 
     const spend = body["spend"] as {
       totalUsdMicros: number;
+      unpricedCalls: number;
+      truncatedFiles: number;
       byRole: Array<{ role: string; usdMicros: number }>;
       byProfile: Array<{ profile: string; usdMicros: number }>;
     };
     expect(spend.totalUsdMicros).toBe(3400);
+    expect(spend.unpricedCalls).toBe(0);
+    expect(spend.truncatedFiles).toBe(0);
     // Biggest first — "the judge is most of the bill" is the first row.
     expect(spend.byRole).toEqual([
       { role: "judge", calls: 1, usdMicros: 3000, inputTokens: 200, outputTokens: 60 },
@@ -421,6 +425,41 @@ describe("GET /api/h/:id/models", () => {
     expect((body["sessions"] as Array<{ id: string }>).map((s) => s.id)).toEqual([
       "sess_00000000000000aa",
     ]);
+  });
+
+  test("the spend counts the calls that had no price, in all and by role and profile", async () => {
+    const t = boot();
+    const line = (fields: Record<string, unknown>): unknown =>
+      logLine("cost_accrual", { provider: "openai", modelId: "m", ...fields }, iso(NOW - DAY));
+    const dir = makeFixtureHarness(join(t.harnessesRoot, "part-priced"), {
+      specName: "part-priced",
+      sessions: [
+        {
+          id: "sess_00000000000000ab",
+          updatedAt: iso(NOW - DAY),
+          log: [
+            line({ role: "judge", profile: "strong", costUsdMicros: 900 }),
+            line({ costUsdMicros: 0, unpriced: true }),
+          ],
+        },
+      ],
+    });
+    const id = await register(t, dir);
+    const spend = (await t.api(`/api/h/${id}/models`)).body["spend"];
+    const tokens = { inputTokens: 0, outputTokens: 0 };
+    expect(spend).toMatchObject({
+      totalUsdMicros: 900,
+      calls: 2,
+      unpricedCalls: 1,
+      byRole: [
+        { role: "judge", calls: 1, usdMicros: 900, ...tokens },
+        { role: "primary", calls: 1, usdMicros: 0, ...tokens, unpricedCalls: 1 },
+      ],
+      byProfile: [
+        { profile: "strong", calls: 1, usdMicros: 900, ...tokens },
+        { profile: "(none)", calls: 1, usdMicros: 0, ...tokens, unpricedCalls: 1 },
+      ],
+    });
   });
 
   test("an un-pooled harness answers with the honest sentence, not an empty screen", async () => {

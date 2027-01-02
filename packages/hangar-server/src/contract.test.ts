@@ -157,6 +157,9 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["harnesses[].cachedAt", "string"],
     ["harnesses[].rollup.sessionCount", "number"],
     ["harnesses[].rollup.spend7d", "number"],
+    // The calls that spend adds up, and those with no price: the row says "unknown" by them.
+    ["harnesses[].rollup.calls7d", "number"],
+    ["harnesses[].rollup.unpricedCalls7d", "number"],
     ["harnesses[].rollup.cachedAt", "string"],
     ["harnesses[].rollup.lastEval.datasetName", "string"],
     ["harnesses[].rollup.lastEval.passRate", "number"],
@@ -475,6 +478,8 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     // Calls nothing could price: the view reads "+ unknown" beside the total.
     ["costs.unpricedCalls", "number"],
     ["costs.spend7dUsdMicros", "number"],
+    ["costs.calls7d", "number"],
+    ["costs.unpricedCalls7d", "number"],
     ["costs.truncatedFiles", "number"],
     ["costs.byModel[].provider", "string"],
     ["costs.byModel[].modelId", "string"],
@@ -1388,7 +1393,9 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["pools", "array"],
     ["spend.totalUsdMicros", "number"],
     ["spend.calls", "number"],
+    ["spend.unpricedCalls", "number"],
     ["spend.rollups", "number"],
+    ["spend.truncatedFiles", "number"],
     ["spend.byRole", "array"],
     ["spend.byProfile", "array"],
     ["spend.byModel", "array"],

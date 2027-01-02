@@ -76,6 +76,8 @@ export type RoleCostRow = {
   readonly usdMicros: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /** How many of these `calls` had no price; present only when at least one did, as on a model's row. */
+  readonly unpricedCalls?: number;
 };
 
 export type ProfileCostRow = {
@@ -84,6 +86,8 @@ export type ProfileCostRow = {
   readonly usdMicros: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /** How many of these `calls` had no price; present only when at least one did, as on a model's row. */
+  readonly unpricedCalls?: number;
 };
 
 /** The role an accrual carrying none belongs to: the main turn. */
@@ -113,6 +117,12 @@ export type HarnessCosts = {
    */
   readonly unpricedCalls: number;
   readonly spend7dUsdMicros: number;
+  /**
+   * The calls `spend7dUsdMicros` adds up, and how many of them had no price:
+   * the same rolling window, so the three are always about the same calls.
+   */
+  readonly calls7d: number;
+  readonly unpricedCalls7d: number;
   readonly byModel: readonly ModelCostRow[];
   /** 0.6.0 — spend by `role`, biggest first (ties broken by name). */
   readonly byRole: readonly RoleCostRow[];
@@ -155,12 +165,13 @@ type AccrualFields = {
   ts?: string;
 };
 
-/** One `{calls, usdMicros, inputTokens, outputTokens}` accumulator. */
+/** One `{calls, usdMicros, inputTokens, outputTokens, unpricedCalls?}` accumulator. */
 type Bucket = {
   calls: number;
   usdMicros: number;
   inputTokens: number;
   outputTokens: number;
+  unpricedCalls?: number;
 };
 
 function fold(
@@ -169,12 +180,14 @@ function fold(
   micros: number,
   inputTokens: number,
   outputTokens: number,
+  unpriced: boolean,
 ): void {
   const b = into.get(key) ?? { calls: 0, usdMicros: 0, inputTokens: 0, outputTokens: 0 };
   b.calls += 1;
   b.usdMicros += micros;
   b.inputTokens += inputTokens;
   b.outputTokens += outputTokens;
+  if (unpriced) b.unpricedCalls = (b.unpricedCalls ?? 0) + 1;
   into.set(key, b);
 }
 
@@ -203,6 +216,8 @@ export function foldHarnessCosts(harnessDir: string, nowMs: number): HarnessCost
   let totalUsdMicros = 0;
   let calls = 0;
   let spend7d = 0;
+  let calls7d = 0;
+  let unpricedCalls7d = 0;
   let truncatedFiles = 0;
   let rollups = 0;
   let unpricedCalls = 0;
@@ -259,13 +274,17 @@ export function foldHarnessCosts(harnessDir: string, nowMs: number): HarnessCost
       totalUsdMicros += micros;
       calls += 1;
       if (unpriced) unpricedCalls += 1;
-      fold(byRole, role ?? DEFAULT_COST_ROLE, micros, inputTokens, outputTokens);
-      fold(byProfile, profile, micros, inputTokens, outputTokens);
+      fold(byRole, role ?? DEFAULT_COST_ROLE, micros, inputTokens, outputTokens, unpriced);
+      fold(byProfile, profile, micros, inputTokens, outputTokens, unpriced);
       const tsRaw =
         typeof fields.ts === "string" ? fields.ts : typeof top.ts === "string" ? top.ts : undefined;
       const tsMs =
         tsRaw !== undefined && !Number.isNaN(Date.parse(tsRaw)) ? Date.parse(tsRaw) : mtimeMs;
-      if (nowMs - tsMs <= WEEK_MS) spend7d += micros;
+      if (nowMs - tsMs <= WEEK_MS) {
+        spend7d += micros;
+        calls7d += 1;
+        if (unpriced) unpricedCalls7d += 1;
+      }
       const bucket = byDay.get(utcDay(tsMs));
       if (bucket !== undefined) {
         bucket.usdMicros += micros;
@@ -299,6 +318,8 @@ export function foldHarnessCosts(harnessDir: string, nowMs: number): HarnessCost
     calls,
     unpricedCalls,
     spend7dUsdMicros: spend7d,
+    calls7d,
+    unpricedCalls7d,
     byModel: [...byModel.values()].sort((a, b) =>
       `${a.provider}/${a.modelId}`.localeCompare(`${b.provider}/${b.modelId}`),
     ),

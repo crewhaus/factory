@@ -208,6 +208,8 @@ describe.skipIf(process.platform === "win32")(
         const rollup = (row?.["rollup"] ?? null) as Record<string, unknown> | null;
         expect(rollup?.["sessionCount"]).toBeNull();
         expect(rollup?.["spend7d"]).toBeNull();
+        expect(rollup?.["calls7d"]).toBeNull();
+        expect(rollup?.["unpricedCalls7d"]).toBeNull();
 
         const search = await t.api(`/api/search?q=${SESS}`);
         expect(search.status).toBe(200);

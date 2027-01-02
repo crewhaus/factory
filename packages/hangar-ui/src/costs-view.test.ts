@@ -7,10 +7,12 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  PARTLY_READ_COST,
   PRICE_AUDIT_VERB,
   UNPRICED_COST,
   dayRow,
   modelCostText,
+  nonePriced,
   totalText,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/views/costs.js";
@@ -24,6 +26,42 @@ describe("unknown cost in the costs view", () => {
   test("a total with unknown parts reads + unknown; a priced one does not", () => {
     expect(totalText(1_200_000, 2)).toBe("$1.20 + unknown");
     expect(totalText(1_200_000, 0)).toBe("$1.20");
+  });
+
+  test("a total whose calls all had no price is unknown; one with free calls is $0.00", () => {
+    expect(totalText(0, 3, 3)).toBe(UNPRICED_COST);
+    expect(totalText(0, 3, 3)).not.toContain("$0.00");
+    expect(totalText(1_200_000, 2, 5)).toBe("$1.20 + unknown");
+    expect(totalText(1_200_000, 0, 5)).toBe("$1.20");
+    // A model declared at no charge costs $0, and no calls at all cost $0.
+    expect(totalText(0, 0, 3)).toBe("$0.00");
+    expect(totalText(0, 0, 0)).toBe("$0.00");
+    // Without the calls, or the amount, nothing is made up.
+    expect(totalText(0, 3)).toBe("$0.00 + unknown");
+    expect(totalText(null, null, null)).toBe("—");
+  });
+
+  test("an amount from logs read only in part is at least that, never rounded up", () => {
+    const inPart = (micros: unknown, unpriced = 0, calls = 5) =>
+      totalText(micros, unpriced, calls, true);
+    expect(inPart(1_200_000)).toBe("at least $1.20");
+    expect(inPart(4_999_999)).toBe("at least $4.99");
+    expect(inPart(1_234_999_999)).toBe("at least $1,234");
+    expect(inPart(9_999)).toBe("at least $0.0099");
+    // 0.29 dollars is 29 cents.
+    expect(inPart(290_000)).toBe("at least $0.29");
+    expect(inPart(1_200_000, 2)).toBe("at least $1.20 + unknown");
+    expect(inPart(0, 5)).toBe(UNPRICED_COST);
+    expect(inPart(0)).toBe(PARTLY_READ_COST);
+    expect(inPart(null)).toBe("—");
+    expect(modelCostText({ calls: 2, usdMicros: 4_999_999 }, true)).toBe("at least $4.99");
+    expect(modelCostText({ calls: 2, usdMicros: 0 }, true)).toBe(PARTLY_READ_COST);
+    expect(modelCostText({ calls: 2, usdMicros: 0, unpricedCalls: 2 }, true)).toBe(UNPRICED_COST);
+    expect(nonePriced(3, 3)).toBe(true);
+    expect(nonePriced(2, 3)).toBe(false);
+    expect(nonePriced(undefined, 3)).toBe(false);
+    expect(nonePriced(0, 0)).toBe(false);
+    expect(nonePriced(null, null)).toBe(false);
   });
 
   test("a day of only unpriced calls is unknown, a partly unpriced one is marked, a priced one is plain", () => {

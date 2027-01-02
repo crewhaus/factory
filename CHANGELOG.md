@@ -1130,6 +1130,12 @@ these on: they reach every harness that uses what each one names.
   an `accepted-but-unwired` warning, on voice, eval, onchain and onchain-game
   harnesses and in a Cloudflare Worker build. Home's harness signal
   `budgetUsedRatio` is now empty unless the spec declares `budget.period`.
+  When no call in a total had a price, the totals on the Overview, Costs and
+  Models and the Harnesses table's 7-day spend read `Unknown: no price`. An
+  advisor item about spend says `at least` when some calls had no price, and the
+  one about the judge's share opens only when every other call was priced. Where
+  a session log is too long to read whole, those totals and items say `at least`
+  too, and none is given about the judge's share.
 
 - **Every model call in a budgeted run reserves its worst case first.** Before
   a call is sent, its worst case (its request at about four characters a
