@@ -58,6 +58,10 @@
  *   keeps from its tools, by the roots on its bridge and by name;
  *   {@link isHeldFile} and {@link heldInTree} ask of one path and of a tree, and
  *   {@link heldFileRefusal} is the refusal.
+ * - {@link inStateDirectory} / {@link namesStateDirectory}: whether a path's names, or a text,
+ *   lead into a harness's state directory, in which the file tools of a conversation that used
+ *   a person's profile notes write nothing but for its worktrees ({@link inWorktreeOf});
+ *   {@link notesKeptOutRefusal} is the refusal.
  *
  * Every refusal is a {@link SafeFsFailure} naming the caller's path and the
  * reason, never where an escaping path led or what is there. {@link quotePath}
@@ -159,6 +163,7 @@ export {
   foldedPath,
   gitDirectoryWriteRefusal,
   type KeptPlaces,
+  type ProtectedRoots,
   type PlacedPath,
   heldFileRefusal,
   heldInTree,
@@ -177,3 +182,10 @@ export {
   rootsBesideStore,
   unplacedRefusal,
 } from "./protected";
+export {
+  NOTES_KEPT_OUT,
+  inStateDirectory,
+  inWorktreeOf,
+  namesStateDirectory,
+  notesKeptOutRefusal,
+} from "./state-directory";

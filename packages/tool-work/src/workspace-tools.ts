@@ -25,7 +25,7 @@ import {
   readHarnessIdentity,
 } from "@crewhaus/control-records";
 import { EXIT_CODES, RunFailedError } from "@crewhaus/errors";
-import type { RunContext } from "@crewhaus/run-context";
+import { type RunContext, currentPeopleRule } from "@crewhaus/run-context";
 import { buildTool } from "@crewhaus/tool-builder";
 import type { RegisteredTool, ToolExecuteContext } from "@crewhaus/tool-catalog";
 import { z } from "zod";
@@ -219,10 +219,13 @@ export function createWorkspaceTools(deps: WorkspaceToolsDeps = {}): {
       bindings: activeBindings,
       ...(name !== undefined ? { name } : {}),
       homeLink: homeLinkFor(dir),
-      localChecks: () => activeLocalChecks(dir),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
       ...(deps.checkRunner !== undefined ? { checkRunner: deps.checkRunner } : {}),
       ...deps.engine,
+      // In a conversation that used a person's profile notes the sandbox only, whoever agreed.
+      localChecks: () =>
+        currentPeopleRule()?.touched() !== true &&
+        (deps.engine?.localChecks ?? (() => activeLocalChecks(dir)))() === true,
       agentTool,
     });
     return { engine, dir };

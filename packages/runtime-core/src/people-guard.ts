@@ -10,6 +10,8 @@
  *   this computer, and in a resumed conversation until this invocation was sent every note
  *   the conversation was sent before (a note is known by its id, so one that was corrected
  *   since is recognized by its new words only);
+ * - the programs of the project its tools start: only in the sandbox
+ *   ({@link startsProgramHere}), whichever tools a grant names;
  * - its audit records: the text of a justification is sealed, or left out;
  * - its sub-agents: each is recorded as part of it before anything of it is written, and so
  *   is a run that carries it on.
@@ -47,6 +49,55 @@ import type { PeopleSeam, PeopleUseRecords, SealedAuditText } from "./people-sea
 /** What the model reads when a call to an external tool is refused in such a conversation. */
 export const PEOPLE_TOOL_REFUSED =
   "This conversation uses private profile notes that may not leave through this tool, so it can't be used now.";
+
+/** What the model reads when such a conversation asks for a program on this computer. */
+export const PEOPLE_PROGRAM_REFUSED =
+  "This conversation used private profile notes, so it can't start programs on this computer: what they write can't be kept out of the harness's backups. Use the file tools instead.";
+
+/** Why, for the records of the call. */
+export const PROGRAM_REFUSAL_REASON =
+  "the conversation used private profile notes, and what a program on this computer writes can't be kept out of the harness's backups";
+
+/**
+ * The tools that start a fixed program of the system, with arguments of their own making, and
+ * write only where their own check looks. Any other tool that writes and declares
+ * `ioCapability: "process"` is one that may run a program of the project; one that is new counts
+ * as such until somebody has read it.
+ */
+export const STARTS_NO_CODE_OF_THE_PROJECT: ReadonlySet<string> = new Set([
+  // `tar` or `zip`, into the archive the call names.
+  "ArchiveCreate",
+  // `tar` or `unzip`, into a staging folder; what lands is looked at member by member.
+  "ArchiveExtract",
+  // The clipboard's program, which is handed the text and writes no file.
+  "ClipboardWrite",
+  // The notifier's program, which is handed the text and writes no file.
+  "DesktopNotify",
+  // Starts none: it signals one that runs.
+  "ProcessStop",
+]);
+
+/**
+ * Whether a call of `tool` runs a program on this computer that could write anywhere in the
+ * harness: a tool that writes and starts programs, or one that needs a sandbox in a run that
+ * would not ask whether there is one (`unsandboxed`: `bypass`, with none).
+ */
+export function startsProgramHere(
+  tool: {
+    readonly name: string;
+    readonly readOnly: boolean;
+    readonly requiresSandbox: boolean;
+    readonly ioCapability?: string;
+  },
+  unsandboxed: boolean,
+): boolean {
+  if (tool.requiresSandbox && unsandboxed) return true;
+  return (
+    !tool.readOnly &&
+    tool.ioCapability === "process" &&
+    !STARTS_NO_CODE_OF_THE_PROJECT.has(tool.name)
+  );
+}
 
 const THIS_COMPUTER: LocalityFence = { mode: "this-computer" };
 

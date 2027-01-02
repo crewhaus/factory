@@ -35,8 +35,14 @@ export function foldedName(name: string): string {
   let end = bare.length;
   while (end > 0 && (bare[end - 1] === "." || bare[end - 1] === " ")) end--;
   const trimmed = end === 0 ? name : bare.slice(0, end);
-  if (!NOT_ASCII.test(trimmed)) return trimmed.toLowerCase();
-  const folded = trimmed
+  const folded = foldLetters(trimmed);
+  return folded === "" || folded === "." || folded === ".." ? name : folded;
+}
+
+/** The letters of a text folded as {@link foldedName} folds a name's, and nothing cut off it. */
+export function foldLetters(text: string): string {
+  if (!NOT_ASCII.test(text)) return text.toLowerCase();
+  return text
     .normalize("NFD")
     .toLowerCase()
     .toUpperCase()
@@ -44,7 +50,6 @@ export function foldedName(name: string): string {
     .replaceAll("\u03C2", "\u03C3")
     .replace(IGNORED, "")
     .normalize("NFC");
-  return folded === "" || folded === "." || folded === ".." ? name : folded;
 }
 
 /**

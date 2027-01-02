@@ -133,6 +133,11 @@ type ToolCaller = {
  * may write. It is asked of the harness that runs in `workDir`, as {@link touchedForLogsIn}
  * asks. Reads only.
  *
+ * It decides for a store a call may keep outside the state directory (`registryDir`,
+ * `experimentsDir`), for one it adds to there through a format of its own, and where the records
+ * can't tell. For any other place in that directory the runtime's floor decides, whichever tool
+ * writes (permission-engine's `notesKeptOut`), so no other tool has to ask this.
+ *
  * First consumers: `DatasetPut`, `SpecPin`, `HooksManage`, `RouteControl` and
  * `ExperimentLedger`.
  */
