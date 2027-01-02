@@ -10,7 +10,11 @@ export class FakeNode {
   readonly listeners: Record<string, Array<(event: unknown) => unknown>> = {};
   readonly dataset: Record<string, string> = {};
   readonly style = { setProperty: (): void => undefined };
-  readonly classList = { add: (): void => undefined, remove: (): void => undefined };
+  readonly classList = {
+    add: (): void => undefined,
+    remove: (): void => undefined,
+    toggle: (): void => undefined,
+  };
   className = "";
   ownText = "";
   value = "";
@@ -18,6 +22,9 @@ export class FakeNode {
   hidden = false;
   disabled = false;
   open = false;
+  scrollTop = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
   /** Where the caret is in a field, as a browser keeps it. */
   selectionStart: number | null = null;
   selectionEnd: number | null = null;
@@ -103,9 +110,11 @@ export class FakeNode {
   remove(): void {
     this.parentNode?.removeChild(this);
   }
-  replaceChildren(...nodes: FakeNode[]): void {
+  replaceChildren(...nodes: (FakeNode | string)[]): void {
     this.textContent = "";
-    for (const node of nodes) this.appendChild(node);
+    for (const node of nodes) {
+      this.appendChild(typeof node === "string" ? fakeDocument.createTextNode(node) : node);
+    }
   }
   replaceWith(next: FakeNode): void {
     const parent = this.parentNode as FakeNode;
@@ -118,9 +127,14 @@ export class FakeNode {
   querySelectorAll(tagName: string): readonly FakeNode[] {
     return under(this).filter((n) => n.tagName === tagName.toUpperCase());
   }
-  /** The first field under it: all a dialog looks for. */
-  querySelector(): FakeNode | null {
-    return under(this).find((n) => ["input", "select", "textarea"].includes(n.tag)) ?? null;
+  /** The first node of a `.class` under it, or for any other selector the first field: what a dialog looks for. */
+  querySelector(selector = ""): FakeNode | null {
+    const name = /^\.([\w-]+)$/.exec(selector)?.[1];
+    const wanted = (n: FakeNode): boolean =>
+      name !== undefined
+        ? n.className.split(" ").includes(name)
+        : ["input", "select", "textarea"].includes(n.tag);
+    return under(this).find(wanted) ?? null;
   }
   focus(): void {
     if (this.isConnected) fakeDocument.activeElement = this;
@@ -152,6 +166,7 @@ export const fakeDocument = {
   activeElement: fakeBody as FakeNode,
   body: fakeBody,
   createElement: (tag: string) => new FakeNode(tag),
+  createElementNS: (_ns: string, tag: string) => new FakeNode(tag),
   createTextNode: (value: string) => {
     const node = new FakeNode("#text");
     node.ownText = value;

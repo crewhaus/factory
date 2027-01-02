@@ -184,6 +184,7 @@ describe("normalizeRows", () => {
     const [r] = util.normalizeRows({ harnesses: [serverRow] });
     expect(r.sessions).toBe(4);
     expect(r.spend7dUsd).toBe(1.23);
+    expect(r.spend7dMicros).toBe(1_230_000);
     expect(r.capabilities).toEqual(["memory", "budget"]);
     expect(r.budgeted).toBe(true);
     expect(r.cachedAt).toBe(iso(-HOUR));
@@ -195,6 +196,34 @@ describe("normalizeRows", () => {
       healthy: false,
     });
     expect(util.evalHealth(r.lastEval)).toEqual({ state: "fail", label: "60%" });
+  });
+
+  test("the 7-day call counts come with the rollup's spend, and are null where it has none", () => {
+    const counted = {
+      ...serverRow,
+      rollup: { ...serverRow.rollup, calls7d: 5, unpricedCalls7d: 2 },
+    };
+    const parts = (row: unknown) => {
+      const [r] = util.normalizeRows([row]);
+      return [r.spend7dMicros, r.calls7d, r.unpricedCalls7d];
+    };
+    expect(parts(counted)).toEqual([1_230_000, 5, 2]);
+    // Spend that cannot be read is unknown in each of the three.
+    expect(
+      parts({
+        ...serverRow,
+        rollup: { ...serverRow.rollup, spend7d: null, calls7d: null, unpricedCalls7d: null },
+      }),
+    ).toEqual([null, null, null]);
+    expect(parts({ ...serverRow, rollup: null })).toEqual([null, null, null]);
+    // Whether a log behind it was too long to read whole comes from the same rollup.
+    const inPart = (truncatedFiles: number) =>
+      util.normalizeRows([
+        { ...serverRow, rollup: { ...serverRow.rollup, costBreakdown: { truncatedFiles } } },
+      ])[0].spend7dPartlyRead;
+    expect([inPart(0), inPart(2)]).toEqual([false, true]);
+    // A flat dollar figure comes without counts.
+    expect(parts({ ...counted, spend7dUsd: 2.5 })).toEqual([2_500_000, null, null]);
   });
 
   test("cold server row (rollup null): row fields render, rollup figures degrade to —", () => {

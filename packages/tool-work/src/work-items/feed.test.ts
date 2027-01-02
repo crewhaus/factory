@@ -254,6 +254,22 @@ describe("the scheduled section", () => {
       reason: "Only runs since Tue 14:00 UTC were read, so earlier ticks aren't checked.",
       verb: null,
     });
+    // A tick that fell while the run before it was still going.
+    const busy = await workFeed(dir, {
+      now: NOW,
+      tools: false,
+      content: true,
+      schedules: true,
+      missed: () => ({
+        items: [{ lane: "schedule", at: "2026-11-17T14:00:00.000Z", label: "busy" }],
+        caughtUp: [],
+        truncated: false,
+      }),
+    });
+    expect(busy.sections.scheduled?.items?.[1]).toMatchObject({
+      label: "Didn't run Tue 14:00 UTC: the previous run was still going.",
+      statusWord: "Didn't run",
+    });
     // Without a schedule there is no section to fill.
     const none = await workFeed(dir, { now: NOW, tools: false, content: true });
     expect(none.sections.scheduled?.empty?.remedy).toBe("No scheduled work.");

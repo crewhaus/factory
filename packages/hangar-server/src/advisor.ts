@@ -56,6 +56,7 @@ import {
   type OpenIncidentInput,
   type PendingApprovalsInput,
   assembleFeed,
+  atLeastUsd,
   deriveAdvisorItems as deriveWith,
 } from "@crewhaus/harness-advice/advisor";
 import { PORTS_NOT_CHECKED, runPreflight } from "@crewhaus/preflight";
@@ -423,7 +424,11 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
       : null;
   const routeStats = foldRouteStats(dir);
   const byRole: Record<string, number> = {};
-  for (const row of costs.byRole) byRole[row.role] = row.usdMicros;
+  const unpricedByRole: Record<string, number> = {};
+  for (const row of costs.byRole) {
+    byRole[row.role] = row.usdMicros;
+    if (row.unpricedCalls !== undefined) unpricedByRole[row.role] = row.unpricedCalls;
+  }
   let unservedPins: ReturnType<typeof readPinServeStates> = [];
   try {
     unservedPins = readPinServeStates(ctx, dir, view.specName, view.target);
@@ -447,11 +452,14 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
     // A sessions folder this harness cannot reach, or calls none of which had a
     // price, leave spend unknown: null, never a $0 the budget and judge-share
     // rules would read as none. With some calls priced the amount is a floor,
-    // and a floor past a limit is past it.
+    // and a floor past a limit is past it. A log too long to read whole makes it one too.
+    // The counts and `partlyRead` let an item say "at least".
     budget: {
       declaredUsd: declaredBudgetUsd(yamlText),
       spentUsd:
         costs.unknown === null && !nothingPriced(costs) ? costs.totalUsdMicros / 1_000_000 : null,
+      unpricedCalls: costs.unpricedCalls,
+      partlyRead: costs.truncatedFiles > 0,
     },
     adviceProposals: countAdviceProposals(ctx),
     overdueDreams,
@@ -459,7 +467,13 @@ async function gatherInputs(ctx: M3Context, dir: string): Promise<AdvisorInputs>
     routeStats: { decisions: routeStats.decisions, escalations: routeStats.escalations },
     roleSpend:
       costs.unknown === null && !nothingPriced(costs)
-        ? { totalUsdMicros: costs.totalUsdMicros, byRole }
+        ? {
+            totalUsdMicros: costs.totalUsdMicros,
+            byRole,
+            unpricedCalls: costs.unpricedCalls,
+            unpricedByRole,
+            partlyRead: costs.truncatedFiles > 0,
+          }
         : null,
     sunsets: view.specUnreadable ? [] : rosterSunsets(yamlText, ctx.now()),
     unservedPins: unservedPins
@@ -787,6 +801,22 @@ export function unpricedCallsNote(n: number): string {
   return `${n} call${n === 1 ? "" : "s"} had no price, so ${n === 1 ? "its" : "their"} cost is unknown — run \`crewhaus models audit\``;
 }
 
+/**
+ * Why the amounts of a cost report are a floor, each reason after a "; ": calls with no
+ * price, and session logs too long to read whole. Empty when the amounts are the whole.
+ */
+function spendGaps(costs: { unpricedCalls: number; truncatedFiles: number }): string {
+  const reasons: string[] = [];
+  if (costs.unpricedCalls > 0) reasons.push(unpricedCallsNote(costs.unpricedCalls));
+  const n = costs.truncatedFiles;
+  if (n > 0) {
+    reasons.push(
+      `${n} session log${n === 1 ? " is" : "s are"} too long to read whole, so more may have been spent`,
+    );
+  }
+  return reasons.map((reason) => `; ${reason}`).join("");
+}
+
 /** Recorded calls exist and none of them had a price: the amount is unknown, not $0. */
 const nothingPriced = (costs: { calls: number; unpricedCalls: number }): boolean =>
   costs.calls > 0 && costs.unpricedCalls >= costs.calls;
@@ -799,6 +829,8 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
   // a price the amount is unknown (null), never the placeholder $0.
   const unpriced = costs.unpricedCalls;
   const noPrice = nothingPriced(costs);
+  const partlyRead = costs.truncatedFiles > 0;
+  const gaps = spendGaps(costs);
   const recordedUsdMicros = noPrice ? null : costs.totalUsdMicros;
   switch (kind) {
     case "model-usage": {
@@ -812,16 +844,14 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         totals: { usdMicros: recordedUsdMicros, calls: costs.calls, unpricedCalls: unpriced },
         finding:
           top === undefined
-            ? "no priced model calls recorded"
+            ? `no priced model calls recorded${gaps}`
             : noPrice
-              ? `cost unknown: ${unpricedCallsNote(unpriced)}`
+              ? `cost unknown${gaps.replace("; ", ": ")}`
               : `${top.provider}/${top.modelId} carries ${
                   costs.totalUsdMicros > 0
                     ? Math.round((top.usdMicros / costs.totalUsdMicros) * 100)
                     : 0
-                }% of priced spend — right-size it first if the bill needs cutting${
-                  unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : ""
-                }`,
+                }% of ${partlyRead ? "the priced spend that was read" : "priced spend"} — right-size it first if the bill needs cutting${gaps}`,
       };
     }
     case "costs": {
@@ -837,7 +867,6 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         };
       }
       const spentUsd = noPrice ? null : costs.totalUsdMicros / 1_000_000;
-      const floorNote = unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : "";
       return {
         days: costs.days,
         totals: {
@@ -856,10 +885,10 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         },
         finding:
           declaredUsd === null
-            ? `no budget: block declared — spend has no ceiling${floorNote}`
+            ? `no budget: block declared — spend has no ceiling${gaps}`
             : spentUsd === null
-              ? `cost unknown: how much of the $${declaredUsd.toFixed(2)} ceiling is used is not known; ${unpricedCallsNote(unpriced)}`
-              : `${unpriced > 0 ? "at least " : ""}$${spentUsd.toFixed(2)} of the $${declaredUsd.toFixed(2)} ceiling is used${floorNote}`,
+              ? `cost unknown: how much of the $${declaredUsd.toFixed(2)} ceiling is used is not known${gaps}`
+              : `${unpriced > 0 || partlyRead ? atLeastUsd(costs.totalUsdMicros) : `$${spentUsd.toFixed(2)}`} of the $${declaredUsd.toFixed(2)} ceiling is used${gaps}`,
       };
     }
     case "usefulness": {
@@ -936,17 +965,18 @@ function buildReport(ctx: M3Context, dir: string, kind: ReportKind): Record<stri
         },
         routeStats: stats,
         escalationRate,
-        // Of priced spend: a call with no price adds nothing to either side.
+        // Of the priced spend that was read: a call with no price, or past the read, adds
+        // nothing to either side, and the finding says so.
         judgeShare: costs.totalUsdMicros > 0 ? judgeUsdMicros / costs.totalUsdMicros : null,
         sunsets,
         finding:
           costs.calls === 0
-            ? "no priced model calls recorded — the shape of a turn is unmeasured until the harness runs"
+            ? `no priced model calls recorded — the shape of a turn is unmeasured until the harness runs${gaps}`
             : `${noPrice ? "cost unknown: " : ""}${costs.byRole.length} role(s) and ${costs.byProfile.length} profile bucket(s) on record; ${
                 escalationRate === null
                   ? "no routed turns yet"
                   : `${Math.round(escalationRate * 100)}% of routed turns escalated`
-              }${unpriced > 0 ? `; ${unpricedCallsNote(unpriced)}` : ""}`,
+              }${gaps}`,
       };
     }
     case "optimization": {

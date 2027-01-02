@@ -20,13 +20,28 @@
  * strategy membership and the conservative floor are human-owned and travel
  * through `crewhaus propose`; the arms are the runtime's to write.
  *
+ * A call with no price has an unknown cost, never $0, in the words of `costs.js`. A
+ * spend row none of whose calls had a price draws no bar, and when any call in the card
+ * had none, a share reads as one of the priced spend. When a session log was too long to
+ * read whole, the amounts say "at least" and a share is of the spend that was read.
+ *
  * The pure shaping functions are exported for unit tests; the renderers are
  * thin DOM builders over them, in the M2 tradition.
  */
 
 import { api } from "../api.js";
 import { clear, collapsible, el, emptyState, jsonPre, scrollRegion, skeleton } from "../dom.js";
-import { fmtCount, fmtUsd, usdFromMicros } from "../util.js";
+import { emptyFor } from "../ui/empty.js";
+import { fmtCount, fmtPct } from "../util.js";
+import {
+  COSTS_UNREACHABLE,
+  PARTLY_READ_NOTE,
+  addPriceLine,
+  modelCostText,
+  nonePriced,
+  partlyRead,
+  totalText,
+} from "./costs.js";
 
 /** A spend row's share of the total, in [0, 1]. Pure. */
 export function spendShare(usdMicros, totalUsdMicros) {
@@ -35,10 +50,17 @@ export function spendShare(usdMicros, totalUsdMicros) {
   return total > 0 ? part / total : 0;
 }
 
+/** `{unpricedCalls}` for a row with calls nothing could price, and nothing otherwise. */
+const unpricedPart = (row) =>
+  typeof row?.unpricedCalls === "number" && row.unpricedCalls > 0
+    ? { unpricedCalls: row.unpricedCalls }
+    : {};
+
 /**
  * Payload → the per-profile spend rows the table renders, biggest first.
  * The server already ranks them; this normalizes the shape and attaches the
- * share so the bar and the number cannot disagree. Pure.
+ * share so the bar and the number cannot disagree. A row carries
+ * `unpricedCalls` only when some of its calls had no price. Pure.
  */
 export function profileSpendRows(payload) {
   const spend =
@@ -49,6 +71,7 @@ export function profileSpendRows(payload) {
     profile: String(row?.profile ?? "(none)"),
     calls: typeof row?.calls === "number" ? row.calls : 0,
     usdMicros: typeof row?.usdMicros === "number" ? row.usdMicros : 0,
+    ...unpricedPart(row),
     share: spendShare(row?.usdMicros, total),
   }));
 }
@@ -83,6 +106,7 @@ export function roleSpendRows(payload) {
     role: String(row?.role ?? "primary"),
     calls: typeof row?.calls === "number" ? row.calls : 0,
     usdMicros: typeof row?.usdMicros === "number" ? row.usdMicros : 0,
+    ...unpricedPart(row),
     share: spendShare(row?.usdMicros, total),
   }));
 }
@@ -144,12 +168,25 @@ export function timelineLine(entry) {
   };
 }
 
-function shareBar(share) {
-  const pct = Math.max(0, Math.min(1, share)) * 100;
-  return el("div", { class: "meter" }, [
-    // An object style goes through the CSSOM; a style string is an attribute,
-    // which a strict style policy blocks.
-    el("div", { class: "meter-fill", style: { width: `${pct.toFixed(1)}%` } }),
+/**
+ * A row's part of the spend: a bar with its size in words beside it, for everyone, or
+ * "Unknown" for a row none of whose calls had a price. `whole` is what it is a part of: the
+ * priced spend when some call in the card had no price, or the spend read when a log was
+ * not read whole. The part of all of it is then not known, and could be more or less.
+ */
+function shareBar(row, whole) {
+  if (nonePriced(row.unpricedCalls, row.calls)) {
+    return el("span", { class: "muted", text: "Unknown" });
+  }
+  const share = Math.max(0, Math.min(1, row.share));
+  const pct = share * 100;
+  return el("div", null, [
+    el("div", { class: "meter", "aria-hidden": "true" }, [
+      // An object style goes through the CSSOM; a style string is an attribute,
+      // which a strict style policy blocks.
+      el("div", { class: "meter-fill", style: { width: `${pct.toFixed(1)}%` } }),
+    ]),
+    el("span", { class: "muted", text: `${fmtPct(share)} of ${whole}` }),
   ]);
 }
 
@@ -271,8 +308,15 @@ export async function renderModels(root, ctx) {
   }
 
   // ---- 2. per-role and per-profile spend ---------------------------------
+  const spend = body.spend && typeof body.spend === "object" ? body.spend : {};
+  // Unobtainable is not zero: when the logs could not be read, there is no amount to show.
+  const unreadable = typeof spend.unknown === "string" && spend.unknown !== "";
+  const somePriceMissing = typeof spend.unpricedCalls === "number" && spend.unpricedCalls > 0;
+  const inPart = !unreadable && partlyRead(spend);
+  const whole = `${somePriceMissing ? "priced spend" : "spend"}${inPart ? " read" : ""}`;
   const spendBody = [];
-  if (roles.length > 0) {
+  if (unreadable) spendBody.push(emptyFor(COSTS_UNREACHABLE));
+  if (!unreadable && roles.length > 0) {
     spendBody.push(
       table(
         "Spend by role",
@@ -281,14 +325,14 @@ export async function renderModels(root, ctx) {
           el("tr", null, [
             el("td", { text: r.role }),
             el("td", { class: "num", text: fmtCount(r.calls) }),
-            el("td", { class: "num", text: fmtUsd(usdFromMicros(r.usdMicros)) }),
-            el("td", null, shareBar(r.share)),
+            el("td", { class: "num", text: modelCostText(r, inPart) }),
+            el("td", null, shareBar(r, whole)),
           ]),
         ),
       ),
     );
   }
-  if (profiles.length > 0) {
+  if (!unreadable && profiles.length > 0) {
     spendBody.push(
       table(
         "Spend by model profile",
@@ -297,29 +341,31 @@ export async function renderModels(root, ctx) {
           el("tr", null, [
             el("td", { class: "mono", text: p.profile }),
             el("td", { class: "num", text: fmtCount(p.calls) }),
-            el("td", { class: "num", text: fmtUsd(usdFromMicros(p.usdMicros)) }),
-            el("td", null, shareBar(p.share)),
+            el("td", { class: "num", text: modelCostText(p, inPart) }),
+            el("td", null, shareBar(p, whole)),
           ]),
         ),
       ),
     );
   }
-  if (spendBody.length === 0) {
+  if (spendBody.length === 0 && !inPart) {
     spendBody.push(
       el("p", { class: "muted", text: "no priced model calls recorded for this harness yet." }),
     );
-  } else if (typeof body.spend?.rollups === "number" && body.spend.rollups > 0) {
+  } else if (!unreadable && typeof spend.rollups === "number" && spend.rollups > 0) {
     spendBody.push(
       el("p", {
         class: "muted",
-        text: `${body.spend.rollups} nested-run roll-up line(s) were skipped — a sub-agent's spend is counted from the child's own session log, which is folded here too.`,
+        text: `${spend.rollups} nested-run roll-up line(s) were skipped — a sub-agent's spend is counted from the child's own session log, which is folded here too.`,
       }),
     );
   }
+  if (!unreadable && somePriceMissing) spendBody.push(addPriceLine());
+  if (inPart) spendBody.push(el("p", { class: "muted", text: PARTLY_READ_NOTE }));
   root.appendChild(
     card(
       "Spend by role and model profile",
-      fmtUsd(usdFromMicros(body.spend?.totalUsdMicros)),
+      unreadable ? null : totalText(spend.totalUsdMicros, spend.unpricedCalls, spend.calls, inPart),
       spendBody,
     ),
   );

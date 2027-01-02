@@ -9,9 +9,12 @@
  *   - spend with no price [Cost partly unknown]: "+ unknown", and "Add a price" with
  *     `crewhaus models audit`, in the used-up state too;
  *   - no call this period had a price [Cost unknown]: "Spend not known (no call had a
- *     price) of $5.00 this month", never "$0.00 + unknown", with the same action;
+ *     price) of $5.00 this month", never "$0.00 + unknown", with the same action, and no
+ *     bar, or one that shows only what calls in progress hold;
  *   - a capped or damaged ledger read [Cost partly unknown]: the totals are lower bounds,
- *     and the card says so;
+ *     and the card says so. Here and with a partly unknown cost the bar says "at least";
+ *   - a bar that is not the whole spend (a floor, or only what calls in progress hold)
+ *     has its words beside it, for everyone;
  *   - used up [Used up]: "New work waits until 1 Dec", and the raise form for a caller the
  *     server says may raise it (`you.extend`), or "Ask a maintainer to raise the limit."
  *     with the CLI twin otherwise (a 403 on submit says the same);
@@ -56,6 +59,8 @@ export const BUDGET_COPY = Object.freeze({
   raised: (amount, word, date) => `Raised by ${amount} for ${word}. It resets on ${date}.`,
   newPeriod: "A new period started; this is its limit.",
   bar: (percent) => `${percent}% of the limit spent or held by calls in progress`,
+  barFloor: (percent) => `At least ${percent}% of the limit spent or held by calls in progress`,
+  barHeld: (percent) => `${percent}% of the limit held by calls in progress; spend not known`,
 });
 
 /** The word beside each state's colour: status is never by colour alone. */
@@ -118,10 +123,35 @@ export function shortDate(iso, timeZone = "UTC") {
 }
 
 /**
+ * The bar and its words, `{percent, label, partial}`, or null when there is nothing it could
+ * truthfully show: no call had a price and no call in progress holds anything. `partial`
+ * says that it shows less than the whole spend, so its words are shown beside it. A
+ * `floor` is rounded down, because a floor rounded up is not one. The micros are
+ * multiplied before they are divided, so 29 of 100 is 29.
+ */
+function budgetBar({ spent, reserved, limit, nothingPriced, floor }) {
+  // With no priced spend at all, `spent` is 0: this is what calls in progress hold.
+  const part = spent + reserved;
+  if (nothingPriced && part <= 0) return null;
+  const exact = limit > 0 ? Math.min(100, (part * 100) / limit) : 100;
+  if (nothingPriced) {
+    const percent = Math.round(exact);
+    return { percent, label: BUDGET_COPY.barHeld(percent), partial: true };
+  }
+  const percent = floor ? Math.floor(exact) : Math.round(exact);
+  return {
+    percent,
+    label: floor ? BUDGET_COPY.barFloor(percent) : BUDGET_COPY.bar(percent),
+    partial: floor,
+  };
+}
+
+/**
  * The card's model from a `budget.get` answer, for harness `harness`: `{state, tone,
- * badge, words, ratio?, …}`. `state` is one of `none`, `ok`, `unknown`, `used-up`,
+ * badge, words, ratio?, bar?, …}`. `state` is one of `none`, `ok`, `unknown`, `used-up`,
  * `unreadable`; `tone` is the traffic light and `badge` the word beside it. `ratio`
- * counts spent plus held by calls in progress. `unknown` (calls with no price) and
+ * counts spent plus held by calls in progress, and `bar` is what is drawn of it (null:
+ * nothing; absent in a state without a fold). `unknown` (calls with no price) and
  * `lowerBound` (a capped or damaged ledger read) hold in every state that has a fold;
  * `nothingPriced` is `unknown` with no priced spend at all: the spend is not known
  * (badge "Cost unknown"), never "$0.00 + unknown";
@@ -178,6 +208,13 @@ export function budgetModel(body, harness = "<harness>") {
   const tail = lowerBound ? ` ${BUDGET_COPY.lowerBound}` : "";
   const common = {
     ratio,
+    bar: budgetBar({
+      spent: f.spentUsdMicros ?? 0,
+      reserved: f.reservedUsdMicros ?? 0,
+      limit,
+      nothingPriced,
+      floor: unknown || lowerBound,
+    }),
     unknown,
     nothingPriced,
     lowerBound,
@@ -343,14 +380,18 @@ export async function budgetCard(ctx) {
         el("span", { text: ` ${model.words}` }),
       ]),
     );
-    if (typeof model.ratio === "number") {
+    if (model.bar !== null && typeof model.bar === "object") {
+      const { percent, label, partial } = model.bar;
+      const named = `${headingId}-bar`;
       children.push(
         el("progress", {
           max: "100",
-          value: String(Math.round(model.ratio * 100)),
-          "aria-label": BUDGET_COPY.bar(Math.round(model.ratio * 100)),
+          value: String(percent),
+          // Words that are on the page name the bar from there, so they are not read twice.
+          ...(partial ? { "aria-labelledby": named } : { "aria-label": label }),
         }),
       );
+      if (partial) children.push(el("p", { class: "muted", id: named, text: label }));
     }
     if (model.verb !== undefined) children.push(twin(model.verb));
     if (model.unknown === true) {

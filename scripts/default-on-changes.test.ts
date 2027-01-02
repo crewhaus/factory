@@ -8308,6 +8308,51 @@ describe("0.9.0 — spend is never a guessed $0", () => {
       ),
     ).toBe(true);
   });
+
+  test("a total whose calls all had no price is unknown, an advisor item over a floor says at least, and a bullet says both", async () => {
+    // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+    const { totalText } = await import("../packages/hangar-ui/assets/js/views/costs.js");
+    const { deriveAdvisorItems } = await import("../packages/harness-advice/src/advisor");
+    expect(totalText(0, 3, 3)).toBe("Unknown: no price");
+    const offer = { offered: true, shapeOk: true, note: null, verb: null };
+    const items = deriveAdvisorItems({
+      preflight: null,
+      specUnreadable: false,
+      specIssues: [],
+      evalHealth: null,
+      evalRuns: 1,
+      evalsUnreadable: false,
+      baselinePinned: true,
+      offers: { eval: offer, optimize: offer },
+      openIncidents: [],
+      procState: null,
+      pendingApprovals: null,
+      budget: { declaredUsd: 5, spentUsd: 4.25, unpricedCalls: 1 },
+      adviceProposals: 0,
+      overdueDreams: [],
+      routing: null,
+      routeStats: { decisions: 0, escalations: 0 },
+      // The worker's one call had no price: the judge's share is not known.
+      roleSpend: {
+        totalUsdMicros: 4_250_000,
+        byRole: { judge: 4_250_000, primary: 0 },
+        unpricedCalls: 1,
+        unpricedByRole: { primary: 1 },
+      },
+      sunsets: [],
+      unservedPins: [],
+    });
+    expect(items.map((i) => i.title)).toEqual(["spend is at least 85% of the declared budget"]);
+    const bullet = later().find((b) => b.includes("`Unknown: no price`")) ?? "";
+    expect(bullet.replace(/\s+/g, " ")).toContain(
+      "An advisor item about spend says `at least` when some calls had no price, and the one about the judge's share opens only when every other call was priced.",
+    );
+    // A session log too long to read whole makes both a floor too, and the bullet says so.
+    expect(totalText(4_250_000, 0, 3, true)).toBe("at least $4.25");
+    expect(bullet.replace(/\s+/g, " ")).toContain(
+      "Where a session log is too long to read whole, those totals and items say `at least` too",
+    );
+  });
 });
 
 describe("the permission rule checks do a bounded amount of work", () => {

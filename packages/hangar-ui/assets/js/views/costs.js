@@ -6,11 +6,14 @@
  * one place (`usdFromMicros`). Capped reads are flagged, never hidden.
  *
  * A call with no price has an unknown cost, never $0: a total that includes
- * one reads "$1.20 + unknown"; a model reads "Unknown: no price" only when
+ * one reads "$1.20 + unknown", and "Unknown: no price" when none of its calls
+ * had one; a model reads "Unknown: no price" only when
  * every one of its calls had none, and "$1.20 + unknown (2 calls had no
  * price)" when only some did, naming `crewhaus models audit` either way; a
  * day whose calls were all unpriced gets a dashed placeholder and no bar (a
- * partly unpriced one gets a dashed cap and "+ unknown"). A sessions folder
+ * partly unpriced one gets a dashed cap and "+ unknown"). When a session log
+ * was too long to read whole, more may have been spent: every amount says "at
+ * least" and is rounded down, and the view says why. A sessions folder
  * outside the harness is unreadable, so its cost is unknown: the view says
  * so and what to move, never $0.
  */
@@ -27,23 +30,76 @@ export const UNPRICED_COST = "Unknown: no price";
 /** The verb that lists the models with no price, and where to add one. */
 export const PRICE_AUDIT_VERB = "crewhaus models audit";
 
-/** A dollar total, with "+ unknown" when some of its calls have no price. */
-export function totalText(micros, unpricedCalls) {
-  const base = fmtUsd(usdFromMicros(micros));
+/** What a total shows when no amount was found in logs that were not read whole. */
+export const PARTLY_READ_COST = "Unknown: logs not read in full";
+
+/** Why the amounts of a view say "at least". */
+export const PARTLY_READ_NOTE =
+  "Some session logs are too long to read in full, so more may have been spent than is shown.";
+
+/** Whether any session log behind a cost payload was too long to read whole. */
+export function partlyRead(costs) {
+  return typeof costs?.truncatedFiles === "number" && costs.truncatedFiles > 0;
+}
+
+/** The line under a total that includes calls with no price: what to do about it. */
+export function addPriceLine() {
+  return el("p", { class: "muted" }, [
+    el("span", { text: "Some calls used a model with no price. Add a price: " }),
+    el("code", { text: PRICE_AUDIT_VERB }),
+  ]);
+}
+
+/** Calls were made and none of them had a price, so nothing is known about what they cost. */
+export function nonePriced(unpricedCalls, calls) {
+  return typeof calls === "number" && calls > 0 && (numOr(unpricedCalls) ?? 0) >= calls;
+}
+
+/** Nothing at all is known about a spend: no call had a price, or none was found in logs read in part. */
+export function spendUnknown(micros, unpricedCalls, calls, inPart = false) {
+  return (
+    nonePriced(unpricedCalls, calls) ||
+    (inPart && typeof micros === "number" && floorMicros(micros) <= 0)
+  );
+}
+
+/** `micros` rounded down to what `fmtUsd` shows, so that an "at least" is never above it. */
+function floorMicros(micros) {
+  const step = micros >= 1_000_000_000 ? 1_000_000 : micros >= 10_000 ? 10_000 : 100;
+  return Math.floor(micros / step) * step;
+}
+
+/** An amount in dollars, "at least" and rounded down when its logs were read only in part. */
+function amountText(micros, inPart) {
+  if (!inPart || typeof micros !== "number") return fmtUsd(usdFromMicros(micros));
+  return `at least ${fmtUsd(usdFromMicros(floorMicros(micros)))}`;
+}
+
+/**
+ * A dollar total over `calls` calls: "Unknown: no price" when none of them had a
+ * price, "+ unknown" after the priced part when some had none, plain dollars when
+ * every one did. Without `calls` the first cannot be told, and the total is a floor.
+ * `inPart` (see {@link partlyRead}) makes the amount "at least $1.20".
+ */
+export function totalText(micros, unpricedCalls, calls, inPart = false) {
+  if (nonePriced(unpricedCalls, calls)) return UNPRICED_COST;
+  if (spendUnknown(micros, unpricedCalls, calls, inPart)) return PARTLY_READ_COST;
+  const base = amountText(micros, inPart);
   return typeof unpricedCalls === "number" && unpricedCalls > 0 ? `${base} + unknown` : base;
 }
 
 /**
  * A model's cost cell, in words: "Unknown: no price" when every call had no
  * price, the priced amount "+ unknown (N calls had no price)" when some did,
- * plain dollars when none did.
+ * plain dollars when none did. `inPart` as in {@link totalText}.
  */
-export function modelCostText(row) {
+export function modelCostText(row, inPart = false) {
   const calls = typeof row?.calls === "number" ? row.calls : 0;
   const n = typeof row?.unpricedCalls === "number" ? row.unpricedCalls : 0;
-  const dollars = fmtUsd(usdFromMicros(row?.usdMicros));
+  if (n > 0 && n >= calls) return UNPRICED_COST;
+  if (spendUnknown(row?.usdMicros, n, calls, inPart)) return PARTLY_READ_COST;
+  const dollars = amountText(row?.usdMicros, inPart);
   if (n <= 0) return dollars;
-  if (n >= calls) return UNPRICED_COST;
   return `${dollars} + unknown (${n} call${n === 1 ? "" : "s"} had no price)`;
 }
 
@@ -77,7 +133,8 @@ export async function renderCosts(root, ctx) {
     root.appendChild(emptyFor(COSTS_UNREACHABLE));
     return;
   }
-  if (costs === null || (models.length === 0 && costs.calls === 0)) {
+  const inPart = partlyRead(costs);
+  if (costs === null || (models.length === 0 && costs.calls === 0 && !inPart)) {
     root.appendChild(
       emptyState("No cost data yet. Cost tracking is on by default.", "crewhaus run crewhaus.yaml"),
     );
@@ -93,12 +150,9 @@ export async function renderCosts(root, ctx) {
           el("span", { text: "Last 7 days" }),
           el("span", {
             class: "muted card-sub",
-            text: totalText(
-              costs.spend7dUsdMicros,
-              days.slice(-7).reduce((n, d) => n + (numOr(d.unpricedCalls) ?? 0), 0),
-            ),
+            text: totalText(costs.spend7dUsdMicros, costs.unpricedCalls7d, costs.calls7d, inPart),
           }),
-          typeof costs.truncatedFiles === "number" && costs.truncatedFiles > 0
+          inPart
             ? el("span", {
                 class: "chip chip-warn",
                 title: "some session logs hit the read cap — totals are floors, not lies",
@@ -118,6 +172,7 @@ export async function renderCosts(root, ctx) {
           }),
           { labelHead: "Day", valueHead: "Spend" },
         ),
+        inPart ? el("p", { class: "muted", text: PARTLY_READ_NOTE }) : null,
       ]),
     );
   }
@@ -134,11 +189,11 @@ export async function renderCosts(root, ctx) {
           el("td", { class: "num", text: fmtCount(numOr(m.outputTokens)) }),
           typeof m.unpricedCalls === "number" && m.unpricedCalls > 0
             ? el("td", { class: "num" }, [
-                el("span", { text: modelCostText(m) }),
+                el("span", { text: modelCostText(m, inPart) }),
                 el("span", { class: "muted", text: " · " }),
                 el("code", { text: PRICE_AUDIT_VERB }),
               ])
-            : el("td", { class: "num", text: modelCostText(m) }),
+            : el("td", { class: "num", text: modelCostText(m, inPart) }),
         ]),
       );
     }
@@ -166,7 +221,7 @@ export async function renderCosts(root, ctx) {
     root.appendChild(
       el("p", { class: "muted" }, [
         el("span", {
-          text: `Total ${totalText(costs.totalUsdMicros, costs.unpricedCalls)}: ${fmtCount(costs.unpricedCalls)} call${costs.unpricedCalls === 1 ? "" : "s"} used a model with no price. Add a price, or see which models need one: `,
+          text: `Total ${totalText(costs.totalUsdMicros, costs.unpricedCalls, costs.calls, inPart)}: ${fmtCount(costs.unpricedCalls)} call${costs.unpricedCalls === 1 ? "" : "s"} used a model with no price. Add a price, or see which models need one: `,
         }),
         el("code", { text: PRICE_AUDIT_VERB }),
       ]),
