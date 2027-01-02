@@ -290,6 +290,8 @@ export type KnowledgeUsage = {
   readonly runs: number;
   readonly lastUsedAt?: string;
   readonly recorded: boolean;
+  /** How many of those runs saw a version below today's. Only on a list asked for by use. */
+  readonly older?: number;
 };
 
 /** Why a run's use of knowledge is not on record. */

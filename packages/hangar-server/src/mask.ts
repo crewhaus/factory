@@ -59,13 +59,6 @@ export type TextScrubber = (text: string) => string;
  */
 export const MASK_MARK = "***";
 
-/** How many mask marks a document carries. Comparing the incoming count with
- *  the stored one is what separates "the operator wrote three asterisks" from
- *  "the masked view is being written back". */
-export function countMaskMarks(text: string): number {
-  return text.split(MASK_MARK).length - 1;
-}
-
 /**
  * Mask a JSON tree: values under credential-naming keys are replaced
  * wholesale; every other string, a key too, is scrubbed (when a scrubber is
@@ -150,6 +143,16 @@ export function maskSpecYaml(yamlText: string): string {
  */
 export function homeAnswer(value: unknown, scrub?: TextScrubber): unknown {
   return maskDeep(readyForMask(value, scrub), scrub);
+}
+
+/**
+ * What Home shows of one text that is no document: an article's, a fact's, one value of a record.
+ * Some routes mask such a text before it goes through {@link homeAnswer}, so that is one way more.
+ *
+ * First consumer: `./masked-values`, which asks it what a person may be sending back.
+ */
+export function servedText(text: string, scrub?: TextScrubber): readonly string[] {
+  return [text, maskText(text)].map((each) => String(homeAnswer(each, scrub)));
 }
 
 /** A YAML file as Home shows it: the text of the file, and its settings as parsed. */

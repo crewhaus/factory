@@ -129,6 +129,11 @@ const CONSUMERS: readonly Row[] = [
     calls: 1,
     why: "Who asked for the work a rehearsal does, in the copy it runs in and nowhere else.",
   },
+  {
+    file: "packages/hangar-e2e/src/seed/knowledge.ts",
+    calls: 1,
+    why: "A seeded harness's usage lines name their items as a run's do. Never published.",
+  },
 ];
 
 /** Comments and string contents blanked, so prose and messages never read as a call. */

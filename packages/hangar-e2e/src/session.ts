@@ -187,7 +187,7 @@ export async function refusalWords(response: Response): Promise<string> {
  * code, reason and message), the trace is kept as a failing session's is, and the context
  * is closed, since no session exists yet to close it.
  */
-async function joinFromInvite(
+export async function joinFromInvite(
   page: Page,
   context: BrowserContext,
   invite: { readonly link: string; readonly name: string },

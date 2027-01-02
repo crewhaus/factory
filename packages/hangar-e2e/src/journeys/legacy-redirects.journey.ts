@@ -41,7 +41,7 @@ function harnessCases(h: SeededHarness): readonly Case[] {
     [`sessions/${session}`, `/work/sessions/${session}`, "Sessions"],
     ["evals", "/quality/results", "Results"],
     ["memory", "/knowledge/memory", "Memory"],
-    [`memory/wiki/${h.wikiSlug}`, `/knowledge/wiki/${h.wikiSlug}`, "Wiki article"],
+    [`memory/wiki/${h.wikiSlug}`, `/knowledge/wiki/${h.wikiSlug}`, "Wiki"],
     ["data", "/quality/datasets", "Cases"],
     ["feedback", "/quality/feedback", "Feedback"],
     ["costs", "/setup/budget", "Budget"],

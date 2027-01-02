@@ -287,6 +287,44 @@ describe("the editor round trip", () => {
     expect(String(read.body["body"])).toContain("***");
   });
 
+  test("what was served of a hidden part is never saved over it, and an author's own marks are", async () => {
+    const t = boot();
+    const dir = makeFixtureHarness(join(t.harnessesRoot, "kept"), { specName: "kept" });
+    const secret = `sk-${"z".repeat(24)}`;
+    const store = wikiStore(dir, "kept");
+    await store.write({ slug: "leak", title: "Leak", body: `key ${secret}` });
+    await store.write({ slug: "plain", title: "Plain", body: "one" });
+    const id = await register(t, dir);
+    const save = (slug: string, body: string) =>
+      t.api(`/api/h/${id}/memory/wiki/${slug}`, {
+        method: "PUT",
+        body: JSON.stringify({ body, expectedVersion: 1 }),
+      });
+    const read = await t.api(`/api/h/${id}/memory/wiki/leak`);
+    const refused = await save("leak", `${String(read.body["body"])} and a word`);
+    expect([refused.body["ok"], refused.body["code"]]).toEqual([false, "masked_text"]);
+    expect((await store.get("leak"))?.body).toBe(`key ${secret}`);
+    const kept = await save("plain", "one\n\n***\n\ntwo «Fram»");
+    expect(kept.body["ok"]).toBe(true);
+  });
+
+  test("a tag or a source with a hidden part is not saved as it was served either", async () => {
+    const t = boot();
+    const dir = makeFixtureHarness(join(t.harnessesRoot, "named"), { specName: "named" });
+    const secret = `sk-${"z".repeat(24)}`;
+    const held = { tags: ["ops", secret], sources: [`https://a.example/?k=${secret}`] };
+    const store = wikiStore(dir, "named");
+    await store.write({ slug: "leak", title: "Leak", body: "one", ...held });
+    const id = await register(t, dir);
+    const path = `/api/h/${id}/memory/wiki/leak`;
+    for (const given of [{ tags: ["ops", "***"] }, { sources: ["https://a.example/?k=***"] }]) {
+      const body = { body: "two", ...given, expectedVersion: 1 };
+      const res = await t.api(path, { method: "PUT", body: JSON.stringify(body) });
+      expect([given, res.body["ok"], res.body["code"]]).toEqual([given, false, "masked_text"]);
+    }
+    expect(await store.get("leak")).toMatchObject({ version: 1, ...held });
+  });
+
   // The value has no credential shape, so only the env scrubber touches it. The
   // editor's gate is run on what the route served, so the scrubber's form and
   // the gate's pattern cannot drift apart.

@@ -29,6 +29,9 @@ let dialogCount = 0;
 const FIELD_SELECTOR =
   "input:not([type=hidden]):not([disabled]), textarea:not([disabled]), select:not([disabled])";
 
+/** The dialog that stays over every other one while it is open, if there is one. */
+let inFront = null;
+
 /**
  * Open a modal dialog.
  *
@@ -43,6 +46,7 @@ const FIELD_SELECTOR =
  *   dataset           — data-* attributes for the dialog element
  *   returnFocus       — where focus goes on close (default: what had focus
  *                       when it opened)
+ *   inFront           — it stays over a dialog that opens after it
  *   onClose           — called once, after the dialog has gone
  *
  * Returns `{ node, close }`. `close()` is safe to call more than once.
@@ -104,7 +108,10 @@ export function openDialog(opts) {
     if (node.open) node.close();
     finish();
   };
-  node.addEventListener("close", finish);
+  // One that was raised is open again when its event arrives.
+  node.addEventListener("close", () => {
+    if (!node.open) finish();
+  });
   node.addEventListener("click", (event) => {
     if (o.dismissOnBackdrop !== true || event.target !== node) return;
     // A click on the dialog's own padding also targets the dialog; only one
@@ -121,6 +128,7 @@ export function openDialog(opts) {
   document.body.appendChild(node);
   node.showModal();
   enterDialog(node);
+  if (o.inFront === true) inFront = node;
   const start =
     o.initialFocus === "heading"
       ? title
@@ -128,6 +136,14 @@ export function openDialog(opts) {
         ? o.initialFocus
         : (node.querySelector(FIELD_SELECTOR) ?? title);
   start.focus();
+  if (inFront !== node && inFront?.isConnected === true) {
+    // The newest modal is on top: show the other one anew, and say there what is said.
+    inFront.close();
+    inFront.showModal();
+    leaveDialog(inFront);
+    enterDialog(inFront);
+    inFront.querySelector("h2")?.focus();
+  }
   return { node, close };
 }
 

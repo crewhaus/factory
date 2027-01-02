@@ -11,6 +11,7 @@ import * as router from "../assets/js/router.js";
 type Ref = { scope: string; kind: string; id: string };
 type KindRow = {
   noun: string;
+  title?(ref: Ref): string;
   homeRoute(ref: Ref): string;
   tabs: readonly { id: string; label: string }[];
 };
@@ -46,13 +47,14 @@ const SAMPLE_IDS: Readonly<Record<string, string>> = {
   session: "sess_0123456789abcdef",
   work: "wi_01m76e6f05hp514w9j4v3qymka",
   source: "src_01m76e6f05hp514w9j4v3qymka",
+  knowledge: "facts~bot~-~mem_0123456789abcdef",
 };
 const SCOPE: Readonly<Record<string, string>> = { harness: "home", principal: "home" };
 
 describe("INSPECT_KINDS", () => {
-  test("the eight kinds Home resolves, and eval runs, conversations, work items and sources, each open on a real page", () => {
+  test("the eight kinds Home resolves, and eval runs, conversations, work items, sources and knowledge, each open on a real page", () => {
     const served = ["harness", "deployment", "run", "exec", "decision", "rule", "cmd", "principal"];
-    const kinds = [...served, "evalrun", "session", "work", "source"];
+    const kinds = [...served, "evalrun", "session", "work", "source", "knowledge"];
     for (const kind of kinds) {
       const row = INSPECT_KINDS[kind];
       expect([kind, row !== undefined]).toEqual([kind, true]);
@@ -64,6 +66,34 @@ describe("INSPECT_KINDS", () => {
       expect([kind, ids[0], ids.includes("technical")]).toEqual([kind, "summary", true]);
     }
     expect(Object.keys(INSPECT_KINDS).sort()).toEqual(kinds.sort());
+  });
+
+  test("something a harness knows opens on its own page, by a name its id gives, with its own views", () => {
+    const row = INSPECT_KINDS["knowledge"];
+    const at = (id: string) => ({ scope: HRN, kind: "knowledge", id });
+    expect(row?.tabs.map((t) => [t.id, t.label])).toEqual([
+      ["summary", "What it says"],
+      ["why", "Why it believes this"],
+      ["used", "Where it was used"],
+      ["history", "History"],
+      ["technical", "Technical"],
+    ]);
+    for (const [id, title, page] of [
+      ["facts~bot~-~mem_0123456789abcdef", "Fact", "memory"],
+      ["wiki~bot~-~billing-faq", "Article billing-faq", "wiki"],
+      ["wiki~bot~-~billing-faq@3", "Article billing-faq", "wiki"],
+      ["wiki~-~c.docs~hours", "Article hours", "wiki"],
+      ["plans~bot~-~plan-0001", "Plan plan-0001", "memory"],
+      ["sessions~-~-~sess_0123456789abcdef", "Conversation", "memory"],
+      ["datasets~-~-~billing.v2", "Dataset billing.v2", "memory"],
+    ] as const) {
+      expect([id, row?.title?.(at(id))]).toEqual([id, title]);
+      expect([id, row?.homeRoute(at(id))]).toEqual([id, `#/h/${HRN}/knowledge/${page}`]);
+    }
+    // No other kind has a title of its own yet: its heading is its name and its id.
+    expect(Object.keys(INSPECT_KINDS).filter((kind) => INSPECT_KINDS[kind]?.title)).toEqual([
+      "knowledge",
+    ]);
   });
 
   test("a run with records has its inspection views; an execution keeps the run view; a conversation and a work item list their runs", () => {

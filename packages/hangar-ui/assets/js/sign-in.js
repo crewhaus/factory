@@ -40,6 +40,7 @@
 import { api, getSession, setSession } from "./api.js";
 import { clearTranscript } from "./assistant/model.js";
 import { canSeal, makeSeal } from "./sealed.js";
+import { keepDraftsFor, waitForPerson } from "./ui/draft.js";
 
 const DB_NAME = "crewhaus-home";
 const STORE = "device";
@@ -500,10 +501,13 @@ let recovering = null;
 
 /**
  * After a 401: drop the dead session and try the device key once, silently. Answers
- * whether the tab is signed in again; when not, the caller shows the screen.
+ * whether the tab is signed in again; when not, the caller shows the screen. `drawn` is
+ * whether there is a page on screen yet.
  */
-export function recover() {
+export function recover({ drawn = true } = {}) {
   if (recovering !== null) return recovering;
+  // Whoever signs in next may be somebody else.
+  waitForPerson({ drawn });
   recovering = (async () => {
     setSession(null);
     const now = Date.now();
@@ -519,12 +523,13 @@ export function recover() {
 
 /**
  * Sign out: end the session at Home, clear it here with what this tab kept of a
- * conversation with the assistant, and, when asked, forget this browser.
+ * conversation with the assistant and every draft in it, and, when asked, forget this browser.
  */
 export async function signOut({ forget = false } = {}) {
   const answer = await api.authSignOut();
   setSession(null);
   clearTranscript();
+  keepDraftsFor(null);
   markSignedOut(true);
   if (forget) await forgetDevice();
   return answer.ok || answer.status === 401;

@@ -14,12 +14,13 @@
  */
 
 import { ApiError, onUnauthorized } from "./api.js";
-import { onAsk, personNow, readAssistant, refOfPage } from "./assistant/ask.js";
+import { onAsk, onSomebodyElse, personNow, readAssistant, refOfPage } from "./assistant/ask.js";
 import { clear, el } from "./dom.js";
 import { bindingSheet, globalKey, inboxOn, initialKeyState, keyShape } from "./keys.js";
 import { createNavigator } from "./navigation.js";
 import { notifications } from "./notify.js";
 import { openOmnibox } from "./omnibox.js";
+import { createPersonWatch } from "./person-watch.js";
 import { applyPrefs, applyTheme, readPrefs, readTheme } from "./prefs.js";
 import { parseRoute, startRouter, withoutInspect } from "./router.js";
 import {
@@ -34,7 +35,9 @@ import {
   renderShell,
 } from "./shell.js";
 import * as signIn from "./sign-in.js";
+import { onReachChange } from "./ui/connectivity.js";
 import { openDialog } from "./ui/dialog.js";
+import { somebodySignedIn } from "./ui/draft.js";
 import { installLive } from "./ui/live.js";
 import { dismissTooltip, installTooltips } from "./ui/tooltip.js";
 import {
@@ -88,12 +91,21 @@ let navigatedBefore = false;
 /** The address of the page on screen, without its `?inspect=`, once it has drawn. */
 let drawnPage = null;
 
+/** The address of the page being drawn, until it has drawn. */
+let drawingPage = null;
+
 /** The current address without its `?inspect=`. */
 const pageOf = () => withoutInspect(window.location.hash || "#/");
 
+/** The page on screen wrote its own query in the address: it is still the one that is there. */
+function pageMoved() {
+  if (drawnPage === null) drawingPage = pageOf();
+  else drawnPage = pageOf();
+}
+
 function dispatch(route) {
-  const page = pageOf();
   drawnPage = null;
+  drawingPage = pageOf();
   drawNav(route);
   // The screens that bind `?` for their own inbox sheet. Tracked here rather
   // than sniffed from the DOM so the ownership rule stays a pure input to the
@@ -103,7 +115,7 @@ function dispatch(route) {
   return navigator.navigate(route).then((outcome) => {
     if (outcome === "done") {
       navigatedBefore = true;
-      if (page === pageOf()) drawnPage = page;
+      if (drawingPage === pageOf()) drawnPage = drawingPage;
     }
     // `?inspect=<ref>` opens the inspector over the page it drew; no inspect, none open.
     if (outcome === "done" && route.view !== "inspect-ref") {
@@ -177,16 +189,70 @@ function closeAssistant() {
   void guardedImport(() => import("./assistant/panel.js")).then((panel) => panel?.closeAssistant());
 }
 
+/** The page on screen is somebody else's, and is being loaded again. */
+let leaving = false;
+
+/** Who is signed in, asked again until Home says. */
+const people = createPersonWatch({
+  ask: async () => {
+    const person = await personNow();
+    if (person !== null) await keepPanelFor(person);
+    return person;
+  },
+});
+
+/** Tell the assistant's panel, when there is one, who is here; null when nobody can say. */
+async function keepPanelFor(person) {
+  if (leaving || document.querySelector("[data-assistant]") === null) return;
+  const panel = await guardedImport(() => import("./assistant/panel.js"));
+  panel?.keepAssistantFor(person);
+}
+
 /**
- * Who is signed in now, each time this tab signed in, whichever way: what it keeps of another
- * person's conversation is dropped, and a panel that was open for them closes.
+ * Who is signed in now, each time this tab signed in, whichever way, and before anything is
+ * drawn for them: what it keeps of another person's conversation and what another person typed
+ * is dropped, and a panel that was open for them closes, also when Home did not say who came,
+ * which is null. A check that is made again later closes none for that.
  */
 async function meetPerson() {
   void readAssistant();
-  const person = await personNow();
-  if (document.querySelector("[data-assistant]") === null) return;
-  const panel = await guardedImport(() => import("./assistant/panel.js"));
-  panel?.keepAssistantFor(person);
+  const person = await people.check();
+  if (person === null) await keepPanelFor(null);
+  return person;
+}
+
+/** What is over the page while nobody can say whose it is. */
+let cover = null;
+
+/**
+ * Cover the page until Home says who is here: it was drawn for whoever was signed in before.
+ * It is still there underneath, for when it was them.
+ */
+async function coverUntilKnown() {
+  cover ??= openDialog({
+    title: "Checking who is signed in",
+    className: "modal card cover",
+    initialFocus: "heading",
+    inFront: true,
+    body: el("p", { text: "Home hasn't said yet. This page comes back when it has." }),
+    actions: [
+      el("button", {
+        class: "btn",
+        type: "button",
+        text: "Reload",
+        onClick: () => window.location.reload(),
+      }),
+    ],
+    // Closed any other way than by the answer: the page is not shown, it is loaded again.
+    onClose: () => {
+      if (cover !== null) window.location.reload();
+    },
+  });
+  await people.known();
+  if (leaving || cover === null) return;
+  const open = cover;
+  cover = null;
+  open.close();
 }
 
 function openOverlay() {
@@ -278,16 +344,24 @@ function drawSheet() {
 
 async function boot() {
   initTheme();
+  onSomebodyElse(() => {
+    leaving = true;
+    window.location.reload();
+  });
   installLive();
   installTooltips();
   const appRoot = document.getElementById("app");
   // Signed back in after a 401. The request that met it is sent again by
-  // api.js, so the view and anything typed into it stay as they are: only the
+  // api.js once this is done, so the view and anything typed into it stay as they are: only the
   // shell's own readings are taken again (the polls that ran while the session
   // was missing returned nothing). A view whose own load was refused, or a run
   // stream that ended with its session, is drawn again; neither holds a draft.
-  const resume = () => {
-    void meetPerson();
+  // For somebody else the page is loaded again (`onSomebodyElse`): nothing the one before had
+  // open or had typed is theirs. While nobody can say, it is covered.
+  const resume = async () => {
+    somebodySignedIn();
+    if ((await meetPerson()) === null) await coverUntilKnown();
+    if (leaving) return;
     if (document.hidden !== true) notifications.start();
     loadNavCounts();
     notifications.refresh();
@@ -297,12 +371,13 @@ async function boot() {
   // draft survives and focus goes back to it once the tab is signed in.
   const askToSignIn = () => {
     signInShowing = true;
+    people.pause();
     notifications.stop();
     openSignInDialog({
       message: SESSION_ENDED,
       onSignedIn: () => {
         signInShowing = false;
-        resume();
+        resumed = resume();
       },
       onClose: () => {
         // Dismissed without signing in: the next request that meets a 401 asks again.
@@ -312,34 +387,57 @@ async function boot() {
   };
   // Several requests can answer 401 at once; they all wait on one attempt.
   let reauth = null;
-  const start = () => {
+  /** The last return after a sign-in, until it has drawn what it draws. */
+  let resumed = Promise.resolve();
+  /** Whether the page is on screen. Until then a sign-in is a step of its start, not a return. */
+  let drawn = false;
+  /** A request met a 401: sign the tab in again. Answers whether to send it once more. */
+  const meetEnded = (info) => {
+    if (signInShowing) return false;
+    if (reauth === null) {
+      const isReturn = drawn;
+      reauth = signIn
+        .recover({ drawn })
+        .then((ok) => {
+          if (isReturn && ok) resumed = resume();
+          else if (isReturn) askToSignIn();
+          return ok;
+        })
+        .finally(() => {
+          reauth = null;
+        });
+    }
+    return reauth.then(async (ok) => {
+      if (!ok) return false;
+      // Not before Home has said who came: what it brings may open over the page, and what
+      // somebody else asked for is not sent for who is here now. The check of who it is asks
+      // anew, so it never waits for itself.
+      await resumed;
+      if (leaving) return false;
+      if (info?.stream === true) dispatch(parseRoute(window.location.hash));
+      return true;
+    });
+  };
+  const start = async () => {
     onAsk((opts) => openAssistant(opts));
-    void meetPerson();
+    onUnauthorized(meetEnded);
+    await meetPerson();
     renderShell(appRoot, {
       openOverlay: () => openOverlay(),
       openSheet: () => openSheet(),
       installKeyboard: () => installKeyboard(),
       redispatch: () => dispatch(parseRoute(window.location.hash)),
+      pageMoved: () => pageMoved(),
       isSigningIn: () => signInShowing,
     });
-    onUnauthorized((info) => {
-      if (signInShowing) return false;
-      if (reauth === null) {
-        reauth = signIn
-          .recover()
-          .then((ok) => {
-            if (ok) resume();
-            else askToSignIn();
-            return ok;
-          })
-          .finally(() => {
-            reauth = null;
-          });
-      }
-      return reauth.then((ok) => {
-        if (ok && info?.stream === true) dispatch(parseRoute(window.location.hash));
-        return ok;
-      });
+    drawn = true;
+    // While nobody knows who is here, Home is asked again at once when it may answer.
+    onReachChange((state) => {
+      if (state === "up") people.nudge();
+    });
+    window.addEventListener("online", () => people.nudge());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden !== true) people.nudge();
     });
     startRouter((route, left) => {
       // Only `?inspect=` changed: the inspector opens or closes over the page as it

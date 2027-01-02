@@ -79,9 +79,7 @@ server's static-asset option; a server route for `path` responds with
   evicted rows fall through to summaries, per-kind transcript rendering
   with a metadata gutter and a Raw toggle), Evals (history with
   flaky/partial/replayed/baseline badges, run + sample drill-down),
-  Memory (facts with tombstones folded, wiki with a minimal safe-subset
-  markdown reader, continuity, dream, watchme), Costs (per-model table +
-  7-day bars).
+  Costs (per-model table + 7-day bars).
 
 ### M2 — the driving surfaces
 
@@ -130,7 +128,7 @@ eight new harness tabs and three new fleet screens:
   confirm or route to `crewhaus propose`), the diff interstitial, version
   history with pin/rollback, and the builders (templates, graders, dataset,
   MCP connectors).
-- **Memory** (`#/h/<id>/knowledge/memory[/<panel>]`) gains the fabric's write side — facts with
+- **The older memory tools** (`#/h/<id>/knowledge/memory/<panel>`) are the fabric's write side — facts with
   forget/sweep (tombstones, never a delete), continuity trash + restore, the
   wiki editor with `expectedVersion` and its stale retry, watch-me analytics,
   reports, intents and the synthesize review. A plan step or goal proven by
@@ -211,8 +209,9 @@ The target is WCAG 2.2 AA, held by tests rather than intentions:
   tables scroll inside a named region a keyboard can reach, so the page
   reflows at 320 px. A background refresh updates rows in place
   (`js/ui/keyed.js`), so an open editor and its typing survive; unsent prose
-  survives a reload in this tab (`js/ui/draft.js`), and a field that can
-  hold a secret is never kept. A wiki draft keeps the version it was typed
+  survives a reload in this tab (`js/ui/draft.js`) for the person who typed
+  it: who is signed in is asked until Home says (`js/person-watch.js`). A
+  field that can hold a secret is never kept. A wiki draft keeps the version it was typed
   against, so a restored one saves against that version and a newer one
   comes back as a conflict instead of being written over. After a spec
   conflict, an edit that needed the spec's name typed asks for it again.
@@ -328,13 +327,16 @@ ignored. Sub-panels are part of the address (`knowledge/memory/<panel>`,
 `knowledge/thredz/<panel>`, `setup/files/<store>[/<entry>]`,
 `setup/models/routes/<session>`): a view changes it with `ctx.setSub`, which
 replaces the address without a navigation, and a deep link opens that panel.
+A page whose filters are in its query writes them with `ctx.setQuery(pairs)`:
+the page on screen is then the one at the new address, so an inspector opens
+over it without drawing it again.
 
 | Section | Sub-views |
 |---|---|
 | Overview | the overview and health score; Needs you |
 | Work | Runs (and one run), Schedule, Sessions (and one transcript) |
 | Quality | Results (and the eval lab), Datasets, Feedback |
-| Knowledge | Memory, Thredz; a wiki article at `knowledge/wiki/<slug>` |
+| Knowledge | Summary, Memory (and the older memory tools at `knowledge/memory/<panel>`), Wiki (and one article at `knowledge/wiki/<slug>`), Thredz, Search, Usage |
 | Setup | What it does: Spec · What it uses: Tools, Models, Channels, Credentials, Plugins · Limits: Security, Budget · Where it runs: Deployment · Advanced: Files |
 
 A sub-view a harness's shape cannot use is listed as text with a plain
@@ -420,6 +422,7 @@ and on a module nothing reaches.
 | `assets/js/omnibox.js` | the ⌘K overlay — navigation rows are links, ACTION rows are proposals |
 | `assets/js/assistant/` | Home's assistant: `ask.js` says where "Ask about this" shows, `panel.js` is the conversation, `suggestion.js` one suggested action, `plan.js` the plan a member confirms or cancels, `model.js` the words and what the tab keeps, for the person who wrote it |
 | `assets/js/ui/side.js` | one panel beside the page at a time: the inspector or the assistant |
+| `assets/js/views/knowledge-*.js` | what a harness knows: the pages, the inspector's views of one item (`knowledge-inspect.js`), every change as one dialog (`knowledge-dialogs.js`), and every word and decision, with no DOM (`knowledge-models.js`) |
 | `assets/js/notify.js` | the ONE notification poll: the evaluating GET, shared (HM-183) |
 | `assets/js/views/health.js` | the explained score, per harness and as the fleet board |
 | `assets/js/views/onboarding.js` | first boot: scan-root picker, demo mode, direct registration |

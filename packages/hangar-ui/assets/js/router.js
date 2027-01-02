@@ -19,7 +19,7 @@
  *   #/i/<id>[?harness=<h>]              a bare id: Home says where it lives
  *   …?inspect=<ref>                     on any route: the inspector over that view
  *   …&inspect-tab=<tab>                 the inspector's open tab (summary, timeline, why,
- *                                       context, raw, live, technical)
+ *                                       context, raw, live, used, history, technical)
  *   …&inspect-at=<target>               what that tab opens at: a timeline entry id, a
  *                                       step to explain, or a model call's number or span
  *
@@ -317,6 +317,26 @@ export function withoutInspect(hash) {
   if (q === -1) return raw;
   const kept = pairsWithoutInspect(raw, q);
   return kept.length === 0 ? raw.slice(0, q) : `${raw.slice(0, q)}?${kept.join("&")}`;
+}
+
+/**
+ * `hash` with its own query replaced by `pairs`, `[[name, value]…]`. An inspector named in it
+ * stays named: it is open over the page, and is not part of what the page shows.
+ */
+export function withQuery(hash, pairs) {
+  const raw = typeof hash === "string" ? hash : "";
+  const q = raw.indexOf("?");
+  const path = q === -1 ? raw : raw.slice(0, q);
+  const inspector = (q === -1 ? "" : raw.slice(q + 1))
+    .split("&")
+    .filter((pair) => INSPECT_KEYS.includes(safeDecode(pair.split("=")[0])));
+  const query = [
+    ...pairs.map(
+      ([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(String(value))}`,
+    ),
+    ...inspector,
+  ];
+  return query.length === 0 ? path : `${path}?${query.join("&")}`;
 }
 
 function fleetRoute(area, sub, query) {

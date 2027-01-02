@@ -20,7 +20,9 @@ import type {
 import { sampleArtifactDirName } from "@crewhaus/eval-runner";
 import type { Page, Route } from "playwright";
 import { type FakeThredz, fakeThredz } from "service-fakes";
+import { runAxe } from "../a11y/axe";
 import { TOURED_TEMPLATES } from "../a11y/gate";
+import { reflowFinding } from "../a11y/reflow";
 import { type Home, bootHome } from "../boot";
 import { HARNESSES_ROUTE, HOME_ROUTE, type RouteHarness, routeFor } from "../console-routes";
 import type { Fleet, SeededHarness } from "../seed/fleet";
@@ -31,10 +33,11 @@ import { letAssistantAct, modelOnLoopback, turnAssistantOn } from "./assistant-s
 import type { JourneyScope } from "./journey";
 import { type PlantedQuality, plantQuality } from "./planted-evals";
 
-/** Every list a Thredz panel reads, answered empty, so each panel renders. */
+/**
+ * Every list a Thredz panel reads, answered empty, so each panel renders. Articles and records
+ * are the workspace's own, so a page that lists them has some.
+ */
 const THREDZ_PANEL_ROUTES = {
-  "GET /wiki/articles": { status: 200, body: { articles: [] } },
-  "GET /records": { status: 200, body: { records: [] } },
   "GET /schemas": { status: 200, body: { schemas: [] } },
   "GET /goals": { status: 200, body: { goals: [] } },
   "GET /tasks": { status: 200, body: { tasks: [] } },
@@ -66,7 +69,13 @@ export type A11yFleet = {
  * spending period used up, so the Overview's spending limit offers its raise.
  */
 export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11yFleet> {
-  const thredz = fakeThredz({ routes: THREDZ_PANEL_ROUTES });
+  const thredz = fakeThredz({
+    routes: THREDZ_PANEL_ROUTES,
+    workspace: {
+      articles: [{ slug: "opening-hours", title: "Opening hours", body: "Nine to five.\n" }],
+      records: [{ id: "rec_acme", title: "Acme", status: "open", customFields: { seats: 4 } }],
+    },
+  });
   scope.defer(() => thredz.stop());
   // Built from parts, and only ever sent to the loopback fake.
   const key = ["thz", "e2e", "a11y0123456789ab"].join("_");
@@ -77,6 +86,9 @@ export async function a11yFleet(scope: JourneyScope, seed: string): Promise<A11y
     budget: "exhausted",
     // A canonical run with records, so the run inspector's views are swept.
     inspect: true,
+    // Facts, an article and the runs that used them, so the Knowledge pages and the
+    // inspector's views of an item are.
+    knowledge: true,
     specExtra: [
       "thredz:",
       "  api_key: $THREDZ_API_KEY",
@@ -267,6 +279,18 @@ export async function waitFor(page: Page, selector: string, what: string): Promi
   } catch {
     throw new Error(`${what}: nothing visible matches ${selector}`);
   }
+}
+
+/** Axe, then the reflow at 320 px; the width is put back. */
+export async function accessible(page: Page, where: string, out: string[]): Promise<void> {
+  const answer = await runAxe(page);
+  const found = Object.entries(answer.violations).filter(([, n]) => n > 0);
+  if (answer.passes === 0) out.push(`axe did not run on ${where}`);
+  if (found.length > 0) out.push(`axe, ${where}: ${JSON.stringify(found)}`);
+  const viewport = page.viewportSize();
+  const reflow = await reflowFinding(page);
+  if (reflow !== undefined) out.push(`reflow, ${where}: ${reflow.detail}`);
+  if (viewport !== null) await page.setViewportSize(viewport);
 }
 
 /** Close every open dialog and tooltip, so the next state starts clean. */
@@ -783,7 +807,7 @@ export function screenStates(
     states.push({
       template: "#/h/:id/knowledge/memory",
       state: `panel ${label}`,
-      route: h("#/h/:id/knowledge/memory"),
+      route: `${h("#/h/:id/knowledge/memory")}/facts`,
       open: panel("memory fabric panels", label),
     });
   }

@@ -3711,3 +3711,128 @@ dialog.assistant-full .assistant-body {
   gap: 10px;
   justify-items: start;
 }
+/* Knowledge: one list over every store, its filters, and the dialogs that change an item. Ids,
+   commands and long words wrap or scroll inside their own line, never the page. */
+.know-page,
+.know-dialog {
+  overflow-wrap: anywhere;
+}
+.know-filters fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+  margin: 12px 0 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--rule-2);
+}
+.know-filter,
+.know-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.know-filter .input,
+.know-field .input {
+  width: 100%;
+  min-width: 0;
+}
+.know-field {
+  margin-top: 12px;
+}
+.know-field p,
+.know-dialog h3 {
+  margin: 0;
+}
+.know-dialog h3 {
+  margin-top: 12px;
+}
+.know-field textarea {
+  resize: vertical;
+}
+.know-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.know-dialog :is(.btn, .know-field)[hidden],
+.know-filter[hidden] {
+  display: none;
+}
+.know-status:empty {
+  display: none;
+}
+.know-text,
+.know-says,
+.know-snippet {
+  margin: 8px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A version's text beside another's: it scrolls in its own box, from the keyboard too. */
+.know-text {
+  max-height: 16rem;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--rule-2);
+}
+.know-article {
+  overflow-wrap: anywhere;
+}
+.know-snippet {
+  white-space: normal;
+}
+.know-snippet mark {
+  color: inherit;
+  background: none;
+  font-weight: 700;
+  text-decoration: underline;
+}
+.know-offers,
+.know-links,
+.know-counts,
+.know-notes,
+.know-files {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.know-history {
+  list-style: none;
+}
+.know-more,
+.know-read {
+  margin-top: 12px;
+}
+.know-search {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.know-search-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.know-search-line .input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  max-width: 32rem;
+}
+/* A link among words is told apart by more than its color, and is large enough to hit. */
+.know-page a,
+.know-dialog a,
+.know-offers a {
+  display: inline-block;
+  min-height: 24px;
+  max-width: 100%;
+  text-decoration: underline;
+}
+/* Over a page while nobody can say whose it is: nothing of it shows through. */
+dialog.cover::backdrop {
+  background: var(--bg, Canvas);
+}

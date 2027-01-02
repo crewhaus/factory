@@ -213,7 +213,7 @@ describe("how an item was used", () => {
     });
   });
 
-  test("used after it was corrected: a run that recorded an older version", async () => {
+  test("used an earlier version: a run whose recorded version is below today's", async () => {
     const dir = tempDir();
     await seedHarness(dir);
     await use(dir, "run_old", article(1));

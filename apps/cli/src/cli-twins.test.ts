@@ -988,6 +988,25 @@ const BUILT: ReadonlyArray<{
     ],
   },
   {
+    // What the console offers on something kept in Thredz, which no verb of the CLI reaches.
+    file: "views/knowledge-dialogs.js",
+    command: `crewhaus api ${VALUE} --body-file <file>`,
+    values: [
+      ["knowledge.wiki.archive"],
+      ["knowledge.wiki.rollback"],
+      ["knowledge.wiki.signals"],
+      ["knowledge.thredz.trash"],
+      ["knowledge.thredz.save"],
+      ["knowledge.records.revise"],
+      ["knowledge.evidence.keep"],
+    ],
+  },
+  {
+    file: "views/knowledge-dialogs.js",
+    command: `crewhaus state clear --scope ${VALUE}`,
+    values: [["focus"], ["plans"], ["goals"], ["all"]],
+  },
+  {
     file: "v1/creation-sessions.ts",
     command: `crewhaus create ${VALUE} ${VALUE}`,
     values: [

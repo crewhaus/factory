@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { z } from "zod";
+import { EXAMPLES } from "../__test__/knowledge.examples.js";
 import { COMMAND_KINDS, OPERATIONS, isPathParam, parseTwin, renderTwin } from "../index.js";
 import { SCHEMAS } from "../schemas/index.js";
-import { KNOWLEDGE_MODULE, TRASH_STAMP_RE } from "./knowledge.js";
+import { KNOWLEDGE_MODULE, KNOWLEDGE_USED, TRASH_STAMP_RE } from "./knowledge.js";
 import type { OperationRow } from "./types.js";
 
 const rows: readonly OperationRow[] = KNOWLEDGE_MODULE.operations;
@@ -170,6 +171,16 @@ describe("what a request may hold", () => {
     }
   });
 
+  test("a list by its use takes these words and no other", () => {
+    expect([...KNOWLEDGE_USED]).toEqual(["most", "idle", "older"]);
+    for (const used of KNOWLEDGE_USED) {
+      expect([used, accepts("knowledge.items.list", { used })]).toEqual([used, true]);
+    }
+    for (const bad of ["", "least", "Most", "most,idle", 1]) {
+      expect([bad, accepts("knowledge.items.list", { used: bad })]).toEqual([bad, false]);
+    }
+  });
+
   test("a trash stamp is the name its snapshot has", () => {
     for (const ok of ["2026-07-13T19-04-12", "2026-07-13T19-04-12-2"]) {
       expect(TRASH_STAMP_RE.test(ok)).toBe(true);
@@ -177,5 +188,40 @@ describe("what a request may hold", () => {
     for (const bad of ["..", "2026-07-13", "2026-07-13T19-04-12/../x", ""]) {
       expect(TRASH_STAMP_RE.test(bad)).toBe(false);
     }
+  });
+});
+
+describe("what an answer about use holds", () => {
+  const usage = EXAMPLES.knowledgeItemUsage;
+  const answers = (body: unknown) =>
+    (SCHEMAS["knowledgeItemUsage"] as z.ZodTypeAny).safeParse(body).success;
+
+  test("each use, the runs at an earlier version and the decisions, or none of them", () => {
+    expect(answers(usage)).toBe(true);
+    const { uses, older, decisions, truncated, ...plain } = usage;
+    expect([uses.length, older.length, decisions.length, truncated]).toEqual([1, 1, 1, true]);
+    expect(answers(plain)).toBe(true);
+    for (const bad of [
+      { uses: [{ ...uses[0], via: "hearsay" }] },
+      { uses: [{ ...uses[0], status: "fine" }] },
+      { uses: [{ ...uses[0], run: undefined }] },
+      { older: [4] },
+      { decisions: [{ decision: "appr_1" }] },
+      { truncated: "yes" },
+    ]) {
+      expect([JSON.stringify(bad), answers({ ...usage, ...bad })]).toEqual([
+        JSON.stringify(bad),
+        false,
+      ]);
+    }
+  });
+
+  test("an item says how many runs saw an earlier version, as a count", () => {
+    const item = (older: unknown) =>
+      (SCHEMAS["knowledgeItem"] as z.ZodTypeAny).safeParse({
+        ...EXAMPLES.knowledgeItem,
+        usage: { runs: 2, recorded: true, older },
+      }).success;
+    expect([item(1), item(undefined), item(-1), item("1")]).toEqual([true, true, false, false]);
   });
 });

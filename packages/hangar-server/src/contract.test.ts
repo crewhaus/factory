@@ -300,7 +300,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["verdict", "string|null"],
     ["note", "string"],
   ],
-  // views/memory.js cards
+  // the memory reads, one area at a time
   "memory:facts": [
     ["files[].specName", "string"],
     ["files[].live", "number|null"],

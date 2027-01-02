@@ -14,7 +14,12 @@
  * address.
  */
 import type { CommandReceipt } from "../commands.js";
-import type { KnowledgeBackend, KnowledgeItem, KnowledgeStore } from "../knowledge.js";
+import type {
+  KnowledgeBackend,
+  KnowledgeItem,
+  KnowledgeRunUse,
+  KnowledgeStore,
+} from "../knowledge.js";
 import type { ListEnvelope, ListTruncated } from "../lists.js";
 import { HARNESS_COMMAND, NOT_MODEL_BOUND, READ, WORKSPACE_COMMAND } from "../operations/shared.js";
 import { deepFreeze } from "../util.js";
@@ -53,6 +58,14 @@ export const THREDZ_OBJECTS = deepFreeze([
   "message",
 ] as const);
 export type ThredzObject = (typeof THREDZ_OBJECTS)[number];
+
+/** A list by its use: used most, not used in 30 days, or used at an earlier version than today's. */
+export const KNOWLEDGE_USED = deepFreeze(["most", "idle", "older"] as const);
+export type KnowledgeUsed = (typeof KNOWLEDGE_USED)[number];
+
+/** The most uses, and the most decisions, one item's usage names. */
+export const KNOWLEDGE_USES_MAX = 100;
+export const KNOWLEDGE_DECISIONS_MAX = 50;
 
 /** The longest text a correction or an article takes; a request body has a bound of its own. */
 export const KNOWLEDGE_TEXT_MAX = 20_000;
@@ -113,6 +126,8 @@ export type KnowledgeItemsQuery = {
   readonly scope?: KnowledgeItem["scope"]["kind"];
   readonly backend?: KnowledgeBackend;
   readonly tag?: string;
+  /** Only live items whose use can be on record, in the order the word names. */
+  readonly used?: KnowledgeUsed;
   readonly cursor?: string;
   readonly limit?: number;
 };
@@ -164,12 +179,29 @@ export type KnowledgeWhy = {
   readonly evidence: KnowledgeItem["evidence"];
 };
 
+/** One use of one item: the run it was in, when, how it got there and the version that run saw. */
+export type KnowledgeItemUse = Pick<KnowledgeRunUse, "at" | "via" | "status" | "version"> & {
+  readonly run: string;
+};
+
 /** The runs an item was in. `recorded: false` says nothing was recorded, not that nothing happened. */
 export type KnowledgeItemUsage = {
   readonly item: string;
   readonly recorded: boolean;
   readonly runs: readonly string[];
   readonly lastUsedAt?: string;
+  /** Newest first, at most {@link KNOWLEDGE_USES_MAX}. */
+  readonly uses?: readonly KnowledgeItemUse[];
+  /** The runs that saw a version below today's. */
+  readonly older?: readonly string[];
+  /** Decisions made in those runs, newest first, at most {@link KNOWLEDGE_DECISIONS_MAX}. */
+  readonly decisions?: readonly {
+    readonly decision: string;
+    readonly run: string;
+    readonly at: string;
+  }[];
+  /** `uses` or `decisions` was cut at its most. */
+  readonly truncated?: boolean;
   /** What was left out for this reader, by its class: never a count. */
   readonly hidden?: readonly string[];
   readonly note?: string;

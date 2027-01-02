@@ -9,6 +9,7 @@
 
 import { el } from "../dom.js";
 import { parseRoute, refShape } from "../router.js";
+import { keepDraftsFor } from "../ui/draft.js";
 import { call } from "../v1.js";
 import { ASKABLE_KINDS, forgetOthers } from "./model.js";
 
@@ -17,10 +18,16 @@ const NOBODY_JOINED = "home";
 
 let reading = null;
 let opener = null;
+let somebodyElse = null;
 
 /** Set how the panel is opened: `fn({ref, harness?, harnessName?, question?, opener?})`. */
 export function onAsk(fn) {
   opener = fn;
+}
+
+/** Set what happens when the page on screen turns out to be somebody else's than who is here. */
+export function onSomebodyElse(fn) {
+  somebodyElse = fn;
 }
 
 /**
@@ -38,8 +45,9 @@ export function readAssistant(deps = { call }) {
 
 /**
  * The id of whoever is signed in now, or null when Home did not say. What this tab keeps of
- * a conversation is dropped here when it is anyone else's: every way of signing in, and the
- * panel each time it opens or sends, passes through this one place.
+ * a conversation, and what was typed and not sent, is dropped here when it is anyone else's,
+ * and the app is told ({@link onSomebodyElse}): every way of signing in, and whatever asks who
+ * is here, passes through this one place.
  */
 export async function personNow(deps = { call }) {
   const me = await deps.call("me.get");
@@ -52,6 +60,7 @@ export async function personNow(deps = { call }) {
         : null;
   if (typeof id !== "string" || id === "") return null;
   forgetOthers(id);
+  if (keepDraftsFor(id)) somebodyElse?.();
   return id;
 }
 

@@ -41,7 +41,11 @@ export const untrustedMarkup: Journey = {
     });
 
     // Every route, the deep ones (a transcript, a run, a wiki article) included.
-    const routes = crawlRoutes(grammar, [harness]).map(({ route }) => route);
+    const routes = [
+      ...crawlRoutes(grammar, [harness]).map(({ route }) => route),
+      // What it is focused on and its goals, in full.
+      `${routeFor("#/h/:id/knowledge/memory", harness)}/continuity`,
+    ];
     const visibleOn: string[] = [];
     const liveLinks: string[] = [];
     for (const route of routes) {

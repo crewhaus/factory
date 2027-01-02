@@ -3,12 +3,12 @@
  * in-memory IndexedDB. Home's half is the real one (`@crewhaus/access-control`'s sealing,
  * loaded by path), so a sealed answer here opens exactly as it would in a browser.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { ApiError, api, onUnauthorized } from "../assets/js/api.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
-import { personNow } from "../assets/js/assistant/ask.js";
+import { onSomebodyElse, personNow } from "../assets/js/assistant/ask.js";
 import {
   QUESTION_DRAFT,
   TRANSCRIPT,
@@ -30,6 +30,8 @@ import {
   signOut,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/sign-in.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { draftKey, keepDraftsFor, restore, stash, waitForPerson } from "../assets/js/ui/draft.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 
@@ -141,6 +143,10 @@ beforeEach(() => {
     getItem: (k: string) => storage.get(k) ?? null,
     setItem: (k: string, v: string) => storage.set(k, String(v)),
     removeItem: (k: string) => storage.delete(k),
+    get length() {
+      return storage.size;
+    },
+    key: (i: number) => [...storage.keys()][i] ?? null,
   };
   g["indexedDB"] = idb;
   respond = () => new Response("{}", { status: 404 });
@@ -334,8 +340,15 @@ describe("two people, one after the other in one tab", () => {
     const turns = [{ question: "ANA-QUESTION", answer: { text: "ANA-ANSWER" } }];
     keepTranscript({ principal: ANA, ref: ABOUT, conversation: "cnv_1", turns });
     keepQuestion(ANA, "ANA-DRAFT");
+    for (const key of DRAFTS) stash(key, "ANA-TEXT");
   };
+  /** What somebody typed on two pages and did not send. */
+  const DRAFTS = [
+    draftKey("h/hrn_1/advisor/a1", "comment"),
+    draftKey("hrn_1/knowledge", "wiki~bot~-~billing-faq"),
+  ];
   const kept = (): string[] => [TRANSCRIPT, QUESTION_DRAFT].filter((key) => storage.has(key));
+  const drafts = (): string[] => DRAFTS.filter((key) => storage.has(key));
 
   beforeEach(async () => {
     resetDiscovery();
@@ -385,6 +398,7 @@ describe("two people, one after the other in one tab", () => {
       expect(readQuestion(BEN)).toBe("");
       expect(await personNow()).toBe(BEN);
       expect(kept()).toEqual([]);
+      expect(drafts()).toEqual([]);
     });
 
     test(`by ${way}: the same person finds theirs`, async () => {
@@ -392,14 +406,98 @@ describe("two people, one after the other in one tab", () => {
       expect(await personNow()).toBe(ANA);
       expect(readTranscript(ABOUT, ANA).turns).toHaveLength(1);
       expect(readQuestion(ANA)).toBe("ANA-DRAFT");
+      expect(drafts()).toEqual(DRAFTS);
     });
   }
 
   test("by this browser's own key after a 401, without a word", async () => {
     now = BEN;
     expect(await recover()).toBe(true);
+    // Nobody knows yet that it is somebody else: nothing is shown.
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
     expect(await personNow()).toBe(BEN);
     expect(kept()).toEqual([]);
+    expect(drafts()).toEqual([]);
+  });
+
+  test("after a session ran out, the same person's drafts are shown once Home says it is them", async () => {
+    // Later than the last silent sign-in, so this one is tried.
+    const later = spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);
+    expect(await recover()).toBe(true);
+    later.mockRestore();
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
+    expect(await personNow()).toBe(ANA);
+    expect(DRAFTS.map((key) => restore(key))).toEqual(["ANA-TEXT", "ANA-TEXT"]);
+  });
+
+  test("a check that fails shows no draft and deletes none; a later one that answers shows them", async () => {
+    const later = spyOn(Date, "now").mockReturnValue(Date.now() + 7_200_000);
+    expect(await recover()).toBe(true);
+    later.mockRestore();
+    respond = () => refusal(503, "unavailable");
+    resetDiscovery();
+    expect(await personNow()).toBeNull();
+    expect(DRAFTS.map((key) => restore(key))).toEqual([null, null]);
+    expect(drafts()).toEqual(DRAFTS);
+    respond = home;
+    resetDiscovery();
+    expect(await personNow()).toBe(ANA);
+    expect(DRAFTS.map((key) => restore(key))).toEqual(["ANA-TEXT", "ANA-TEXT"]);
+  });
+
+  test("a check that failed is no answer: whoever comes next is told apart when one succeeds", async () => {
+    let loadedAgain = 0;
+    onSomebodyElse(() => {
+      loadedAgain += 1;
+    });
+    try {
+      for (const [who, times] of [
+        [ANA, 0],
+        [BEN, 1],
+      ] as const) {
+        const later = spyOn(Date, "now").mockReturnValue(Date.now() + 10_800_000 * (times + 1));
+        expect(await recover()).toBe(true);
+        later.mockRestore();
+        now = who;
+        respond = () => refusal(503, "unavailable");
+        resetDiscovery();
+        expect(await personNow()).toBeNull();
+        expect([who, loadedAgain]).toEqual([who, 0]);
+        respond = home;
+        resetDiscovery();
+        // Whatever asks next, the page and what was typed on it are compared there.
+        expect(await personNow()).toBe(who);
+        expect([who, loadedAgain]).toEqual([who, times]);
+        expect(drafts()).toEqual(times === 0 ? DRAFTS : []);
+      }
+    } finally {
+      onSomebodyElse(null);
+    }
+  });
+
+  test("a tab loaded with an ended session signs in before it is drawn, and is not loaded again", async () => {
+    let loadedAgain = 0;
+    onSomebodyElse(() => {
+      loadedAgain += 1;
+    });
+    try {
+      for (const [drawn, times] of [
+        [false, 0],
+        [true, 1],
+      ] as const) {
+        // As the page is when it is loaded: nobody is known, and nobody was.
+        keepDraftsFor(null, { storage: null });
+        waitForPerson({ drawn: false });
+        const later = spyOn(Date, "now").mockReturnValue(Date.now() + 36_000_000 * (times + 1));
+        expect(await recover({ drawn })).toBe(true);
+        later.mockRestore();
+        expect(await personNow()).toBe(ANA);
+        expect([drawn, loadedAgain]).toEqual([drawn, times]);
+        expect(drafts()).toEqual(DRAFTS);
+      }
+    } finally {
+      onSomebodyElse(null);
+    }
   });
 
   test("when Home does not say who it is, nothing is shown, and nobody else's is given up", async () => {
@@ -408,6 +506,7 @@ describe("two people, one after the other in one tab", () => {
     expect(await personNow()).toBeNull();
     expect(readTranscript(ABOUT, null).turns).toEqual([]);
     expect(kept()).toHaveLength(2);
+    expect(drafts()).toEqual(DRAFTS);
   });
 
   test("a Home nobody has joined is one person's; what it kept goes once someone has", async () => {
@@ -433,19 +532,37 @@ describe("two people, one after the other in one tab", () => {
   test("signing out clears both", async () => {
     expect(kept()).toHaveLength(2);
     await signOut();
+    expect(drafts()).toEqual([]);
     expect(kept()).toEqual([]);
   });
 
-  test("the page asks who it is each time it is signed in, and in no other place", () => {
+  test("the page asks who it is each time it is signed in, before it draws, and in no other place", () => {
     const app = readFileSync(new URL("../assets/js/app.js", import.meta.url), "utf8");
     // Every way in ends in one of these two.
     for (const name of ["start", "resume"]) {
-      expect(app).toMatch(new RegExp(`const ${name} = \\(\\) => \\{[^}]*void meetPerson\\(\\);`));
+      expect(app).toMatch(
+        new RegExp(`const ${name} = async \\(\\) => \\{[^}]*await meetPerson\\(\\)`),
+      );
     }
+    // The start draws the shell after the answer. A return draws nothing over another person's
+    // page, which is loaded again, and covers the page while nobody can say whose it is.
+    // It can sign the tab in by itself, before there is a page to throw away.
+    expect(app).toMatch(/onUnauthorized\(meetEnded\);\s*await meetPerson\(\);\s*renderShell\(/);
+    expect(app).toMatch(/recover\(\{ drawn \}\)/);
+    // What met the ended session is sent again only when that is settled, and for nobody else.
+    expect(app).toMatch(/await resumed;\s*if \(leaving\) return false;/);
+    expect(app).toMatch(
+      /somebodySignedIn\(\);\s*if \(\(await meetPerson\(\)\) === null\) await coverUntilKnown\(\);\s*if \(leaving\) return;/,
+    );
+    expect(app).toMatch(
+      /onSomebodyElse\(\(\) => \{\s*leaving = true;\s*window\.location\.reload\(\);/,
+    );
     expect(app.match(/meetPerson\(\)/g)).toHaveLength(3);
     const ends = [...app.matchAll(/onSignedIn: ([^\n]*)/g)].map(([, to]) => to);
     expect(ends).toEqual(["() => {", "start });", "start });"]);
-    expect(app).toMatch(/onSignedIn: \(\) => \{\s*signInShowing = false;\s*resume\(\);\s*\}/);
+    expect(app).toMatch(
+      /onSignedIn: \(\) => \{\s*signInShowing = false;\s*resumed = resume\(\);\s*\}/,
+    );
   });
 });
 

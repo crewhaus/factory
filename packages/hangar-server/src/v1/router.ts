@@ -106,7 +106,7 @@ const QUERY_NAMES: Readonly<Record<string, readonly string[]>> = {
   githubStatusQuery: ["flow"],
   inspectTimelineQuery: ["view", "limit", "before", "after"],
   inspectRawQuery: ["before"],
-  knowledgeItemsQuery: ["type", "status", "scope", "backend", "tag", "limit", "cursor"],
+  knowledgeItemsQuery: ["type", "status", "scope", "backend", "tag", "used", "limit", "cursor"],
 };
 
 export type V1Router = {
