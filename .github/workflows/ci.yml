@@ -218,9 +218,9 @@ jobs:
   # `bun run test`: the rest of the repo is platform-agnostic, and a second full
   # matrix would buy minutes of runtime for no new signal.
   #
-  # Two runners, because the server depends on the control service and `--filter`
-  # runs a package's tests only after its dependencies'. scripts/windows-gate.test.ts
-  # holds the two together to the list of packages.
+  # Several runners side by side, because every merge waits for the slowest: the server
+  # has one to itself, and the control service's test files are dealt out to three.
+  # scripts/windows-gate.test.ts holds them together to the list of packages.
   #
   # GATING. It was non-blocking while the suites had never executed on this
   # platform — a red result then was information, not a reason to stop every
@@ -236,18 +236,28 @@ jobs:
   windows-supervision:
     name: ${{ matrix.name }}
     runs-on: windows-latest
-    # A green run takes between 12 and 30 min, by the runner and the part. Most of the
-    # control service's is its merge tests: each starts a code host and dozens of git
-    # programs, and a program starts slowly here. See `ci` for why every job has a bound.
-    timeout-minutes: 40
+    # About 8 minutes each, and the server's up to 18, by the runner. See `ci` for why
+    # every job has a bound.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Supervisor + control service (Windows)
-            filters: --filter '@crewhaus/harness-supervisor' --filter '@crewhaus/control-records' --filter '@crewhaus/control-service' --filter '@crewhaus/people' --filter '@crewhaus/people-service'
+          - name: Supervisor + people (Windows)
+            run: bun --filter '@crewhaus/harness-supervisor' --filter '@crewhaus/control-records' --filter '@crewhaus/people' --filter '@crewhaus/people-service' test
+          # Most of the control service's time is its six files of merge tests: each test
+          # starts a code host and dozens of git programs, and a program starts slowly
+          # here. Their names matter: bun deals the files out one by one in the order of
+          # their names, so six that stand next to each other (`merges*.test.ts`) end up
+          # two in each part.
+          - name: Control service 1 of 3 (Windows)
+            run: bun run --cwd packages/control-service test --shard=1/3
+          - name: Control service 2 of 3 (Windows)
+            run: bun run --cwd packages/control-service test --shard=2/3
+          - name: Control service 3 of 3 (Windows)
+            run: bun run --cwd packages/control-service test --shard=3/3
           - name: Hangar server (Windows)
-            filters: --filter '@crewhaus/hangar-server'
+            run: bun --filter '@crewhaus/hangar-server' test
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -259,7 +269,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Test the process layer + the manager server
-        run: bun ${{ matrix.filters }} test
+        run: ${{ matrix.run }}
 
   # The tool packages that shell out to OS programs, on Windows. `ci` runs
   # them on ubuntu only, while tool-desktop ships
