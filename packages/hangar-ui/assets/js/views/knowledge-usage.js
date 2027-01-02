@@ -47,7 +47,7 @@ function usedPart({ used, title, empty }, list, { ask, shown, live }) {
   return part(title, [
     scrollRegion(
       title,
-      el("table", { class: "table know-used" }, [
+      el("table", { class: "fleet know-used" }, [
         el("thead", {}, [
           el(
             "tr",

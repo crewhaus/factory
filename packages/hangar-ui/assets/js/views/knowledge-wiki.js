@@ -47,7 +47,7 @@ function articleRow(item, at) {
     row.personal ? [" ", el("span", { class: "chip", text: "Personal data" })] : null,
     el("div", { class: "muted" }, [
       [row.version, row.author, row.confidence].filter((words) => words !== null).join(" · "),
-      row.updated === null ? null : [" · ", timeNode("changed", row.updated, "")],
+      row.updated === null ? null : [" · ", timeNode(row.dated, row.updated, "")],
     ]),
   ]);
 }
@@ -203,7 +203,7 @@ function drawArticle(host, answer, ctx, page) {
       statusBadge(row.state.tone, row.state.word),
       ` ${[row.version, row.author, row.confidence].filter((w) => w !== null).join(" · ")}`,
       row.checked ? " · Checked" : null,
-      row.updated === null ? null : [" · ", timeNode("changed", row.updated, "")],
+      row.updated === null ? null : [" · ", timeNode(row.dated, row.updated, "")],
     ]),
     el("article", { class: "know-article" }, [mdBlocks(String(body ?? ""))]),
   );

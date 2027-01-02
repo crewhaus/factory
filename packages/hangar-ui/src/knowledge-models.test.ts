@@ -194,6 +194,19 @@ describe("one item as a line", () => {
     expect(M.rowModel(item(), AT).replacedBy).toBeNull();
   });
 
+  test("a fact's one date is when it was written; what can be edited says when it changed", () => {
+    const written = { createdAt: "2026-12-20T09:00:00.000Z" };
+    expect(M.rowModel(item(written), AT)).toMatchObject({
+      dated: "written",
+      updated: { text: "3h ago" },
+    });
+    const changed = { ...written, updatedAt: "2026-12-20T11:00:00.000Z" };
+    expect(M.rowModel(article(changed), AT)).toMatchObject({
+      dated: "changed",
+      updated: { text: "1h ago" },
+    });
+  });
+
   test("only an article of the harness's own has a page", () => {
     expect(M.rowModel(article(), AT).article).toBe(`#/h/${HRN}/knowledge/wiki/billing-faq`);
     expect(M.rowModel(hosted(), AT).article).toBeNull();
@@ -781,8 +794,10 @@ describe("search", () => {
     ]);
     expect(model.hits[0]).toMatchObject({ source: "bot · Fact · Thredz", stale: true });
     expect(model.kinds.map((k: Over) => k["words"])).toEqual(["Facts (3)", "Graders (1)"]);
+    // Home names a kind once: a conversation is not also its summary's kind.
+    const named = SEARCH_KINDS.filter((kind) => !["sessions", "datasets"].includes(kind));
     const whole = M.searchModel(
-      { coverage: { kinds: [...SEARCH_KINDS], namesOnly: ["hrn_other"], thredz: "cached" } },
+      { coverage: { kinds: named, namesOnly: ["hrn_other"], thredz: "cached" } },
       AT,
     );
     expect(whole.covered).toEqual([

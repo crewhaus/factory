@@ -161,7 +161,7 @@ export function itemRow(row, more = []) {
       row.from,
       ` · ${row.use}`,
       row.confidence === null ? null : ` · ${row.confidence}`,
-      row.updated === null ? null : [" · ", timeNode("changed", row.updated, "")],
+      row.updated === null ? null : [" · ", timeNode(row.dated, row.updated, "")],
       row.replacedBy === null
         ? null
         : [

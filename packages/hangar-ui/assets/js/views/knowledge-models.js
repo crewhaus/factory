@@ -254,6 +254,8 @@ export function rowModel(item, { now, harness, page }) {
     checked: item?.verified === true,
     version: item?.version === undefined ? null : `version ${item.version}`,
     updated: whenModel(item?.updatedAt ?? item?.createdAt, now),
+    // A fact is never edited in place: its one date is when it was written.
+    dated: text(item?.updatedAt) === null ? "written" : "changed",
     expires: whenModel(item?.expiresAt, now, { dayOnly: true }),
     replacedBy: replacedBy === null ? null : itemHref(page, harness, replacedBy),
     cases: store === "datasets" ? hrefHarness(harness, "quality", "datasets") : null,
@@ -958,22 +960,25 @@ function hitHref(hit) {
   return href?.startsWith("/#/") === true ? href.slice(1) : null;
 }
 
+const severalOf = (kind) => storeWord(kind, 2).toLowerCase();
+
 /** One page of results, from `search.query` for one harness. */
 export function searchModel(answer, { now, harness }) {
   const coverage = answer?.coverage ?? {};
   const kinds = listOf(coverage.kinds);
-  const all = Object.keys(STORE_WORDS).length + Object.keys(FOUND_WORDS).length;
+  // Two kinds can share a word (a conversation and its summary), so words are compared.
+  const all = new Set([...Object.keys(STORE_WORDS), ...Object.keys(FOUND_WORDS)].map(severalOf));
   const total = Number.isSafeInteger(answer?.total) ? answer.total : 0;
-  const words = [...new Set(kinds.map((kind) => storeWord(kind, 2).toLowerCase()))];
+  const words = new Set(kinds.map(severalOf));
   const namesOnly = listOf(coverage.namesOnly).includes(harness);
   return {
     total: `${counted(total, "result", "results")}.`,
     covered: [
       kinds.length === 0
         ? null
-        : kinds.length >= all
+        : words.size >= all.size
           ? "Everything this harness keeps was searched."
-          : `Searched: ${words.join(", ")}.`,
+          : `Searched: ${[...words].join(", ")}.`,
       namesOnly ? "Search is still being built here. Names are searchable now." : null,
       coverage.thredz === "off"
         ? "Names kept in Thredz are not searched."
