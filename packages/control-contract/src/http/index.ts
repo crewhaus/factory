@@ -4,6 +4,8 @@
  * caller hands in, so a client never keeps a route map of its own. It sends the protocol
  * header, carries one `Idempotency-Key` per action when asked, and answers each call as
  * `{ok: true, status, body, headers}` or `{ok: false, status, error}` in the v1 envelope.
+ * When no whole answer of Home's came, `unanswered` says whether the request was sent
+ * ({@link NoAnswer}), and the error's words are this module's own, never the runtime's.
  *
  * Runtime-neutral: `fetch` is injected (the CLI hands in one that reaches Home's own
  * socket), and nothing here names a runtime, a builtin module or a package. The sealing
@@ -61,6 +63,16 @@ export type CallOptions = {
   readonly idempotencyKey?: string;
 };
 
+/**
+ * No whole answer came. `sent: "no"`: the request never reached Home, so nothing was done.
+ * `"unknown"`: it may have reached it, and may have been carried out.
+ */
+export type NoAnswer = {
+  readonly sent: "no" | "unknown";
+  /** The runtime's code for what went wrong, when it gave one. */
+  readonly cause?: string;
+};
+
 export type CallAnswer =
   | {
       readonly ok: true;
@@ -73,6 +85,8 @@ export type CallAnswer =
       readonly status: number;
       readonly error: ErrorBody;
       readonly headers?: Headers;
+      /** Set only when no whole answer came; `status` is 0 then. */
+      readonly unanswered?: NoAnswer;
     };
 
 export type DiscoveryAnswer =
@@ -83,14 +97,23 @@ export type DiscoveryAnswer =
       readonly operations: readonly ClientOperation[];
       readonly body: Readonly<Record<string, unknown>>;
     }
-  | { readonly ok: false; readonly status: number; readonly error: ErrorBody };
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: ErrorBody;
+      /** Set only when no whole answer came; `status` is 0 then. */
+      readonly unanswered?: NoAnswer;
+    };
 
 export type HangarClient = {
   /** `GET /api/v1`, read once and kept. */
   discover(): Promise<DiscoveryAnswer>;
   /** Call one operation by its id. An id the table does not hold answers `invalid`. */
   call(operationId: string, options?: CallOptions): Promise<CallAnswer>;
-  /** Read an event stream: `id`/`event`/`data` frames, heartbeats skipped. */
+  /**
+   * Read an event stream: `id`/`event`/`data` frames, heartbeats skipped. One that could not
+   * be opened throws a {@link HangarCallError}; the caller's own abort is thrown as it is.
+   */
   events(
     path: string,
     options: { readonly after?: string; readonly signal?: AbortSignal },
@@ -121,6 +144,90 @@ function isErrorCodeName(value: unknown): value is ErrorCode {
 
 function localError(code: ErrorCode, message: string): ErrorBody {
   return { code, message, retryable: ERROR_CODES[code].retryable };
+}
+
+/**
+ * The codes `fetch` fails with before any byte of a request was sent, measured with Bun on
+ * macOS and Linux: no connection, no address for the name, or a certificate that was not
+ * accepted. Closed: any other code, and an error without one, leaves it unknown whether Home
+ * got the request.
+ *
+ * They say so only of a request on a connection of its own, which is how {@link createClient}
+ * sends every one. On a connection kept from an earlier request Bun sends a PUT or a DELETE
+ * again by itself when the connection ends, and the code is then that of the second attempt.
+ *
+ * One limit: after a redirect to an address that fails this way the code is the same, and
+ * nothing in the error tells the two apart. Home's versioned API never redirects, so then
+ * something in front of Home answered in its place.
+ */
+const NOT_SENT: ReadonlySet<string> = new Set([
+  "ConnectionRefused",
+  "FailedToOpenSocket",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+]);
+
+/** An error's `code`, when it is one word: never its message. */
+function causeOf(err: unknown): string | undefined {
+  const code =
+    typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^\w{1,64}$/.test(code) ? code : undefined;
+}
+
+type Unanswered = {
+  readonly ok: false;
+  readonly status: 0;
+  readonly error: ErrorBody;
+  readonly unanswered: NoAnswer;
+};
+
+/**
+ * The answer for a request that got none. It may be tried again as it is, except one that is
+ * no read and may have been carried out: repeating that could do it twice.
+ */
+function noAnswer(method: string, sent: NoAnswer["sent"], cause: string | undefined): Unanswered {
+  return {
+    ok: false,
+    status: 0,
+    error: {
+      code: "unavailable",
+      message:
+        sent === "no"
+          ? "Home could not be reached."
+          : "Home did not answer, or its answer broke off.",
+      retryable: sent === "no" || method === "GET",
+    },
+    unanswered: { sent, ...(cause !== undefined ? { cause } : {}) },
+  };
+}
+
+/** A failed `fetch`: whether the request was sent goes by the error's code. */
+function fetchFailed(method: string, err: unknown): Unanswered {
+  const cause = causeOf(err);
+  return noAnswer(method, cause !== undefined && NOT_SENT.has(cause) ? "no" : "unknown", cause);
+}
+
+/**
+ * A response with its whole body, or that it is no whole answer of Home's: the body broke
+ * off, or the status is 500 or more without Home's protocol header, which is what a proxy
+ * answers when its connection to Home ends.
+ */
+async function wholeOf(
+  method: string,
+  response: Response,
+): Promise<{ readonly body: unknown } | Unanswered> {
+  let body: unknown;
+  try {
+    body = await bodyOf(response);
+  } catch (err) {
+    return noAnswer(method, "unknown", causeOf(err));
+  }
+  return response.status >= 500 && response.headers.get(PROTOCOL_HEADER)?.trim() !== PROTOCOL_ID
+    ? noAnswer(method, "unknown", undefined)
+    : { body };
 }
 
 /**
@@ -210,9 +317,13 @@ function operationsOf(body: Readonly<Record<string, unknown>>): ClientOperation[
   );
 }
 
-/** A client for one Home. Nothing is sent until a method is called. */
+/**
+ * A client for one Home. Nothing is sent until a method is called, and each request has a
+ * connection of its own, so that it is sent once and {@link NOT_SENT} holds for it.
+ */
 export function createClient(options: ClientOptions): HangarClient {
   const base = options.baseUrl.replace(/\/+$/, "");
+  const send: FetchLike = (url, init) => options.fetch(url, { ...init, keepalive: false });
   const protocol = options.protocol ?? PROTOCOL_ID;
   const headersFor = (extra: Readonly<Record<string, string>> = {}): Record<string, string> => ({
     [PROTOCOL_HEADER]: protocol,
@@ -225,18 +336,16 @@ export function createClient(options: ClientOptions): HangarClient {
     discovered ??= (async (): Promise<DiscoveryAnswer> => {
       let response: Response;
       try {
-        response = await options.fetch(`${base}${API_PREFIX}`, {
+        response = await send(`${base}${API_PREFIX}`, {
           method: "GET",
           headers: headersFor({ accept: "application/json" }),
         });
       } catch (err) {
-        return {
-          ok: false,
-          status: 0,
-          error: localError("unavailable", `Home could not be reached: ${messageOf(err)}`),
-        };
+        return fetchFailed("GET", err);
       }
-      const body = await bodyOf(response);
+      const whole = await wholeOf("GET", response);
+      if ("unanswered" in whole) return whole;
+      const { body } = whole;
       if (!response.ok)
         return { ok: false, status: response.status, error: errorOf(response.status, body) };
       if (typeof body !== "object" || body === null) {
@@ -272,16 +381,27 @@ export function createClient(options: ClientOptions): HangarClient {
     return discovered;
   };
 
-  const tableOf = async (): Promise<readonly ClientOperation[] | ErrorBody> => {
-    if (options.operations !== undefined) return options.operations;
+  /** The table a call goes by, or the answer of a call that has none and so sends nothing. */
+  const tableOf = async (): Promise<
+    { readonly rows: readonly ClientOperation[] } | (CallAnswer & { readonly ok: false })
+  > => {
+    if (options.operations !== undefined) return { rows: options.operations };
     const answer = await discover();
-    return answer.ok ? answer.operations : answer.error;
+    if (answer.ok) return { rows: answer.operations };
+    const { error, unanswered } = answer;
+    // Only the table was asked for, so the operation itself was not sent, whatever became of it.
+    return {
+      ok: false,
+      status: 0,
+      error,
+      ...(unanswered !== undefined ? { unanswered: { ...unanswered, sent: "no" as const } } : {}),
+    };
   };
 
   const call = async (operationId: string, opts: CallOptions = {}): Promise<CallAnswer> => {
     const table = await tableOf();
-    if (!Array.isArray(table)) return { ok: false, status: 0, error: table as ErrorBody };
-    const row = table.find((op) => op.id === operationId);
+    if (!("rows" in table)) return table;
+    const row = table.rows.find((op) => op.id === operationId);
     if (row === undefined) {
       return {
         ok: false,
@@ -320,7 +440,7 @@ export function createClient(options: ClientOptions): HangarClient {
     if (opts.idempotencyKey !== undefined) extra[IDEMPOTENCY_HEADER] = opts.idempotencyKey;
     let response: Response;
     try {
-      response = await options.fetch(`${base}${path}${queryString(opts.query)}`, {
+      response = await send(`${base}${path}${queryString(opts.query)}`, {
         method: row.method,
         headers: headersFor(extra),
         ...(opts.file !== undefined
@@ -330,13 +450,11 @@ export function createClient(options: ClientOptions): HangarClient {
             : {}),
       });
     } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        error: localError("unavailable", `Home could not be reached: ${messageOf(err)}`),
-      };
+      return fetchFailed(row.method, err);
     }
-    const body = await bodyOf(response);
+    const whole = await wholeOf(row.method, response);
+    if ("unanswered" in whole) return whole;
+    const { body } = whole;
     if (response.ok) return { ok: true, status: response.status, body, headers: response.headers };
     return {
       ok: false,
@@ -351,17 +469,28 @@ export function createClient(options: ClientOptions): HangarClient {
     opts: { readonly after?: string; readonly signal?: AbortSignal },
   ): AsyncIterable<SseFrame> => ({
     async *[Symbol.asyncIterator]() {
-      const response = await options.fetch(`${base}${path}`, {
-        method: "GET",
-        headers: headersFor({
-          accept: "text/event-stream",
-          ...(opts.after !== undefined ? { "last-event-id": opts.after } : {}),
-        }),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-      });
+      let response: Response;
+      try {
+        response = await send(`${base}${path}`, {
+          method: "GET",
+          headers: headersFor({
+            accept: "text/event-stream",
+            ...(opts.after !== undefined ? { "last-event-id": opts.after } : {}),
+          }),
+          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+        });
+      } catch (err) {
+        // The caller's own stop is no failure to reach Home.
+        if (opts.signal?.aborted === true) throw err;
+        throw new HangarCallError(0, fetchFailed("GET", err).error);
+      }
       if (!response.ok || response.body === null) {
-        const body = await bodyOf(response);
-        throw new HangarCallError(response.status, errorOf(response.status, body));
+        const whole = await wholeOf("GET", response);
+        if ("unanswered" in whole) {
+          opts.signal?.throwIfAborted();
+          throw new HangarCallError(0, whole.error);
+        }
+        throw new HangarCallError(response.status, errorOf(response.status, whole.body));
       }
       yield* readSse(response.body);
     },
@@ -370,7 +499,10 @@ export function createClient(options: ClientOptions): HangarClient {
   return { discover, call, events };
 }
 
-/** A stream that could not be opened: the status and the error body Home sent. */
+/**
+ * A stream that could not be opened: the status and the error body Home sent, or status 0
+ * and `unavailable` when no whole answer came.
+ */
 export class HangarCallError extends Error {
   readonly status: number;
   readonly error: ErrorBody;
@@ -379,8 +511,4 @@ export class HangarCallError extends Error {
     this.status = status;
     this.error = error;
   }
-}
-
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

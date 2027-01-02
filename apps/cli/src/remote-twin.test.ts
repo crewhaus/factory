@@ -23,6 +23,7 @@ import {
 } from "@crewhaus/control-contract";
 import { buildPath, createClient } from "@crewhaus/control-contract/http";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
+import { foldStates } from "@crewhaus/control-records";
 import { commandsLedgerOf } from "@crewhaus/control-service";
 import { OUTCOMES } from "@crewhaus/creation-engine";
 import { refreshLeases } from "@crewhaus/github-app";
@@ -44,6 +45,7 @@ import { type V1Home, v1Home } from "../../../packages/hangar-server/src/__test_
 import { fakeGitHub } from "../../../packages/service-fakes/src/index";
 import { CREATION_WORDS } from "./__fixtures__/creation-answers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
+import { type CutProxy, type Passing, cutProxy } from "./__test__/cut-proxy";
 import { runApiCommand } from "./api-cmd";
 import { AGENT_TOOL_ENV } from "./approvals-cmd";
 import { runCreateCommand } from "./create-cmd";
@@ -117,6 +119,12 @@ function fakeHome(
   }) as unknown as typeof globalThis.fetch;
   return { seen, fetch };
 }
+
+/** A `fetch` that fails as Bun's does, with its code when it gives one. */
+const failing = (code?: string) =>
+  (async () => {
+    throw Object.assign(new Error("fetch failed"), code !== undefined ? { code } : {});
+  }) as unknown as typeof globalThis.fetch;
 
 const FAKE = "https://home.example";
 // A token-shaped value built from parts: never a real credential.
@@ -1159,18 +1167,127 @@ describe("what is refused before anything is sent", () => {
 
   test("a Home that cannot be reached is named, with the command for Home's computer", async () => {
     const home = await signedIn(FAKE, TOKEN);
-    const fetch = (async () => {
-      throw new Error("connect ECONNREFUSED");
-    }) as unknown as typeof globalThis.fetch;
-    const out = await runRemoteTwin(["daemon", "pause", HRN, "--server", FAKE], {
+    const list = ["work", "list", "--harness", HRN];
+    for (const argv of [["daemon", "pause", HRN], list]) {
+      const gone = { ...home, fetch: failing("ConnectionRefused") };
+      const message = `Home at ${FAKE} could not be reached.`;
+      const out = await runRemoteTwin([...argv, "--server", FAKE], gone);
+      expect(out?.exitCode).toBe(52);
+      expect(out?.lines).toEqual([message, `  On Home's computer: crewhaus ${argv.join(" ")}`]);
+      // Nothing was sent, so there is no key to send again.
+      const json = await runRemoteTwin([...argv, "--server", FAKE, "--json"], gone);
+      expect(json?.exitCode).toBe(52);
+      expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual({
+        error: { code: "unavailable", message, retryable: true },
+      });
+    }
+    // A command a printed line cannot hold as it is, is not printed for Home's computer either.
+    const answer = ["create", "answer", "crs_01m9d71tf97bs89yc8be9e9zsg", "goal", "a\u200db"];
+    const unprinted = await runRemoteTwin([...answer, "--server", FAKE], {
       ...home,
-      fetch,
+      fetch: failing("ConnectionRefused"),
     });
-    expect(out?.exitCode).toBe(52);
-    expect(out?.lines).toEqual([
+    expect(unprinted?.lines).toEqual([
       `Home at ${FAKE} could not be reached.`,
-      `  On Home's computer: crewhaus daemon pause ${HRN}`,
+      "  On Home's computer: the same command, without the flags for a Home elsewhere",
     ]);
+    // A read that got no answer changed nothing either.
+    const unsure = { ...home, fetch: failing() };
+    const message = `Home at ${FAKE} did not answer, or its answer broke off.`;
+    const read = await runRemoteTwin([...list, "--server", FAKE], unsure);
+    expect(read).toEqual({
+      lines: [message, `  On Home's computer: crewhaus ${list.join(" ")}`],
+      exitCode: 52,
+    });
+    const json = await runRemoteTwin([...list, "--server", FAKE, "--json"], unsure);
+    expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual({
+      error: { code: "unavailable", message, retryable: true },
+    });
+  });
+
+  test("a change whose answer does not come may have been done: where to look, and the line that repeats it", async () => {
+    const LAN = "http://192.168.1.20:4200";
+    const crs = "crs_01m9d71tf97bs89yc8be9e9zsg";
+    const pause = ["daemon", "pause", HRN];
+    const answer = ["create", "answer", crs, "goal", "two words"];
+    // One picture, made of two with an invisible character between them.
+    const joined = ["create", "answer", crs, "goal", "by \u{1f469}\u200d\u{1f4bb} now"];
+    const same = "  To send it again without doing it twice: run the same command with";
+    const undone = (at: string) =>
+      `Home at ${at} did not answer, or its answer broke off, so this may have been done.`;
+    const look = (at: string) =>
+      `  Look with crewhaus commands list --harness ${HRN} --server ${at}`;
+    const again = "  To send it again without doing it twice: crewhaus";
+    const KEY = "--idempotency-key cli:fresh";
+    for (const { at = FAKE, argv, env = {}, lines } of [
+      {
+        argv: [...pause, "--server", FAKE],
+        lines: [undone(FAKE), look(FAKE), `${again} daemon pause ${HRN} --server ${FAKE} ${KEY}`],
+      },
+      {
+        // The key that was given, not one of its own.
+        argv: [...pause, "--server", FAKE, "--idempotency-key", "retry:1"],
+        lines: [
+          undone(FAKE),
+          look(FAKE),
+          `${again} daemon pause ${HRN} --server ${FAKE} --idempotency-key retry:1`,
+        ],
+      },
+      {
+        // The address comes from the shell, and the line names it all the same.
+        argv: pause,
+        env: { CREWHAUS_SERVER: FAKE },
+        lines: [undone(FAKE), look(FAKE), `${again} daemon pause ${HRN} --server ${FAKE} ${KEY}`],
+      },
+      {
+        at: LAN,
+        argv: [...pause, "--server", LAN, "--allow-http"],
+        lines: [
+          undone(LAN),
+          `${look(LAN)} --allow-http`,
+          `${again} daemon pause ${HRN} --server ${LAN} --allow-http ${KEY}`,
+        ],
+      },
+      {
+        // In Home's own history, which a harness's list does not show.
+        argv: [...answer, "--server", FAKE],
+        lines: [
+          undone(FAKE),
+          `${again} create answer ${crs} goal ${shellWord("two words")} --server ${FAKE} ${KEY}`,
+        ],
+      },
+      {
+        // An answer a printed line cannot hold as it is: what to add to the same command.
+        argv: [...joined, "--server", FAKE],
+        lines: [undone(FAKE), `${same} ${KEY}`],
+      },
+      {
+        argv: joined,
+        env: { CREWHAUS_SERVER: FAKE },
+        lines: [undone(FAKE), `${same} --server ${FAKE} ${KEY}`],
+      },
+    ] as {
+      at?: string;
+      argv: string[];
+      env?: Record<string, string>;
+      lines: string[];
+    }[]) {
+      const home = await signedIn(at, TOKEN);
+      const deps = {
+        ...home,
+        env: { ...home.env, ...env },
+        fetch: failing("ECONNRESET"),
+        mintKey: () => "fresh",
+      };
+      const out = await runRemoteTwin(argv, deps);
+      expect([argv, out?.exitCode, out?.lines] as unknown).toEqual([argv, 52, lines]);
+      const json = await runRemoteTwin([...argv, "--json"], deps);
+      expect(json?.exitCode).toBe(52);
+      expect(JSON.parse(json?.lines.join("\n") ?? "")).toEqual({
+        error: { code: "unavailable", message: lines.join("\n"), retryable: false },
+        idempotencyKey: argv.includes("retry:1") ? "retry:1" : "cli:fresh",
+      });
+    }
   });
 });
 
@@ -1465,6 +1582,114 @@ describe("against a test Home", () => {
     expect(out?.exitCode).toBe(51);
     expect(out?.lines.join("\n").length).toBeGreaterThan(0);
   });
+
+  /** How many commands of this kind the harness's own history holds. */
+  const receiptsOf = (dir: string, kind: string): number => {
+    const fold = foldStates(commandsLedgerOf(dir));
+    if (!fold.ok) throw new Error("the history cannot be read");
+    return [...fold.objects.values()].filter(
+      ({ record }) => (record as { readonly kind?: unknown }).kind === kind,
+    ).length;
+  };
+  /** The words of the line that sends a command again, without `crewhaus`. */
+  const repeated = (lines: readonly string[] | undefined): string[] => {
+    const line = lines?.find((l) => l.startsWith("  To send it again without doing it twice: "));
+    if (line === undefined) throw new Error(`no line to repeat: ${lines?.join("\n")}`);
+    return line.slice(line.indexOf("crewhaus ") + "crewhaus ".length).split(" ");
+  };
+  /** Home behind something that hands on as much of each answer as `how.now` says. */
+  const behind = async (
+    run: (proxy: CutProxy, how: { now: Passing }) => Promise<void>,
+  ): Promise<void> => {
+    const how: { now: Passing } = { now: "all" };
+    const proxy = await cutProxy(origin, () => how.now);
+    try {
+      await run(proxy, how);
+    } finally {
+      await proxy.stop();
+    }
+  };
+
+  /** A `fetch` whose first write, and nothing before it, loses its answer as `lost` says. */
+  const losing = (how: { now: Passing }, lost: Passing) =>
+    (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") how.now = lost;
+      return fetch(input, init);
+    }) as unknown as typeof globalThis.fetch;
+
+  test("a pause whose answer is lost was done once, and the line that repeats it does not do it twice", async () => {
+    const operator = await home.member("Olga", "operator");
+    for (const lost of ["nothing", "half"] as const) {
+      const h = await home.harness(`lost-${lost}`, { target: "channel" });
+      await behind(async (proxy, how) => {
+        const local = await signedIn(proxy.origin, operator.secret);
+        how.now = lost;
+        const argv = ["daemon", "pause", h.id, "--server", proxy.origin];
+        const out = await runRemoteTwin(argv, local);
+        expect(out?.exitCode).toBe(52);
+        expect(out?.lines).toHaveLength(3);
+        expect(out?.lines.slice(0, 2)).toEqual([
+          `Home at ${proxy.origin} did not answer, or its answer broke off, so this may have been done.`,
+          `  Look with crewhaus commands list --harness ${h.id} --server ${proxy.origin}`,
+        ]);
+        expect(out?.lines.join("\n")).not.toContain("On Home's computer:");
+        expect(receiptsOf(h.dir, "controls.pause")).toBe(1);
+
+        how.now = "all";
+        const again = await runRemoteTwin(repeated(out?.lines), local);
+        expect([again?.exitCode, again?.lines.at(-1)]).toEqual([
+          0,
+          expect.stringContaining("Done ("),
+        ]);
+        expect(proxy.seen.map((request) => request.replayed)).toEqual([false, true]);
+        expect(receiptsOf(h.dir, "controls.pause")).toBe(1);
+
+        // Without the key it is a command of its own.
+        expect((await runRemoteTwin(argv, local))?.exitCode).toBe(0);
+        expect(receiptsOf(h.dir, "controls.pause")).toBe(2);
+      });
+    }
+  }, 60_000); // Two harnesses, each asked three times through a whole Home.
+
+  test("crewhaus api: a task whose answer is lost is made once, also by the line that repeats it", async () => {
+    const maintainer = await home.member("Ada", "maintainer");
+    const h = await home.harness("lost-api");
+    await behind(async (proxy, how) => {
+      const local = {
+        ...(await signedIn(proxy.origin, maintainer.secret)),
+        readStdin: async () =>
+          JSON.stringify({
+            title: "Fix the import",
+            kind: "fix",
+            goal: "It fails.",
+            acceptance: ["The import test passes."],
+          }),
+      };
+      const create = ["work.create", "--param", `h=${h.id}`, "--body-file", "-"];
+      const argv = [...create, "--server", proxy.origin];
+      // The table comes whole; only what was asked for is lost.
+      const lost = { ...local, fetch: losing(how, "half") };
+      const out = await runApiCommand(argv, lost);
+      expect([out.exitCode, out.lines.length]).toEqual([52, 4]);
+      expect(out.lines[0]).toEndWith("so this may have been done.");
+      // The line that repeats it holds no body, so it says to give the same one.
+      expect(out.lines[3]).toBe("  Give it the same body on stdin.");
+      expect(receiptsOf(h.dir, "work.create")).toBe(1);
+
+      how.now = "all";
+      const [verb, ...words] = repeated(out.lines);
+      expect(verb).toBe("api");
+      const again = await runApiCommand(words, local);
+      expect([again.exitCode, again.lines.join("\n")]).toEqual([0, expect.any(String)]);
+      const sent = proxy.seen.filter((request) => request.method === "POST");
+      expect(sent.map((request) => request.replayed)).toEqual([false, true]);
+      expect(receiptsOf(h.dir, "work.create")).toBe(1);
+
+      // Without the key it is a task of its own.
+      expect((await runApiCommand(argv, local)).exitCode).toBe(0);
+      expect(receiptsOf(h.dir, "work.create")).toBe(2);
+    });
+  }, 60_000); // A whole Home is asked six times.
 
   test("an answer to every question of every outcome is kept as the same words are locally", async () => {
     const maintainer = await home.member("Mia", "maintainer");

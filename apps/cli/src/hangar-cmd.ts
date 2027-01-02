@@ -749,12 +749,14 @@ type BootPathAnswer =
   | { readonly kind: "minted"; readonly bootPath: string }
   /** Home refused the key in `<hangarRoot>/token`: the file is not the key it recorded. */
   | { readonly kind: "key-refused" }
+  /** This folder decides something it may not: nothing was sent, and `reason` says what to change. */
+  | { readonly kind: "invalid"; readonly reason: string }
   | { readonly kind: "unavailable" };
 
 /**
  * Mint a single-use boot link on the running console with Home's own key. The key goes
  * only where `localTransport` sends it; anywhere else nothing is sent and the answer is
- * `unavailable`.
+ * `unavailable`, or `invalid` with what to change in this folder.
  */
 async function mintBootPath(
   hangarRoot: string,
@@ -772,6 +774,9 @@ async function mintBootPath(
     ...(opts.bootTimeMs !== undefined ? { bootTimeMs: opts.bootTimeMs } : {}),
     ...(opts.processMark !== undefined ? { processMark: opts.processMark } : {}),
   });
+  if ("reason" in transport && transport.code === "invalid") {
+    return { kind: "invalid", reason: transport.reason };
+  }
   if ("reason" in transport || transport.token === undefined || transport.token === "") {
     return unavailable;
   }
@@ -942,7 +947,8 @@ async function runSmokeChecks(server: HangarServer, write: (line: string) => voi
     fetch(`${server.url}${path}`, {
       ...(headers !== undefined ? { headers } : {}),
       signal: AbortSignal.timeout(SMOKE_FETCH_TIMEOUT_MS),
-    });
+      verbose: false,
+    } as RequestInit);
   /** As the CLI authenticates: over Home's own socket when there is one. */
   const asCli = (path: string, headers: Record<string, string>): Promise<Response> =>
     server.socketPath !== undefined
@@ -950,6 +956,7 @@ async function runSmokeChecks(server: HangarServer, write: (line: string) => voi
           headers,
           unix: server.socketPath,
           signal: AbortSignal.timeout(SMOKE_FETCH_TIMEOUT_MS),
+          verbose: false,
         } as RequestInit)
       : get(path, headers);
   const access = loadAccessSnapshot(server.hangarRoot);
@@ -1821,6 +1828,12 @@ async function hangarOpen(
         `Home refused the key in ${join(hangarRoot, TOKEN_FILENAME)}: it is not the one Home recorded. Run \`crewhaus hangar rotate-token\` to make a new one, then \`crewhaus hangar open\` again.`,
       ],
       exitCode: 1,
+    };
+  }
+  if (answer.kind === "invalid") {
+    return {
+      lines: [`crewhaus hangar open: ${answer.reason}`],
+      exitCode: EXIT_FOR_ERROR.invalid,
     };
   }
   if (answer.kind === "unavailable") {

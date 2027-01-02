@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { FILE_NAME_HEADER, OPERATIONS, PROTOCOL_HEADER } from "../index.js";
-import { buildPath, createClient, errorOf, makeSeal, readSse } from "./index.js";
+import { type AddressInfo, type Socket, createServer } from "node:net";
+import { FILE_NAME_HEADER, OPERATIONS, PROTOCOL_HEADER, PROTOCOL_ID } from "../index.js";
+import {
+  type FetchLike,
+  HangarCallError,
+  buildPath,
+  createClient,
+  errorOf,
+  makeSeal,
+  readSse,
+} from "./index.js";
 
 type Seen = { url: string; init: RequestInit | undefined };
 
@@ -178,6 +187,235 @@ describe("headers and envelopes", () => {
     });
     const answer = await client.call("harnesses.list");
     expect(answer.ok === false && answer.error.code).toBe("unavailable");
+  });
+});
+
+describe("when no whole answer comes", () => {
+  const NOT_REACHED = "Home could not be reached.";
+  const BROKE_OFF = "Home did not answer, or its answer broke off.";
+  /** An error as `fetch` throws it: its own words never reach an answer. */
+  const SECRET = "pass verbose: true in the second argument to fetch()";
+  const failing = (code?: unknown): Error =>
+    Object.assign(new Error(SECRET), code !== undefined ? { code } : {});
+  const throwing =
+    (error: unknown): FetchLike =>
+    async () => {
+      throw error;
+    };
+  /** An answer whose body breaks off in the middle. */
+  const cut = (status = 200, headers: Record<string, string> = {}): Response => {
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) return controller.error(failing("ECONNRESET"));
+        sent = true;
+        controller.enqueue(new TextEncoder().encode('{"a"'));
+      },
+    });
+    return new Response(body, { status, headers });
+  };
+
+  /** What each way to ask answers: a read, a write, discovery, and a stream that is opened. */
+  const asked = async (fetch: FetchLike) => {
+    const client = createClient({ baseUrl: "http://h", fetch, operations: OPERATIONS });
+    const stream = async () => {
+      try {
+        for await (const _ of client.events("/api/v1/events", {})) throw new Error("a frame");
+      } catch (err) {
+        // A stream that opened and broke throws from where it was read.
+        if (!(err instanceof HangarCallError)) return { opened: true };
+        return { ok: false as const, status: err.status, error: err.error };
+      }
+      throw new Error("the stream opened");
+    };
+    return {
+      read: await client.call("harnesses.list"),
+      write: await client.call("controls.pause", { params: { h: "x" }, body: {} }),
+      discover: await client.discover(),
+      events: await stream(),
+    };
+  };
+  const expected = (sent: "no" | "unknown", cause?: string) => {
+    const unanswered = { sent, ...(cause !== undefined ? { cause } : {}) };
+    const error = (retryable: boolean) => ({
+      code: "unavailable",
+      message: sent === "no" ? NOT_REACHED : BROKE_OFF,
+      retryable,
+    });
+    const read = { ok: false, status: 0, error: error(true), unanswered };
+    return {
+      read,
+      // What may have been done is not for a script to repeat.
+      write: { ...read, error: error(sent === "no") },
+      discover: read,
+      events: { ok: false, status: 0, error: error(true) },
+    };
+  };
+
+  test.each([
+    "ConnectionRefused",
+    "FailedToOpenSocket",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+  ])("%s: nothing was sent", async (code) => {
+    expect((await asked(throwing(failing(code)))) as unknown).toEqual(expected("no", code));
+  });
+
+  test("any other failure leaves it unknown, and only a code that is one word is handed on", async () => {
+    for (const [error, cause] of [
+      [failing("ECONNRESET"), "ECONNRESET"],
+      [failing("TooManyRedirects"), "TooManyRedirects"],
+      [failing("constructor"), "constructor"],
+      [failing(), undefined],
+      [failing(23), undefined],
+      [failing("two words"), undefined],
+      [failing("A".repeat(65)), undefined],
+      ["ConnectionRefused", undefined],
+      [null, undefined],
+    ] as const) {
+      const got = await asked(throwing(error));
+      expect([cause, got] as unknown).toEqual([cause, expected("unknown", cause)]);
+      expect(JSON.stringify(got)).not.toContain("verbose");
+    }
+  });
+
+  test("a body that breaks off is as an answer that did not come, whatever the status", async () => {
+    for (const status of [200, 404, 503]) {
+      for (const headers of [{}, { [PROTOCOL_HEADER]: PROTOCOL_ID }]) {
+        const { events, ...rest } = await asked(async () => cut(status, headers));
+        const { events: refusal, ...want } = expected("unknown", "ECONNRESET");
+        expect([status, rest] as unknown).toEqual([status, want]);
+        expect(events as unknown).toEqual(status === 200 ? { opened: true } : refusal);
+      }
+    }
+  });
+
+  test("500 or more is Home's answer only with Home's header; another program's page is not shown", async () => {
+    const PAGE = "<html>Bad Gateway</html>";
+    for (const status of [500, 502, 504]) {
+      const got = await asked(async () => new Response(PAGE, { status }));
+      expect([status, got] as unknown).toEqual([status, expected("unknown")]);
+    }
+    // Home's own refusal is a whole answer.
+    const error = { code: "unavailable", message: "Home is busy.", retryable: true };
+    const own = await asked(async () =>
+      Response.json({ error }, { status: 503, headers: { [PROTOCOL_HEADER]: PROTOCOL_ID } }),
+    );
+    for (const answer of Object.values(own)) {
+      expect(answer).toMatchObject({ ok: false, status: 503, error });
+      expect("unanswered" in answer).toBe(false);
+    }
+    // Below that, what another program says is an answer, as it always is.
+    const { write } = await asked(async () => new Response(PAGE, { status: 404 }));
+    expect(write).toMatchObject({ ok: false, status: 404 });
+    expect("unanswered" in write).toBe(false);
+  });
+
+  test("a call whose own table read got no whole answer sent nothing", async () => {
+    for (const [fetch, cause] of [
+      [throwing(failing("ECONNRESET")), "ECONNRESET"],
+      [throwing(failing()), undefined],
+      [async () => cut(), "ECONNRESET"],
+      [async () => new Response("bad", { status: 502 }), undefined],
+    ] as const) {
+      const { seen, fetch: recording } = recorder(() => new Response());
+      const client = createClient({
+        baseUrl: "http://h",
+        fetch: async (url, init) => {
+          await recording(url, init);
+          return fetch(url, init);
+        },
+      });
+      expect((await client.call("controls.pause", { params: { h: "x" } })) as unknown).toEqual({
+        ok: false,
+        status: 0,
+        error: { code: "unavailable", message: BROKE_OFF, retryable: true },
+        unanswered: { sent: "no", ...(cause !== undefined ? { cause } : {}) },
+      });
+      expect(seen.map((s) => s.url)).toEqual(["http://h/api/v1"]);
+    }
+    // One that Home refused is Home's answer.
+    const refusal = { error: { code: "unauthenticated", message: "Sign in." } };
+    const client = createClient({ baseUrl: "http://h", fetch: async () => json(refusal, 401) });
+    const answer = await client.call("controls.pause", { params: { h: "x" } });
+    expect(answer).toMatchObject({ ok: false, error: { code: "unauthenticated" } });
+    expect("unanswered" in answer).toBe(false);
+  });
+
+  test("a request Home received is sent once, and never said not to be sent, whatever its method", async () => {
+    const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+    const operations = METHODS.map((method) => ({ id: `things.${method}`, method, path: "/do" }));
+    const table = JSON.stringify({ protocol: PROTOCOL_ID, operations });
+    /** A Home that keeps connections open, and goes away as soon as it is asked for more. */
+    const leaving = async (method: string, listens: boolean) => {
+      const open = new Set<Socket>();
+      let received = 0;
+      const server = createServer((socket) => {
+        open.add(socket);
+        socket.on("error", () => undefined);
+        socket.on("data", (data) => {
+          const first = data.toString("latin1").split("\r\n", 1)[0];
+          if (first === "GET /api/v1 HTTP/1.1") {
+            socket.write(
+              `HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-length: ${table.length}\r\n\r\n${table}`,
+            );
+            return;
+          }
+          if (first === `${method} /do HTTP/1.1`) received++;
+          if (!listens) server.close();
+          for (const one of open) one.destroy();
+        });
+      });
+      await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+      try {
+        const { port } = server.address() as AddressInfo;
+        const client = createClient({ baseUrl: `http://127.0.0.1:${port}`, fetch });
+        expect((await client.discover()).ok).toBe(true);
+        const answer = await client.call(`things.${method}`);
+        return { sent: answer.ok ? "answered" : answer.unanswered?.sent, received };
+      } finally {
+        for (const one of open) one.destroy();
+        server.close();
+      }
+    };
+    for (const method of METHODS) {
+      for (const listens of [true, false]) {
+        const got = await leaving(method, listens);
+        expect({ method, listens, ...got }).toEqual({
+          method,
+          listens,
+          sent: "unknown",
+          received: 1,
+        });
+      }
+    }
+  }, 20_000); // Ten servers, each asked twice.
+
+  test("the caller's own stop of a stream is thrown as it is", async () => {
+    const stop = new AbortController();
+    const reason = new Error("stopped here");
+    const client = createClient({
+      baseUrl: "http://h",
+      fetch: async () => {
+        stop.abort(reason);
+        throw reason;
+      },
+    });
+    const read = async () => {
+      for await (const _ of client.events("/api/v1/events", { signal: stop.signal })) break;
+    };
+    await expect(read()).rejects.toBe(reason);
+  });
+
+  test("a stream that breaks after it opened throws from where it broke", async () => {
+    const client = createClient({ baseUrl: "http://h", fetch: async () => cut() });
+    const read = async () => {
+      for await (const _ of client.events("/api/v1/events", {})) break;
+    };
+    await expect(read()).rejects.toThrow(SECRET);
   });
 });
 

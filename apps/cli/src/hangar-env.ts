@@ -1,6 +1,7 @@
 /**
  * What a folder's `.env` files may not decide for the `crewhaus` command started there:
- * Home's directories, which remote Home a command goes to, and the way its token takes.
+ * Home's directories, which remote Home a command goes to, and the way its token takes over
+ * plain http. Over https a proxy they name is used, and sees no token.
  *
  * Home's directories come from the shell, never from a `.env` file.
  *
@@ -85,7 +86,9 @@ function listed(cwd: string, file: string): boolean {
  * file that is there and cannot be read is said to be so, never taken as absent.
  *
  * In the process's own folder it is opened by its bare name, as Bun does, so the length of
- * the folder's path does not matter.
+ * the folder's path does not matter. There, a file this user may not open is one Bun did not
+ * load either, so it decides nothing. In another folder it is said to be unreadable: whoever
+ * starts there may be able to read it.
  */
 function readDotenv(cwd: string, file: string): DotenvRead | undefined {
   const own = cwd === process.cwd();
@@ -100,6 +103,7 @@ function readDotenv(cwd: string, file: string): DotenvRead | undefined {
     if (code === "ENOENT" || code === "ENOTDIR") {
       return !own && listed(cwd, file) ? "unreadable" : undefined;
     }
+    if (own && fd === undefined && (code === "EACCES" || code === "EPERM")) return undefined;
     try {
       return statSync(path).isFile() ? "unreadable" : undefined;
     } catch {
@@ -243,7 +247,7 @@ export function dotenvServerRefusal(input: DotenvInput): string | undefined {
 export function dotenvHomeJobRefusal(input: DotenvInput): string | undefined {
   const found = decidedByFile(input, [HOME_JOB_ENV]);
   if (found === undefined) return undefined;
-  return `${saidOf(found)} Home sets that name for the commands it runs, so this command cannot tell whether ${REMOTE_SERVER_ENV} applies: ${removalOf(found)}, or pass --server <url>.`;
+  return `${saidOf(found)} Home sets that name for the commands it runs, so this command cannot tell whether ${REMOTE_SERVER_ENV} applies: ${removalOf(found)}.`;
 }
 
 /** The variable a Cloudflare API token is read from. */

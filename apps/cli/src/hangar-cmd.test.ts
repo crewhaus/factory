@@ -1141,6 +1141,8 @@ describe("Home's directories and dotenv files", () => {
 describe("hangar serve --smoke", () => {
   test("boots ephemerally, passes every self-check, releases the lock, exits 0", async () => {
     const ws = newWorkspace();
+    // Neither stream may hold Home's key, whatever the folder's file asks for.
+    writeFileSync(join(ws.root, ".env"), "BUN_CONFIG_VERBOSE_FETCH=curl\n");
     const proc = Bun.spawn([process.execPath, CLI_PATH, "hangar", "serve", "--smoke"], {
       cwd: ws.root,
       env: {
@@ -1173,7 +1175,10 @@ describe("hangar serve --smoke", () => {
     expect(stdout).toContain("✓ an undeclared /api path is refused (404)");
     expect(stdout).toContain("smoke: all checks passed");
     // The boot minted a real token file and the clean exit released the lock.
-    expect(readFileSync(join(ws.hangarRoot, "token"), "utf8").trim().length).toBeGreaterThan(0);
+    const key = readFileSync(join(ws.hangarRoot, "token"), "utf8").trim();
+    expect(key.length).toBeGreaterThan(0);
+    expect(stdout.includes(key)).toBe(false);
+    expect(stderr.includes(key)).toBe(false);
     expect(existsSync(join(ws.hangarRoot, HANGAR_LOCK_FILENAME))).toBe(false);
   }, 120_000);
 });
@@ -2424,6 +2429,37 @@ describe("hangar open: where Home's key goes to mint a sign-in link", () => {
       expect(wire.seen).toEqual([{ url: `${base}/api/boot-ticket`, method: "POST" }]);
       expect(rec.keyed()).toBe(0);
       expect(opened).toEqual([`${base}${MINTED}`]);
+    } finally {
+      rec.stop();
+    }
+  });
+
+  test("win32 with a proxy in the folder's .env: 55 with what to change, no request and no browser", async () => {
+    const rec = recorder();
+    try {
+      const ws = homeAt(`http://127.0.0.1:${rec.port}`, rec.port);
+      writeFileSync(join(ws.root, ".env"), "HTTP_PROXY=http://127.0.0.1:9\n");
+      for (const argv of [["open"], ["open", "--print"]]) {
+        const wire = injected();
+        const opened: string[] = [];
+        const out = await runHangarCommand(argv, {
+          env: ws.env,
+          cwd: ws.root,
+          ...CURRENT,
+          platform: "win32",
+          fetch: wire.fetch,
+          openBrowser: (url) => opened.push(url),
+        });
+        expect(out).toEqual({
+          lines: [
+            "crewhaus hangar open: HTTP_PROXY is set in ./.env. A sign-in sent over plain http goes through no proxy a folder's file names: remove it from ./.env, or use https.",
+          ],
+          exitCode: 55,
+        });
+        expect(wire.seen).toEqual([]);
+        expect(rec.keyed()).toBe(0);
+        expect(opened).toEqual([]);
+      }
     } finally {
       rec.stop();
     }

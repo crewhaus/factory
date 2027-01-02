@@ -396,6 +396,7 @@ describe("Telegram setWebhook provision", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe("https://api.telegram.org/bot123456:real-tg-token/setWebhook");
     expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init).toMatchObject({ verbose: false });
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
       url: "https://bot.example.com/telegram/events",
       secret_token: "real-webhook-secret",
@@ -480,6 +481,7 @@ describe("Discord interactions-endpoint provision", () => {
     expect(ok.calls).toHaveLength(2);
     expect(ok.calls[0]?.init?.method).toBe("GET");
     expect(ok.calls[1]?.init?.method).toBe("PATCH");
+    for (const call of ok.calls) expect(call.init).toMatchObject({ verbose: false });
     expect(
       (ok.calls[1]?.init?.headers as Record<string, string> | undefined)?.["Authorization"],
     ).toBe("Bot real-discord-token");
@@ -588,6 +590,7 @@ describe("verifySlackChannel", () => {
       { env: FULL_ENV, fetchImpl: impl },
     );
     expect(calls[0]?.url).toBe("https://slack.com/api/auth.test");
+    expect(calls[0]?.init).toMatchObject({ verbose: false });
     expect(checks.every((c) => c.pass)).toBe(true);
     expect(checks.map((c) => c.label).join("\n")).toContain("all granted");
   });
@@ -680,6 +683,7 @@ describe("verifyTelegramChannel", () => {
       baseUrl: BASE_URL,
     });
     expect(calls[0]?.url).toBe("https://api.telegram.org/bot123456:real-tg-token/getWebhookInfo");
+    expect(calls[0]?.init).toMatchObject({ verbose: false });
     expect(checks.every((c) => c.pass)).toBe(true);
   });
 
@@ -782,6 +786,7 @@ describe("verifyDiscordChannel", () => {
       baseUrl: BASE_URL,
     });
     expect(calls[0]?.url).toBe("https://discord.com/api/v10/applications/@me");
+    expect(calls[0]?.init).toMatchObject({ verbose: false });
     expect((calls[0]?.init?.headers as Record<string, string> | undefined)?.["Authorization"]).toBe(
       "Bot real-discord-token",
     );

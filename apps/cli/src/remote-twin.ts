@@ -23,7 +23,11 @@
  *   warnings, what was left undone (a token that stays valid, and until when) and what to do
  *   next, or the body of a read.
  * - `--dir` names a folder on this computer and is refused. A Home that cannot be reached
- *   is named, with the same command to run on Home's computer.
+ *   is named, with the same command to run on Home's computer, and so is one that did not
+ *   answer a read, or broke off its answer. After a change it is not known whether Home made
+ *   it: that is said, with where to look and with this command under the key it was sent
+ *   with, which Home carries out once however often it gets it. The command for Home's
+ *   computer, which carries no key, is not named then.
  * - A command line no twin takes is answered with the usage of the ones that run there, or
  *   with the `crewhaus api` call when the verb's twins do not. One that runs on Home's
  *   computer only ({@link LOCAL_FORMS}) is answered with that command and the `crewhaus api`
@@ -70,7 +74,15 @@ import {
 import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { type FamilyArgs, parseFamilyArgs } from "./family-args";
 import { githubPageAsk, githubPageLines, githubPageUrl } from "./github-page";
-import { isReceiptState, notHomesAnswer, receiptExit } from "./home-answer";
+import {
+  isReceiptState,
+  mayBeDone,
+  notHomesAnswer,
+  pastedCommand,
+  receiptExit,
+  serverWords,
+  unansweredWords,
+} from "./home-answer";
 import { exitLines } from "./printable";
 import {
   type CommandFolder,
@@ -352,6 +364,17 @@ function dirIsItsOwn(words: readonly string[]): boolean {
   );
 }
 
+/**
+ * The same command for Home's computer, with what the verb `needs` there. One that cannot be
+ * printed as it was typed is described instead ({@link pastedCommand}).
+ */
+function onHomesComputer(words: readonly string[], needs?: string): string {
+  const line = pastedCommand(["crewhaus", ...words]);
+  const command = line ?? "the same command, without the flags for a Home elsewhere";
+  const more = needs === undefined ? "" : line !== undefined ? ` ${needs}` : `, and with ${needs}`;
+  return `  On Home's computer: ${command}${more}`;
+}
+
 /** What to say of a command line that no twin takes. */
 async function noTwin(
   words: readonly string[],
@@ -365,7 +388,7 @@ async function noTwin(
       : undefined;
   const api = (ops: readonly string[]) =>
     ops.map((op) => `  try: crewhaus api ${op} --server ${origin}`);
-  const here = [`  On Home's computer: ${local}`];
+  const here = [onHomesComputer(words)];
   const near = nearRows(words);
   const elsewhere =
     form !== undefined && (await isLocalForm(form, words)) ? [...api(form.ops), ...here] : [];
@@ -806,7 +829,7 @@ export async function runRemoteTwin(
         ...(Object.hasOwn(ON_HOMES_COMPUTER, row.permission)
           ? []
           : [`  try: crewhaus api ${row.id} --server ${origin}`]),
-        `  On Home's computer: ${[local, LOCAL_NEEDS[row.id] ?? []].flat().join(" ")}`,
+        onHomesComputer(flags.rest, LOCAL_NEEDS[row.id]),
       ],
       EXIT_FOR_ERROR.unsupported,
     );
@@ -828,6 +851,8 @@ export async function runRemoteTwin(
   });
 
   let answer: CallAnswer | undefined;
+  /** The key the command was sent with; a command that writes no receipt has none. */
+  let key: string | undefined;
   if (row.receipt === "none") {
     answer = await client.call(row.id, {
       params: request.params,
@@ -845,6 +870,7 @@ export async function runRemoteTwin(
       ),
     );
     const hrn = parsed?.params["hrn"];
+    key = flags.idempotencyKey ?? `cli:${(deps.mintKey ?? mintUlid)()}`;
     const submit: SubmitRequest = {
       kind: row.id,
       ledger: row.receipt === "harness" && hrn !== undefined ? { harness: hrn } : "workspace",
@@ -852,7 +878,7 @@ export async function runRemoteTwin(
       body: request.body ?? {},
       params: request.params,
       query: Object.entries(request.query),
-      idempotency: flags.idempotencyKey ?? `cli:${(deps.mintKey ?? mintUlid)()}`,
+      idempotency: key,
     };
     await control.commands.submit(submit);
   }
@@ -860,12 +886,35 @@ export async function runRemoteTwin(
 
   if (!answer.ok) {
     const error = answer.error;
-    if (answer.status === 0 && error.code === "unavailable") {
+    const { unanswered } = answer;
+    if (unanswered !== undefined) {
+      const unsure = mayBeDone(unanswered, row);
+      const { allowHttp } = flags;
+      const words = unansweredWords(unanswered, {
+        op: row,
+        origin,
+        allowHttp,
+        params: request.params,
+        query: request.query,
+        ...(key !== undefined
+          ? {
+              again: {
+                words: ["crewhaus", ...flags.rest],
+                add: [serverWords(origin, allowHttp), `--idempotency-key ${key}`],
+                addToTyped: [
+                  ...(flags.server === undefined ? [serverWords(origin, false)] : []),
+                  `--idempotency-key ${key}`,
+                ],
+              },
+            }
+          : {}),
+      });
+      const sentWith = unsure && key !== undefined ? { idempotencyKey: key } : {};
       return done(
         json
-          ? [JSON.stringify({ error }, null, 2)]
-          : [`Home at ${origin} could not be reached.`, `  On Home's computer: ${local}`],
-        EXIT_FOR_ERROR.unavailable,
+          ? [JSON.stringify({ error: { ...error, message: words.message }, ...sentWith }, null, 2)]
+          : [...words.lines, ...(unsure ? [] : [onHomesComputer(flags.rest)])],
+        words.exitCode,
       );
     }
     // Home's twin for it, or else what Home says to do instead.
