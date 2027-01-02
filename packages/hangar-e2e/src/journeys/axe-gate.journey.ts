@@ -31,7 +31,13 @@ export const axeGate: Journey = {
     "Every route the console serves — each fleet page and each harness section and sub-view — has no axe violation in either theme at either width, reflows at 320 px without scrolling sideways, and shows the content it exists for; there is no allow-list and no baseline.",
   run: async (scope) => {
     const templates = await gatedTemplates();
-    const fleet = await scope.fleet({ seed: "axe", shapes: ["cli"], rich: true });
+    const fleet = await scope.fleet({
+      seed: "axe",
+      shapes: ["cli"],
+      rich: true,
+      // What a harness knows and which runs used it, so the Knowledge pages have rows.
+      knowledge: true,
+    });
     const [harness] = fleet.harnesses;
     if (harness === undefined) throw new Error("the sweep's fleet has no harness");
     const home = scope.home(fleet);

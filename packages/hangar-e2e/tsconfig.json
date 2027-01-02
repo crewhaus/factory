@@ -6,6 +6,7 @@
     "lib": ["ESNext", "DOM", "DOM.Iterable"]
   },
   "references": [
+    { "path": "../continuity-store" },
     { "path": "../control-contract" },
     { "path": "../control-records" },
     { "path": "../creation-engine" },
@@ -16,6 +17,7 @@
     { "path": "../hangar-server" },
     { "path": "../hangar-ui" },
     { "path": "../harness-registry" },
+    { "path": "../knowledge-index" },
     { "path": "../memory-store" },
     { "path": "../provability" },
     { "path": "../run-context" },

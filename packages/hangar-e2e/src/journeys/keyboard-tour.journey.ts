@@ -708,7 +708,7 @@ async function keepsFocus(
 
 async function panelsAndToggles(session: Session, harness: RouteHarness): Promise<void> {
   const { page } = session;
-  await freshVisit(session, routeFor("#/h/:id/knowledge/memory", harness));
+  await freshVisit(session, `${routeFor("#/h/:id/knowledge/memory", harness)}/facts`);
   await keepsFocus(
     page,
     'nav[aria-label="memory fabric panels"] button:text-is("Wiki")',
@@ -898,7 +898,7 @@ async function wikiDraftAgainstNewer(scope: JourneyScope): Promise<void> {
   });
   const area = page.locator('textarea[aria-label="article body"]');
   const openEditor = async (): Promise<void> => {
-    await freshVisit(session, routeFor("#/h/:id/knowledge/memory", h));
+    await freshVisit(session, `${routeFor("#/h/:id/knowledge/memory", h)}/facts`);
     await page
       .locator('nav[aria-label="memory fabric panels"] button', { hasText: "Wiki" })
       .click();

@@ -156,7 +156,9 @@ export const NOT_UPDATED = "This page could not be updated. Reload it to see wha
  * reader asked for, so it draws at once and puts focus on `focus` (a selector), else the
  * heading. It answers false when Home gave nothing to draw, and so does `ended`: what is on
  * screen is then older than what the reader just did, and the caller says so. A page whose
- * read holds more stamps of its own than `snapshotAt` gives a `key` that leaves them out.
+ * read holds more stamps of its own than `snapshotAt` gives a `key` that leaves them out, and
+ * one that may have said something itself a moment ago gives `words.updated` as a function:
+ * null says nothing, so that is heard to its end.
  *
  * An action of the page calls `began(name, words)` and then `ended(name, {redraw, from,
  * focus})`. While one runs nothing is redrawn, so what it says stays in front of the reader;
@@ -251,7 +253,8 @@ export function livePage({
         if (what === "offer") offer();
         if (what === "draw") {
           paint(turn, answer);
-          announce(words.updated);
+          const updated = typeof words.updated === "function" ? words.updated() : words.updated;
+          if (updated !== null) announce(updated);
         }
       } while (again);
     } finally {

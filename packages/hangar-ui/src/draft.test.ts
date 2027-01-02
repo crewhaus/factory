@@ -7,6 +7,7 @@ import {
   decodeVersioned,
   draftKey,
   encodeVersioned,
+  keepDraftsFor,
   restore,
   stash,
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -23,6 +24,10 @@ function memoryStorage() {
     removeItem: (key: string) => {
       data.delete(key);
     },
+    get length() {
+      return data.size;
+    },
+    key: (i: number) => [...data.keys()][i] ?? null,
   };
 }
 
@@ -184,5 +189,56 @@ describe("bindDraft", () => {
   test("a plain-text draft is not adopted where a version is required", () => {
     storage.setItem("k", "no version here");
     expect(bindDraft(fakeField(), "k", { base: () => 1 }).kept).toBeNull();
+  });
+});
+
+describe("whose a draft is", () => {
+  const [ANA, BEN] = ["prn_ana", "prn_ben"];
+  const ADVICE = draftKey("h/hrn_1/advisor/a1", "comment");
+  const ARTICLE = draftKey("hrn_1/knowledge", "wiki~bot~-~billing-faq");
+  const typed = () => {
+    const storage = memoryStorage();
+    storage.setItem("hangar.session", "cha_1");
+    keepDraftsFor(ANA, { storage });
+    stash(ADVICE, "half a comment", { storage });
+    stash(ARTICLE, encodeVersioned(3, "half an article"), { storage });
+    return storage;
+  };
+  const left = (storage: ReturnType<typeof memoryStorage>) =>
+    [ADVICE, ARTICLE].filter((key) => storage.data.has(key));
+
+  test("the same person finds theirs, however often the tab is loaded", () => {
+    const storage = typed();
+    keepDraftsFor(ANA, { storage });
+    keepDraftsFor(ANA, { storage });
+    expect(left(storage)).toEqual([ADVICE, ARTICLE]);
+  });
+
+  test("another person, and nobody, find none, and the rest of the tab's storage stays", () => {
+    for (const next of [BEN, null]) {
+      const storage = typed();
+      keepDraftsFor(next, { storage });
+      expect([next, left(storage)]).toEqual([next, []]);
+      expect(storage.data.get("hangar.session")).toBe("cha_1");
+      // Ana's are gone for good: coming back does not bring them.
+      keepDraftsFor(ANA, { storage });
+      expect(left(storage)).toEqual([]);
+    }
+  });
+
+  test("one nobody can say who typed goes too", () => {
+    const storage = memoryStorage();
+    stash(ADVICE, "whose?", { storage });
+    keepDraftsFor(ANA, { storage });
+    expect(left(storage)).toEqual([]);
+  });
+
+  test("a storage that throws is no reason to fail", () => {
+    const broken = {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+    };
+    expect(() => keepDraftsFor(ANA, { storage: broken })).not.toThrow();
   });
 });

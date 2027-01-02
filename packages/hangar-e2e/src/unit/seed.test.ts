@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { readPage, runsLedger } from "@crewhaus/control-records";
 import { foldBudget, readBudgetState } from "@crewhaus/control-records/budget";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
+import { readHistory, readItem, readItems } from "@crewhaus/knowledge-index";
 import { createMemoryStore } from "@crewhaus/memory-store";
 import { createSessionStore } from "@crewhaus/session-store";
 import { projectStore } from "@crewhaus/tool-project/repo-discovery";
@@ -443,4 +444,49 @@ describe("the system half", () => {
     // The old form carried a credential in the address; nothing prints it any more.
     expect(parsePrintedUrl("  http://127.0.0.1:43210/#t=abc123")).toBeUndefined();
   });
+});
+
+describe("the knowledge seed", () => {
+  test("reads back through the index as the pages list it, and is off by default", async () => {
+    const dir = tempDir();
+    const fleet = await seedFleet(dir, { seed: "k", now: NOW, shapes: ["cli"], knowledge: true });
+    const harness = fleet.harnesses[0];
+    const seed = harness?.knowledge;
+    if (harness === undefined || seed === undefined) throw new Error("nothing was seeded");
+    const at = {
+      harnessDir: harness.dir,
+      hrn: harness.id,
+      harnessName: harness.specName,
+      now: () => new Date(NOW),
+      canReadContent: true,
+    };
+    const item = async (id: string) => (await readItem(at, id))?.item;
+    expect(await item(seed.corrected)).toMatchObject({
+      lifecycle: "superseded",
+      supersededBy: seed.successor,
+    });
+    expect(await item(seed.fact)).toMatchObject({
+      origin: { kind: "tool-result", session: harness.sessionIds[0] },
+    });
+    expect((await readHistory(at, seed.article)).map((row) => row.version)).toEqual([1, 2, 3]);
+    expect(await item(seed.plan)).toMatchObject({ lifecycle: "live" });
+    // Which runs used what is on record, so the Usage page has something in each of its lists.
+    for (const [used, first] of [
+      ["most", seed.fact],
+      ["older", seed.article],
+    ] as const) {
+      const { items } = await readItems({ ...at, filter: { used } });
+      expect([used, items[0]?.id]).toEqual([used, first]);
+    }
+    expect((await readItems({ ...at, filter: { used: "idle" } })).total).toBe(0);
+    // The personal one is listed by another id, and nothing of what it says is.
+    const all = await readItems(at);
+    const personal = all.items.filter((row) => row.category === "person");
+    expect(personal).toHaveLength(1);
+    expect(JSON.stringify(all.items)).not.toContain(seed.personalMarker);
+    expect(personal[0]?.id).not.toContain(seed.personalEntry);
+
+    const plain = await seedFleet(tempDir(), { seed: "k", now: NOW, shapes: ["cli"] });
+    expect(plain.harnesses[0]?.knowledge).toBeUndefined();
+  }, 20_000); // it writes through six stores, each of which locks and syncs
 });

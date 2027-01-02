@@ -30,6 +30,12 @@ import { interruptedRetry } from "./interrupted-retry.journey";
 import { invite } from "./invite.journey";
 import type { Journey } from "./journey";
 import { keyboardTour } from "./keyboard-tour.journey";
+import { knowledgeClear } from "./knowledge-clear.journey";
+import { knowledgeCorrect } from "./knowledge-correct.journey";
+import { knowledgeErase } from "./knowledge-erase.journey";
+import { knowledgeSearchRoles } from "./knowledge-search-roles.journey";
+import { knowledgeThredz } from "./knowledge-thredz.journey";
+import { knowledgeWiki } from "./knowledge-wiki.journey";
 import { legacyRedirects } from "./legacy-redirects.journey";
 import { liveFeed } from "./live-feed.journey";
 import { navigation } from "./navigation.journey";
@@ -105,6 +111,12 @@ export const JOURNEYS: readonly Journey[] = [
   creationRedteam,
   creationApproval,
   stewardSourcesAndReports,
+  knowledgeCorrect,
+  knowledgeWiki,
+  knowledgeClear,
+  knowledgeThredz,
+  knowledgeSearchRoles,
+  knowledgeErase,
   assistant,
   assistantAct,
   githubConnect,

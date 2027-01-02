@@ -57,7 +57,8 @@ reflow rule, so the 320 px pass also measures every route and fails on one that 
 
 Three more journeys hold the screens beyond their first paint. `axe-states` sweeps their other
 states — every dialog, the command menu, the header's lists, a section's sub-view list, the tooltip,
-an inbox verdict to confirm, a filtered digest, every memory and Thredz panel, each Readability choice,
+an inbox verdict to confirm, a filtered digest, every memory and Thredz panel, every view of something a
+harness knows and its changes before they are made, each Readability choice,
 and every Quality view empty, populated and refused —
 with the same verdict, into its own artifact (`axe-states-report.json`). `keyboard-tour` drives the
 toured screens (`touredScreens`: `TOURED_TEMPLATES`, a run's proof evidence and a failing case) and the shell by

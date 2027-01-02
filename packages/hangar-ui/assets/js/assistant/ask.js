@@ -9,6 +9,7 @@
 
 import { el } from "../dom.js";
 import { parseRoute, refShape } from "../router.js";
+import { keepDraftsFor } from "../ui/draft.js";
 import { call } from "../v1.js";
 import { ASKABLE_KINDS, forgetOthers } from "./model.js";
 
@@ -38,7 +39,7 @@ export function readAssistant(deps = { call }) {
 
 /**
  * The id of whoever is signed in now, or null when Home did not say. What this tab keeps of
- * a conversation is dropped here when it is anyone else's: every way of signing in, and the
+ * a conversation, and what was typed and not sent, is dropped here when it is anyone else's: every way of signing in, and the
  * panel each time it opens or sends, passes through this one place.
  */
 export async function personNow(deps = { call }) {
@@ -52,6 +53,7 @@ export async function personNow(deps = { call }) {
         : null;
   if (typeof id !== "string" || id === "") return null;
   forgetOthers(id);
+  keepDraftsFor(id);
   return id;
 }
 

@@ -31,6 +31,8 @@ import {
   // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 } from "../assets/js/sign-in.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { draftKey, stash } from "../assets/js/ui/draft.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
 
 type Jwk = { kty: "EC"; crv: "P-256"; x: string; y: string };
@@ -141,6 +143,10 @@ beforeEach(() => {
     getItem: (k: string) => storage.get(k) ?? null,
     setItem: (k: string, v: string) => storage.set(k, String(v)),
     removeItem: (k: string) => storage.delete(k),
+    get length() {
+      return storage.size;
+    },
+    key: (i: number) => [...storage.keys()][i] ?? null,
   };
   g["indexedDB"] = idb;
   respond = () => new Response("{}", { status: 404 });
@@ -334,8 +340,15 @@ describe("two people, one after the other in one tab", () => {
     const turns = [{ question: "ANA-QUESTION", answer: { text: "ANA-ANSWER" } }];
     keepTranscript({ principal: ANA, ref: ABOUT, conversation: "cnv_1", turns });
     keepQuestion(ANA, "ANA-DRAFT");
+    for (const key of DRAFTS) stash(key, "ANA-TEXT");
   };
+  /** What somebody typed on two pages and did not send. */
+  const DRAFTS = [
+    draftKey("h/hrn_1/advisor/a1", "comment"),
+    draftKey("hrn_1/knowledge", "wiki~bot~-~billing-faq"),
+  ];
   const kept = (): string[] => [TRANSCRIPT, QUESTION_DRAFT].filter((key) => storage.has(key));
+  const drafts = (): string[] => DRAFTS.filter((key) => storage.has(key));
 
   beforeEach(async () => {
     resetDiscovery();
@@ -385,6 +398,7 @@ describe("two people, one after the other in one tab", () => {
       expect(readQuestion(BEN)).toBe("");
       expect(await personNow()).toBe(BEN);
       expect(kept()).toEqual([]);
+      expect(drafts()).toEqual([]);
     });
 
     test(`by ${way}: the same person finds theirs`, async () => {
@@ -392,6 +406,7 @@ describe("two people, one after the other in one tab", () => {
       expect(await personNow()).toBe(ANA);
       expect(readTranscript(ABOUT, ANA).turns).toHaveLength(1);
       expect(readQuestion(ANA)).toBe("ANA-DRAFT");
+      expect(drafts()).toEqual(DRAFTS);
     });
   }
 
@@ -408,6 +423,7 @@ describe("two people, one after the other in one tab", () => {
     expect(await personNow()).toBeNull();
     expect(readTranscript(ABOUT, null).turns).toEqual([]);
     expect(kept()).toHaveLength(2);
+    expect(drafts()).toEqual(DRAFTS);
   });
 
   test("a Home nobody has joined is one person's; what it kept goes once someone has", async () => {
@@ -433,6 +449,7 @@ describe("two people, one after the other in one tab", () => {
   test("signing out clears both", async () => {
     expect(kept()).toHaveLength(2);
     await signOut();
+    expect(drafts()).toEqual([]);
     expect(kept()).toEqual([]);
   });
 

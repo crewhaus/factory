@@ -13,9 +13,15 @@
 import { api } from "../api.js";
 import { el, mdBlocks, statusBadge } from "../dom.js";
 import { equivalentsButton, fill } from "../inspect/run/common.js";
-import { announce } from "../ui/live.js";
 import { call, createAction, wasMade, whyNotMade } from "../v1.js";
-import { UNSEEN, changeButton, offersNode, openChange, twinOf } from "./knowledge-dialogs.js";
+import {
+  UNSEEN,
+  changeButton,
+  offersNode,
+  openChange,
+  tellChange,
+  twinOf,
+} from "./knowledge-dialogs.js";
 import {
   USE_FOOTNOTE,
   actionsOf,
@@ -221,7 +227,7 @@ function keepIt(content, at, keep) {
     await drawWhy(content, at);
     // The button is gone with what it did: the reader goes on from the view's own tab.
     at.toTab();
-    announce(keep.done);
+    tellChange(keep.done);
   });
   return el("div", { class: "project-action" }, [
     button,
@@ -368,5 +374,8 @@ const VIEWS = Object.freeze({
 /** Draw one view of the item `at.item` of the harness `at.harness`. */
 export async function mountKnowledgeTab(content, tab, at) {
   const draw = Object.hasOwn(VIEWS, tab) ? VIEWS[tab] : drawSays;
-  await draw(content, { ...at, tab });
+  const view = el("div", { class: "know-page" });
+  await draw(view, { ...at, tab });
+  // Another view was chosen while this one read: it is on screen instead.
+  if (!at.signal.aborted) content.replaceChildren(view);
 }

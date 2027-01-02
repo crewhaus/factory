@@ -4,11 +4,22 @@
  * address, that a filter Home does not know is never sent, that a next page is added and not
  * put in the place of the first, and that nothing is redrawn under a reader.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from "bun:test";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import * as router from "../assets/js/router.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { resetDiscovery } from "../assets/js/v1.js";
+// @ts-expect-error — hand-written browser JS, typed as text for the embed map
+import { tellChange } from "../assets/js/views/knowledge-dialogs.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
 import { mountKnowledgeTab } from "../assets/js/views/knowledge-inspect.js";
 // @ts-expect-error — hand-written browser JS, typed as text for the embed map
@@ -313,6 +324,28 @@ describe("Memory", () => {
     });
     const customer = await open(renderKnowledgeItems, `${BASE}/memory?scope=tenant`);
     expect(customer.text()).not.toContain("Working memory");
+  });
+
+  test("a redraw says the page changed, and not over what a person was just told", async () => {
+    let n = 1;
+    home.answers["knowledge.items.list"] = (call: HomeCall) =>
+      call.query["status"] === "deleted-restorable" ? list([]) : list([fact(n)]);
+    const page = await open(renderKnowledgeItems, `${BASE}/memory`);
+    fakeBody.focus();
+    tellChange("Correction saved.");
+    await heard("Correction saved.");
+    n = 2;
+    home.event("command.succeeded");
+    await settled(30);
+    expect(rows(page)[0]?.dataset["item"]).toBe(mem(2));
+    await Bun.sleep(150);
+    expect(said.at(-1)).toBe("Correction saved.");
+    const later = spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    n = 3;
+    home.event("command.succeeded");
+    await settled(30);
+    later.mockRestore();
+    await heard("Memory updated.");
   });
 
   test("a reader who may not read content is told that facts are hidden", async () => {

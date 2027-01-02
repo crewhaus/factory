@@ -31,7 +31,7 @@ const found = await search({
 
 | Function | What it answers |
 |---|---|
-| `readItems` | a page of one harness's items, with counts by store |
+| `readItems` | a page of one harness's items, with counts by store; with `used`, by how runs used them |
 | `readItem`, `readHistory` | one item read from its own store, and what it was before |
 | `search` | hits across the harnesses the reader may read |
 | `lookup` | what became of the items a run used |

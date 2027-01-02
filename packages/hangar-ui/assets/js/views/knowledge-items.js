@@ -23,6 +23,7 @@ import { call } from "../v1.js";
 import {
   CLEAR_ALL,
   changeButton,
+  justTold,
   openChange,
   pageHost,
   pageNow,
@@ -110,7 +111,8 @@ export function knowledgePage(root, ctx, { title, lead, above = [], name, read, 
     words: {
       changed: `${label ?? title} changed.`,
       show: `Show what changed${name === undefined ? "" : ` in ${name}`}`,
-      updated: `${label ?? title} updated.`,
+      // The change a person just made is said by its dialog, and not talked over.
+      updated: () => (justTold() ? null : `${label ?? title} updated.`),
     },
     read: reader(read),
     draw: (host, answer, live) => {

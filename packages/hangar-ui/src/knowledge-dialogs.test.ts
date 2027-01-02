@@ -136,6 +136,10 @@ describe("a correction", () => {
   const start = (text: string | undefined = "Refunds over $500 need a second approval, always.") =>
     open("correct", fact(), { detail: { item: fact(), text } }, "crewhaus memory correct mem_1");
   const SAVE = "Save the correction";
+  const fill = (why = "Policy") => {
+    type(fields("textarea")[0], "Two hundred dollars, always.");
+    type(fields("input")[0], why);
+  };
 
   test("starts from the whole fact and never from its cut title, and shows its command", async () => {
     await start();
@@ -153,6 +157,10 @@ describe("a correction", () => {
 
   test("what is missing is asked for where it is missing, and nothing is sent", async () => {
     await start();
+    await press(SAVE);
+    expect(status()).toContain("This is what the fact says already.");
+    expect(fakeDocument.activeElement).toBe(fields("textarea")[0] as FakeNode);
+    type(fields("textarea")[0], "Two days.");
     await press(SAVE);
     expect(status()).toBe("Say why. It is kept with the history.");
     expect(fakeDocument.activeElement).toBe(fields("input")[0] as FakeNode);
@@ -191,7 +199,7 @@ describe("a correction", () => {
   test("a receipt that failed over HTTP 200 is a failure in words", async () => {
     await start();
     home.answers["knowledge.facts.correct"] = () => changed({}, { state: "failed" });
-    type(fields("input")[0], "Policy");
+    fill();
     await press(SAVE);
     expect(status()).toBe("It was not saved.");
     expect(dialog()).toBeDefined();
@@ -201,7 +209,7 @@ describe("a correction", () => {
   test("a change nobody saw land is not called saved, and can be asked about again", async () => {
     await start();
     home.answers["knowledge.facts.correct"] = () => changed({}, { state: "unknown" });
-    type(fields("input")[0], "Policy");
+    fill();
     await press(SAVE);
     expect(status()).toBe(dialogs.UNSEEN);
     await press(SAVE);
@@ -217,7 +225,7 @@ describe("a correction", () => {
     const next = "facts~bot~-~mem_fedcba9876543210";
     home.answers["knowledge.facts.correct"] = () =>
       refused(409, "not_live", "This fact was already replaced.", { supersededBy: next });
-    type(fields("input")[0], "Policy");
+    fill();
     await press(SAVE);
     expect(status()).toContain("This fact was already replaced.");
     const link = all("a").find((n) => n.textContent === "Open the one that replaced it");
@@ -228,7 +236,7 @@ describe("a correction", () => {
     await start();
     home.answers["knowledge.facts.correct"] = () =>
       changed({}, { effects: [{ kind: "index", status: "unknown" }] });
-    type(fields("input")[0], "Policy");
+    fill();
     await press(SAVE);
     await heard("Correction saved. Search shows it soon.");
   });
@@ -240,7 +248,7 @@ describe("a correction", () => {
       new Promise((done) => {
         go = done as never;
       });
-    type(fields("input")[0], "Policy");
+    fill();
     await press(SAVE);
     await press("Cancel");
     expect(dialog()).toBeDefined();
@@ -287,6 +295,65 @@ describe("an article's text", () => {
     type(fields("textarea")[0], "New");
     await press("Save");
     expect(Object.keys(revised()[0] as object).sort()).toEqual(["body", "expectVersion"]);
+  });
+
+  test("nothing is sent while nothing was changed; a changed title goes with the text as it is", async () => {
+    home.answers["knowledge.items.get"] = () => at(4, BODY);
+    home.answers["knowledge.wiki.revise"] = () => changed();
+    await open("revise", article());
+    await press("Save");
+    expect(status()).toBe("Nothing was changed yet.");
+    expect(revised()).toEqual([]);
+    type(fields("input")[0], "Billing");
+    await press("Save");
+    expect(revised()).toEqual([{ title: "Billing", body: BODY, expectVersion: 4 }]);
+  });
+
+  test("a title nobody changed follows the newer version, and is not sent", async () => {
+    let now = at(4, BODY);
+    home.answers["knowledge.items.get"] = () => now;
+    home.answers["knowledge.wiki.revise"] = (call: HomeCall) =>
+      (call.body as { expectVersion: number }).expectVersion === 5
+        ? changed()
+        : refused(412, "stale_version", "It changed.");
+    await open("revise", article());
+    type(fields("textarea")[0], "Mine");
+    now = at(5, "Theirs", "Their title");
+    await press("Save");
+    expect(fields("input")[0]?.value).toBe("Their title");
+    await press("Save mine as the next version");
+    expect(revised()[1]).toEqual({ body: "Mine", expectVersion: 5 });
+  });
+
+  test("a text nobody changed follows it too; the changed title is kept beside the new one", async () => {
+    let now = at(4, BODY);
+    home.answers["knowledge.items.get"] = () => now;
+    home.answers["knowledge.wiki.revise"] = (call: HomeCall) =>
+      (call.body as { expectVersion: number }).expectVersion === 5
+        ? changed()
+        : refused(412, "stale_version", "It changed.");
+    await open("revise", article());
+    type(fields("input")[0], "Mine");
+    now = at(5, "Theirs", "Their title");
+    await press("Save");
+    expect(fields("textarea")[0]?.value).toBe("Theirs");
+    expect(dialog()?.textContent).toContain("There now: Their title");
+    await press("Save");
+    expect(revised()[1]).toEqual({ title: "Mine", body: "Theirs", expectVersion: 5 });
+  });
+
+  test("a newer version with a hidden part can't be saved over, and what was typed stays", async () => {
+    let now = at(4, BODY);
+    home.answers["knowledge.items.get"] = () => now;
+    home.answers["knowledge.wiki.revise"] = () => refused(412, "stale_version", "It changed.");
+    await open("revise", article());
+    type(fields("textarea")[0], "Mine");
+    now = at(5, "The key is ***.");
+    await press("Save");
+    expect(dialog()?.textContent).toContain("it is read-only here");
+    expect(fields("textarea")[0]?.value).toBe("Mine");
+    expect(shownButtons().map((n) => n.textContent)).toEqual(["Close"]);
+    expect(revised()).toHaveLength(1);
   });
 
   test("with a hidden part it is read only, and says why", async () => {
@@ -470,25 +537,104 @@ describe("a record's fields", () => {
     record: { record: { title: "Acme", status: "open", updatedAt, customFields: fields } },
   });
 
-  test("only what was changed is sent, with that read's time; a hidden one is read only", async () => {
+  const sent = () => home.of("knowledge.records.revise").map((call) => call.body);
+  const AT2 = "2026-12-02T00:00:00.000Z";
+  let now: unknown;
+  const start = async (fieldsNow: Over) => {
     home.restore();
+    now = held(fieldsNow);
     home = installFakeHome(
-      { "knowledge.records.revise": () => changed() },
-      { [PATH]: held({ seats: 4, active: true, note: "***", tags: ["a"] }) },
+      {
+        "knowledge.records.revise": (call: HomeCall) =>
+          (call.body as Over)["expectUpdatedAt"] ===
+          (now as ReturnType<typeof held>).record.record.updatedAt
+            ? changed()
+            : refused(412, "stale_version", "This record changed since you opened it."),
+      },
+      {
+        get [PATH]() {
+          return now;
+        },
+      },
     );
     await open("revise-fields", record);
+  };
+  /** One field's control, by its label. */
+  const control = (name: string) => {
+    const label = under(dialog() as FakeNode).find(
+      (n) => n.tag === "label" && n.textContent === name,
+    );
+    return under(dialog() as FakeNode).find((n) => n.id === label?.attrs["for"]);
+  };
+  const GO = "Save the fields";
+
+  test("only what was changed is sent, with that read's time; a hidden one is read only", async () => {
+    await start({ seats: 4, active: true, note: "***", tags: ["a"] });
     const words = dialog()?.textContent ?? "";
-    expect(words).toContain("note: part of this is hidden here");
-    expect(words).toContain("tags: Home can't change this field.");
-    await press("Save the fields");
+    expect(words).toContain("note: ***. Part of this is hidden here");
+    expect(words).toContain("tags: Home can't change this one.");
+    expect([control("note"), control("tags")]).toEqual([undefined, undefined]);
+    await press(GO);
     expect(status()).toBe("Nothing was changed yet.");
-    const seats = fields("input").find((n) => n.value === "4");
-    type(seats, "5");
-    await press("Save the fields");
-    expect(home.of("knowledge.records.revise")[0]?.body).toEqual({
-      fields: { seats: 5 },
-      expectUpdatedAt: "2026-12-01T00:00:00.000Z",
-    });
+    type(control("seats"), "5");
+    await press(GO);
+    expect(sent()).toEqual([{ fields: { seats: 5 }, expectUpdatedAt: "2026-12-01T00:00:00.000Z" }]);
+  });
+
+  test("after the record moved, an untouched field follows it, whatever its kind, and is not sent", async () => {
+    await start({ seats: 4, active: false, plan: "basic" });
+    type(control("plan"), "pro");
+    now = held({ seats: 9, active: true, plan: "team" }, AT2);
+    await press(GO);
+    expect([control("seats")?.value, control("active")?.checked]).toEqual(["9", true]);
+    // What was typed is kept, with what is there now beside it.
+    expect(control("plan")?.value).toBe("pro");
+    expect(dialog()?.textContent).toContain("There now: team");
+    await press(GO);
+    expect(sent()[1]).toEqual({ fields: { plan: "pro" }, expectUpdatedAt: AT2 });
+  });
+
+  test("a changed checkbox is sent as it was set, and a field that is gone is not", async () => {
+    await start({ active: false, old: "x" });
+    const box = control("active") as FakeNode;
+    box.checked = true;
+    now = held({ active: false }, AT2);
+    await press(GO);
+    expect(control("old")).toBeUndefined();
+    expect(dialog()?.textContent).toContain("old: This is not there any more.");
+    await press(GO);
+    expect(sent()[1]).toEqual({ fields: { active: true }, expectUpdatedAt: AT2 });
+  });
+
+  test("a value that comes back hidden is read only from then on, also where somebody typed", async () => {
+    await start({ note: "call first", plan: "basic" });
+    type(control("note"), "call twice");
+    type(control("plan"), "pro");
+    now = held({ note: "call ***", plan: "basic" }, AT2);
+    await press(GO);
+    expect(control("note")).toBeUndefined();
+    expect(dialog()?.textContent).toContain("note: call ***. Part of this is hidden here");
+    await press(GO);
+    expect(sent()[1]).toEqual({ fields: { plan: "pro" }, expectUpdatedAt: AT2 });
+  });
+
+  test("one function says what a field may hold", () => {
+    const kindOf = (value: unknown, opts?: object) => dialogs.fieldOf(value, opts).kind ?? "none";
+    for (const [value, kind] of [
+      [true, "check"],
+      [3, "number"],
+      ["a", "line"],
+      ["a\nb", "lines"],
+      [null, "line"],
+      ["***", "none"],
+      ["«ACME_HOST»", "none"],
+      [["a"], "none"],
+      [{ a: 1 }, "none"],
+      [undefined, "none"],
+    ] as const) {
+      expect([value, kindOf(value)]).toEqual([value, kind]);
+    }
+    expect([kindOf("Long…"), kindOf("Long…", { mayBeCut: true })]).toEqual(["line", "none"]);
   });
 });
 

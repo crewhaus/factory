@@ -46,13 +46,126 @@ const NOT_SAVED = "It was not saved.";
 /** A receipt Home could not settle: the change may or may not be there. */
 export const UNSEEN = "Home could not see whether this was saved. Look again in a moment.";
 
+/** When a change a person made was last said. */
+let saidAt = Number.NEGATIVE_INFINITY;
+/** How long the words about it take to be heard. */
+const HEARD_MS = 5_000;
+/** Say how a change went. What the page under it says of its own redraw waits for that. */
+export function tellChange(words) {
+  saidAt = Date.now();
+  announce(words);
+}
+/** Whether a change was just said: a page that redraws for it has nothing to add. */
+export const justTold = () => Date.now() - saidAt < HEARD_MS;
+
 /** The page's address as it is now, for a link that opens an item over it. */
 export const pageNow = () =>
   typeof window === "undefined" ? "#/" : (window.location?.hash ?? "#/") || "#/";
 
 const textOf = (value) => (typeof value === "string" ? value : "");
-/** Text with a hidden part is a view of what is stored, and never goes back as the text. */
-const isWhole = (body) => editorGate({ existing: true, article: { body, title: "" } }).canSave;
+
+/**
+ * What a field may hold, asked when a dialog opens and again for every value a later read
+ * brings: `{kind}`, the control it gets, or `{why}`, why it has none. A value with a hidden
+ * part, or one that was cut, is a view of what is stored and never goes back as the value.
+ * `mayBeCut` is for what Home shows the beginning of.
+ */
+export function fieldOf(value, { mayBeCut = false } = {}) {
+  if (typeof value === "boolean") return { kind: "check" };
+  if (typeof value === "number") return { kind: "number" };
+  if (value !== null && typeof value !== "string") {
+    return { why: "Home can't change this one. Change it where it is kept." };
+  }
+  const text = value ?? "";
+  if (!editorGate({ existing: true, article: { body: text, title: "" } }).canSave) {
+    return { why: "Part of this is hidden here, so it can't be changed from Home." };
+  }
+  if (mayBeCut && text.endsWith("…")) {
+    return { why: "Only the beginning of this is shown here, so it can't be changed from Home." };
+  }
+  return { kind: text.includes("\n") ? "lines" : "line" };
+}
+
+/**
+ * One field of a dialog: its control, or the reason it has none. It was changed when it reads
+ * other than it did when it was opened, whatever the browser made of the value it was given.
+ * `take(value)` is for a newer version: a field nobody changed takes its value; a changed one
+ * keeps what was typed and shows the new value beside it; one that may not hold it is read only
+ * from then on, and is in no request.
+ */
+export function editable(name, given, { mayBeCut = false, control } = {}) {
+  const node = el("div", { class: "know-editable" });
+  const beside = el("p", { class: "muted", hidden: true });
+  let value = given;
+  let kind = null;
+  let input = null;
+  /** What the control reads while nobody has changed it. */
+  let opened = null;
+  const readOnly = (shown, why) => {
+    input = null;
+    fill(node, [
+      el("p", {}, [
+        el("strong", { text: name }),
+        shown === "" ? ": " : `: ${shown}. `,
+        el("span", { class: "muted", text: why }),
+      ]),
+    ]);
+  };
+  const put = (into, next) => {
+    if (kind === "check") into.checked = next === true;
+    else into.value = String(next ?? "");
+    return into;
+  };
+  const read = (from) => {
+    if (kind === "check") return from.checked;
+    if (kind === "number") return from.value.trim() === "" ? null : Number(from.value);
+    return from.value === "" && value === null ? null : from.value;
+  };
+  const draw = () => {
+    const may = fieldOf(value, { mayBeCut });
+    if (may.why !== undefined) {
+      readOnly(typeof value === "string" ? value : "", may.why);
+      return;
+    }
+    kind = may.kind;
+    input = put(control ?? controlOf(kind), value);
+    opened = read(input);
+    fill(node, [labelled(name, input), beside]);
+  };
+  draw();
+  const field = {
+    node,
+    get input() {
+      return input;
+    },
+    /** What it reads now, or the stored value where it can't be changed. */
+    read: () => (input === null ? value : read(input)),
+    changed: () => input !== null && read(input) !== opened,
+    /** Put back what is stored: what was typed goes. */
+    reset() {
+      draw();
+      beside.hidden = true;
+    },
+    take(next) {
+      const before = value;
+      const typed = field.changed();
+      if (next === undefined && !typed) {
+        readOnly("", "This is not there any more.");
+        return;
+      }
+      value = next ?? null;
+      if (!typed || fieldOf(value, { mayBeCut }).why !== undefined) {
+        draw();
+        beside.textContent = "This changed since you opened it.";
+      } else {
+        opened = typeof value === "string" ? read(put(controlOf(kind), value)) : value;
+        beside.textContent = `There now: ${value === null || value === "" ? "nothing" : String(value)}`;
+      }
+      beside.hidden = value === before;
+    },
+  };
+  return field;
+}
 
 let fields = 0;
 /** A control with its label, and what to know about it under it. */
@@ -87,6 +200,13 @@ const choice = (options, value) => {
   node.value = String(value ?? options[0]?.[0] ?? "");
   return node;
 };
+/** The control for one kind of value. */
+function controlOf(kind) {
+  if (kind === "check") return el("input", { type: "checkbox" });
+  if (kind === "number") return el("input", { class: "input", type: "number", step: "any" });
+  return kind === "lines" ? area(4) : line();
+}
+const NOTHING_CHANGED = "Nothing was changed yet.";
 const button = (text, onClick, tone = "") =>
   el("button", { class: `btn${tone === "" ? "" : ` ${tone}`}`, type: "button", text, onClick });
 
@@ -202,7 +322,7 @@ export function changeDialog(opts) {
       const words = [done, searchNote(receipt)].filter((part) => part !== null).join(" ");
       if (!closed && made?.(answer, d, words) === true) return;
       outcome = { ...outcome, words };
-      if (closed) announce(words);
+      if (closed) tellChange(words);
       else d.close();
     },
     /** What a refusal says, and the way on from it. */
@@ -241,7 +361,7 @@ export function changeDialog(opts) {
       const { words, ...rest } = outcome;
       // The page draws first, so what is said is the last thing said.
       void Promise.resolve(host?.ended?.(rest)).then(() => {
-        if (words !== undefined) announce(words);
+        if (words !== undefined) tellChange(words);
       });
     },
   });
@@ -293,7 +413,7 @@ const SAY_WHY = "Say why. It is kept with the history.";
 
 function correct(at) {
   const said = textOf(at.detail?.text);
-  const whole = said !== "" && isWhole(said);
+  const whole = said !== "" && fieldOf(said).why === undefined;
   const text = area(5, whole ? said : "");
   text.setAttribute("aria-required", "true");
   const why = reasonField("correct", { required: true });
@@ -312,6 +432,9 @@ function correct(at) {
     request: () => {
       const values = { text: text.value.trim(), reason: why.node.value.trim() };
       if (values.text === "") return { problem: "Say what is true now.", at: text };
+      if (values.text === said.trim()) {
+        return { problem: "This is what the fact says already. Say what is true now.", at: text };
+      }
       if (values.reason === "") return { problem: SAY_WHY, at: why.node };
       return requestOf("correct", at.item, values, at.harness);
     },
@@ -391,117 +514,116 @@ const paramsOf = ({ item, harness }) => ({ h: harness, item: item.id });
 // An article's text
 // ---------------------------------------------------------------------------
 
-/** A title Home cut: it is shown, and never sent back as the title. */
-const isCut = (title) => title.endsWith("…");
+/** Why an article's text can't be edited here, or null when it can. */
+const noEdit = (read) => {
+  const gate = editorGate({
+    existing: true,
+    article: { title: "", body: read.ok ? read.body?.body : undefined },
+  });
+  return gate.canSave ? null : read.ok ? gate.why : (read.error?.message ?? gate.why);
+};
 
 /**
  * Edit one article. Its text, title and version come from one read, never from the row it was
  * opened from. A draft is kept with the version it was typed against, so when the article has
- * moved since, both texts are shown, and saving is a choice made in front of them.
+ * moved since, both texts are shown, and saving is a choice made in front of them. The title is
+ * sent only when the person changed it; the text always is, since a version is its text.
  */
 async function edit(at) {
   const { item, harness } = at;
-  const read = await call("knowledge.items.get", { params: paramsOf(at) });
-  const found = read.ok ? read.body : null;
-  const title = textOf(found?.item?.title);
-  const gate = editorGate({ existing: true, article: { title, body: found?.body } });
-  if (found === null || !gate.canSave) {
-    cannot("revise", at, read.ok ? gate.why : (read.error?.message ?? gate.why));
+  const readNow = () => call("knowledge.items.get", { params: paramsOf(at) });
+  const found = await readNow();
+  const why = noEdit(found);
+  if (why !== null) {
+    cannot("revise", at, why);
     return;
   }
-  /** What the reader has in front of them: the version, and its text. */
-  let seen = { version: found.item.version, body: found.body };
-  const name = line(title);
-  const body = area(14, seen.body);
-  body.setAttribute("spellcheck", "true");
+  /** The version the reader has in front of them. */
+  let version = found.body.item.version;
+  const text = area(14);
+  text.setAttribute("spellcheck", "true");
+  const title = editable("Title", textOf(found.body.item.title), { mayBeCut: true });
+  const body = editable("Text", found.body.body, { control: text });
   const key = draftKey(`${harness}/knowledge`, item.id);
-  const draft = bindDraft(body, key, { base: () => seen.version });
-  const theirs = el("div", {});
-  const note = el("p", { class: "muted" });
-  const heading = (version) => `Version ${version}, which is there now`;
-  const save = () => d.send();
+  const draft = bindDraft(text, key, { base: () => version });
 
   const editing = (words = "") => {
-    note.textContent = words;
-    clear(theirs);
-    d.stage(
-      [
-        isCut(title)
-          ? el("p", {}, ["Title: ", el("strong", { text: title })])
-          : labelled("Title", name),
-        note,
-        labelled("Text", body),
-      ],
-      [d.go],
-      { focus: body },
-    );
+    d.stage([title.node, el("p", { class: "muted", text: words }), body.node], [d.go], {
+      focus: text,
+    });
   };
   /** Both texts, each under its name. What is sent from here replaces the one shown. */
-  const conflict = (words) => {
-    fill(theirs, [
-      el("h3", { text: heading(seen.version) }),
-      el("pre", {
-        class: "know-text",
-        tabindex: "0",
-        role: "region",
-        "aria-label": heading(seen.version),
-        text: seen.body,
-      }),
-    ]);
+  const conflict = (words, theirs) => {
+    const named = `Version ${version}, which is there now`;
     d.stage(
       [
         el("p", { text: words }),
-        theirs,
+        el("h3", { text: named }),
+        el("pre", {
+          class: "know-text",
+          tabindex: "0",
+          role: "region",
+          "aria-label": named,
+          text: theirs,
+        }),
         el("h3", { text: "What you wrote" }),
-        labelled("Text", body),
+        title.node,
+        body.node,
       ],
       [
-        button("Save mine as the next version", () => void save(), "btn-primary"),
+        button("Save mine as the next version", () => void d.send(), "btn-primary"),
         button("Use the version that is there", () => {
-          body.value = seen.body;
+          title.reset();
+          body.reset();
           draft.clear();
           editing("This is the version that is there now.");
         }),
       ],
-      { focus: body },
+      { focus: text },
     );
   };
-  const readAgain = async () => {
-    const now = await call("knowledge.items.get", { params: paramsOf(at) });
-    const next = now.ok ? now.body : null;
-    if (
-      next === null ||
-      !editorGate({ existing: true, article: { title, body: next.body } }).canSave
-    )
-      return false;
-    seen = { version: next.item.version, body: next.body };
-    return true;
+  /** The article moved: what nobody changed is the new version's, and the rest is a choice. */
+  const moved = async (words) => {
+    const next = await readNow();
+    if (!next.ok) {
+      d.say("This article changed, and Home could not read it again. Try once more.", text);
+      return;
+    }
+    const no = noEdit(next);
+    if (no !== null) {
+      // What was typed stays in front of the reader, and there is nothing to send it with.
+      d.stage([el("p", { text: words }), el("p", { text: no }), body.node], [], {
+        closing: "Close",
+      });
+      return;
+    }
+    version = next.body.item.version;
+    title.take(textOf(next.body.item.title));
+    body.take(next.body.body);
+    if (body.changed()) conflict(words, next.body.body);
+    else editing(`${words} What you see is the newer one, with what you changed.`);
   };
 
   const d = offered("revise", at, {
     request: () => {
-      if (body.value.trim() === "") return { problem: "An article needs a text.", at: body };
-      const named = name.value.trim();
-      const retitled = !isCut(title) && named !== title;
-      if (retitled && named === "") return { problem: "An article needs a title.", at: name };
-      return requestOf(
-        "revise",
-        item,
-        { body: body.value, version: seen.version, ...(retitled ? { title: named } : {}) },
-        harness,
-      );
+      if (!body.changed() && !title.changed()) return { problem: NOTHING_CHANGED, at: text };
+      if (body.read().trim() === "") return { problem: "An article needs a text.", at: text };
+      const named = title.changed() ? title.read().trim() : undefined;
+      if (named === "") return { problem: "An article needs a title.", at: title.input };
+      const values = {
+        body: body.read(),
+        version,
+        ...(named === undefined ? {} : { title: named }),
+      };
+      return requestOf("revise", item, values, harness);
     },
     refused: (answer, here) => {
       if (answer.status === 400) {
-        here.say(whyNotMade(answer) ?? NOT_SAVED, body);
+        here.say(whyNotMade(answer) ?? NOT_SAVED, text);
         return true;
       }
       if (answer.status !== 412) return false;
-      void readAgain().then((ok) => {
-        if (ok) conflict(whyNotMade(answer) ?? "This article changed since you opened it.");
-        else
-          here.say("This article changed, and Home could not read it again. Try once more.", body);
-      });
+      void moved(whyNotMade(answer) ?? "This article changed since you opened it.");
       return true;
     },
     made: () => {
@@ -509,14 +631,18 @@ async function edit(at) {
       return false;
     },
   });
-  if (draft.kept === null) {
+  if (draft.kept === null || draft.kept.body === text.value) {
     editing();
-  } else {
-    body.value = draft.kept.body;
-    if (draft.kept.base === seen.version)
-      editing("What you typed before is back. It isn't saved yet.");
-    else conflict("This article changed since you wrote this. Nothing of yours is lost.");
+    return;
   }
+  const { kept } = draft;
+  text.value = kept.body;
+  if (kept.base === version) editing("What you typed before is back. It isn't saved yet.");
+  else
+    conflict(
+      "This article changed since you wrote this. Nothing of yours is lost.",
+      found.body.body,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -608,25 +734,6 @@ function trash(at) {
   });
 }
 
-/** A value Home can send back as it was typed: a word, a number, yes or no. */
-function fieldInput(value) {
-  if (typeof value === "boolean") {
-    const node = el("input", { type: "checkbox", checked: value || null });
-    node.checked = value;
-    return { node, read: () => node.checked };
-  }
-  if (typeof value === "number") {
-    const node = el("input", { class: "input", type: "number", step: "any" });
-    node.value = String(value);
-    return { node, read: () => (node.value.trim() === "" ? null : Number(node.value)) };
-  }
-  if (value !== null && typeof value !== "string") return null;
-  const given = value ?? "";
-  if (!isWhole(given)) return null;
-  const node = line(given);
-  return { node, read: () => (node.value === "" && value === null ? null : node.value) };
-}
-
 /** A record as the harness's own key reads it: its title, its status and its other fields. */
 async function recordNow({ item, harness }) {
   const answer = await api.thredzRecord({ id: harness, recordId: item.ref?.localId ?? "" }).then(
@@ -654,55 +761,40 @@ async function recordNow({ item, harness }) {
 
 async function editFields(at) {
   const { item, harness } = at;
-  let now = await recordNow(at);
-  if (now.why !== undefined) {
-    cannot("revise-fields", at, now.why);
+  const first = await recordNow(at);
+  if (first.why !== undefined) {
+    cannot("revise-fields", at, first.why);
     return;
   }
-  const rows = now.fields.map(([name, value]) => {
-    const input = fieldInput(value);
-    const moved = el("p", { class: "muted", hidden: true });
-    if (input === null) {
-      return {
-        name,
-        node: el("p", {}, [
-          el("strong", { text: name }),
-          typeof value === "object"
-            ? ": Home can't change this field. Change it in Thredz."
-            : ": part of this is hidden here, so it can't be changed from Home.",
-        ]),
-      };
-    }
-    return { name, value, input, moved, node: el("div", {}, [labelled(name, input.node), moved]) };
-  });
+  let { updatedAt } = first;
+  const rows = new Map(first.fields.map(([name, value]) => [name, editable(name, value)]));
+  const list = el("div", {});
+  const draw = () =>
+    fill(
+      list,
+      [...rows.values()].map((row) => row.node),
+    );
+  draw();
   offered("revise-fields", at, {
-    body: rows.map((row) => row.node),
-    focus: rows.find((row) => row.input !== undefined)?.input.node,
+    body: [list],
+    focus: [...rows.values()].find((row) => row.input !== null)?.input,
     request: () => {
-      const changed = rows
-        .filter((row) => row.input !== undefined && row.input.read() !== row.value)
-        .map((row) => [row.name, row.input.read()]);
-      if (changed.length === 0) return { problem: "Nothing was changed yet." };
-      const values = { fields: Object.fromEntries(changed), updatedAt: now.updatedAt };
-      return requestOf("revise-fields", item, values, harness);
+      const changed = [...rows].filter(([, row]) => row.changed());
+      if (changed.length === 0) return { problem: NOTHING_CHANGED };
+      const fields = Object.fromEntries(changed.map(([name, row]) => [name, row.read()]));
+      return requestOf("revise-fields", item, { fields, updatedAt }, harness);
     },
     refused: (answer, d) => {
       if (answer.status !== 412) return false;
       void recordNow(at).then((next) => {
         if (next.why !== undefined) return d.say(next.why);
-        now = next;
+        ({ updatedAt } = next);
         const values = new Map(next.fields);
-        for (const row of rows) {
-          if (row.input === undefined) continue;
-          const held = values.get(row.name);
-          row.moved.hidden = held === row.value;
-          row.moved.textContent = row.moved.hidden ? "" : `In Thredz now: ${String(held ?? "")}`;
-          // What nobody touched here follows Thredz; what was typed stays to be saved over it.
-          if (!row.moved.hidden && row.input.read() === row.value && typeof held !== "boolean") {
-            row.input.node.value = String(held ?? "");
-          }
-          row.value = held;
+        for (const [name, row] of rows) row.take(values.get(name));
+        for (const [name, value] of values) {
+          if (!rows.has(name)) rows.set(name, editable(name, value));
         }
+        draw();
         return d.say(
           "This record changed since you opened it. Look at the fields again, then save.",
         );

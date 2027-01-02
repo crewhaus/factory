@@ -10,6 +10,9 @@
  * {@link DRAFT_CAP_BYTES} is refused rather than truncated, and every storage
  * call is wrapped: a private window or a full quota loses the draft, never
  * the page.
+ *
+ * A draft belongs to who typed it. When the tab learns that somebody else is
+ * signed in, or that nobody is, every draft in it goes ({@link keepDraftsFor}).
  */
 
 /** Every draft key starts with this. */
@@ -163,6 +166,28 @@ export function bindDraft(field, key, opts = {}) {
     stash(key, versioned ? encodeVersioned(opts.base(), field.value) : field.value, { field });
   });
   return { clear: () => clearDraft(key), kept };
+}
+
+/** Who the drafts of this tab were typed by. Not a draft itself. */
+const DRAFTS_OF = "hangar.drafts-of";
+
+/**
+ * Keep this tab's drafts for `person`, whoever is signed in now, by their id; `null` is nobody.
+ * What anyone else typed goes, and so does what nobody can say who typed: a field still on
+ * screen is kept again at its next key.
+ */
+export function keepDraftsFor(person, opts = {}) {
+  const storage = storageOf(opts);
+  if (storage === null) return;
+  try {
+    if (person !== null && storage.getItem(DRAFTS_OF) === person) return;
+    const names = Array.from({ length: storage.length }, (_, i) => storage.key(i));
+    for (const name of names) if (name?.startsWith(DRAFT_PREFIX)) storage.removeItem(name);
+    if (person === null) storage.removeItem(DRAFTS_OF);
+    else storage.setItem(DRAFTS_OF, person);
+  } catch {
+    // no storage to read, so nothing of anyone's is in it
+  }
 }
 
 /**
