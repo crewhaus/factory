@@ -586,6 +586,9 @@ describe("which runs used an item", () => {
         { runs: 2, lastUsedAt: at(3), recorded: true },
       ]);
       expect((await home.call("GET", `${base}/items?used=least`)).status).toBe(400);
+      // The article is new, so the list of what nothing used lately holds none: the word hid it.
+      const idle = await listed("?used=idle");
+      expect(idle.body).toMatchObject({ items: [], total: 0, empty: { reason: "filtered" } });
       // Nothing recorded is its own answer, not a filter that hides everything.
       const none = await get("knowledge.items.list", `${K}/items?used=most`);
       expect(none.body).toMatchObject({

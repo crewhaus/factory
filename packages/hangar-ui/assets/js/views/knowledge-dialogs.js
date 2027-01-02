@@ -268,6 +268,11 @@ export function changeDialog(opts) {
       status.textContent = "";
       (focus ?? buttons[0] ?? row.children[0]).focus();
     },
+    /** How it went, when there is more to do or to read than one line: said, and it stays. */
+    result(words, parts, buttons, closing) {
+      d.stage([el("p", { text: words }), ...parts], buttons, { closing });
+      tellChange(words);
+    },
     /** Something changed, or may have: the page under the dialog is read again. */
     changed(more = {}) {
       outcome = { ...outcome, made: true, ...more };
@@ -711,7 +716,7 @@ function withUndo(d, { words, label, done, request }) {
     d.changed({ words: done, item: undefined });
     d.close();
   });
-  d.stage([el("p", { text: words, role: "status" })], [back], { closing: "Done" });
+  d.result(words, [], [back], "Done");
 }
 
 function trash(at) {
@@ -1045,14 +1050,12 @@ function erase(at) {
       const left = notErased(answer.body?.receipt);
       if (answer.ok === true) {
         // It ran, and some of it is still there. What is left is named, and it is not "deleted".
-        here.changed({ item: null });
-        here.stage(
-          [
-            el("p", { role: "status", text: "Not everything was deleted." }),
-            ...list("Still there", left.length === 0 ? ["Home could not say what."] : left),
-          ],
+        here.changed();
+        here.result(
+          "Not everything was deleted.",
+          list("Still there", left.length === 0 ? ["Home could not say what."] : left),
           [],
-          { closing: "Close" },
+          "Close",
         );
         return true;
       }
@@ -1065,15 +1068,7 @@ function erase(at) {
     made: (_answer, here, words) => {
       const { will, cannot } = model();
       here.changed({ item: null });
-      here.stage(
-        [
-          el("p", { role: "status", text: words }),
-          ...list("Deleted", will),
-          ...list("Still there", cannot),
-        ],
-        [],
-        { closing: "Close" },
-      );
+      here.result(words, [...list("Deleted", will), ...list("Still there", cannot)], [], "Close");
       return true;
     },
   });

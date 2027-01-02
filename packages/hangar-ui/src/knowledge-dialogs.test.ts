@@ -507,6 +507,7 @@ describe("sending an article to Thredz", () => {
     await open("trash", hosted());
     await press("Move it to the trash");
     expect(dialog()?.textContent).toContain("Thredz keeps it for 30 days.");
+    await heard("Moved to Thredz's trash.");
     await press("Put it back");
     expect(home.of("knowledge.thredz.untrash")[0]?.params).toEqual({
       h: HRN,
@@ -797,6 +798,7 @@ describe("deleting personal data", () => {
       confirmName: "bot",
     });
     expect(dialog()?.textContent).toContain("Still there");
+    await heard("Deleted.");
     await press("Close");
     expect(ended).toEqual([{ made: true, item: null }]);
   });
@@ -818,6 +820,10 @@ describe("deleting personal data", () => {
     expect(dialog()?.textContent).toContain("Not everything was deleted.");
     expect(dialog()?.textContent).toContain("Not deleted: trash snapshots. Could not be read.");
     expect(dialog()?.textContent).not.toContain("Deleted.");
+    await heard("Not everything was deleted.");
+    await press("Close");
+    // It may still be there, so the page shows it as it is now.
+    expect(ended).toEqual([{ made: true }]);
   });
 
   test("a copy in a harness this person does not manage is Home's sentence, and no button", async () => {

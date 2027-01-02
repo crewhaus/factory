@@ -234,6 +234,18 @@ test("a use since the last page is another list: a place in the first is none in
   expect(after.epoch).not.toBe(before.epoch);
 });
 
+test("idle puts the longest unused first, whatever their ids", async () => {
+  dir = tempDir();
+  const wanted: string[] = [];
+  for (const days of [80, 70, 60, 50, 40]) {
+    const { id: fact } = await factsOn(dir, 90).remember(`Last used ${days} days ago`);
+    await use(dir, "run_a", { store: "fact", localId: fact }, days);
+    wanted.push(id(fact));
+  }
+  const unused = (await factsOn(dir, 90).remember("Never used")).id;
+  expect(await idsOf("idle")).toEqual([id(unused), ...wanted]);
+});
+
 test("without a usage log nothing is listed, and the read says why", async () => {
   dir = tempDir();
   await factsOn(dir, 90).remember("Refunds take five days");
