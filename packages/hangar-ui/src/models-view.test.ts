@@ -111,6 +111,22 @@ describe("roleSpendRows / profileSpendRows", () => {
     expect(profiles[1]?.share).toBeCloseTo(0.25, 10);
   });
 
+  test("a row carries unpricedCalls only when some of its calls had no price", () => {
+    const rows = [
+      { role: "judge", profile: "strong", calls: 2, usdMicros: 750, unpricedCalls: 1 },
+      { role: "draft", profile: "fast", calls: 4, usdMicros: 250, unpricedCalls: 0 },
+      { role: "primary", profile: "(none)", calls: 1, usdMicros: 0 },
+    ];
+    const spend = { totalUsdMicros: 1000, byRole: rows, byProfile: rows };
+    for (const shaped of [roleSpendRows({ spend }), profileSpendRows({ spend })]) {
+      expect(
+        (shaped as Array<Record<string, unknown>>).map((r) =>
+          "unpricedCalls" in r ? r["unpricedCalls"] : "absent",
+        ),
+      ).toEqual([1, "absent", "absent"]);
+    }
+  });
+
   test("a missing spend block is an empty table, not a crash", () => {
     expect(roleSpendRows({})).toEqual([]);
     expect(profileSpendRows(null)).toEqual([]);

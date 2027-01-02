@@ -22,6 +22,9 @@ export class FakeNode {
   hidden = false;
   disabled = false;
   open = false;
+  scrollTop = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
   /** Where the caret is in a field, as a browser keeps it. */
   selectionStart: number | null = null;
   selectionEnd: number | null = null;
@@ -107,9 +110,11 @@ export class FakeNode {
   remove(): void {
     this.parentNode?.removeChild(this);
   }
-  replaceChildren(...nodes: FakeNode[]): void {
+  replaceChildren(...nodes: (FakeNode | string)[]): void {
     this.textContent = "";
-    for (const node of nodes) this.appendChild(node);
+    for (const node of nodes) {
+      this.appendChild(typeof node === "string" ? fakeDocument.createTextNode(node) : node);
+    }
   }
   replaceWith(next: FakeNode): void {
     const parent = this.parentNode as FakeNode;
@@ -124,12 +129,16 @@ export class FakeNode {
   }
   /**
    * The first field under it, which is all a dialog looks for; or the first node a selector
-   * names by its tag alone or by one `data-` value.
+   * names by its tag alone, by one `.class` or by one `data-` value.
    */
   querySelector(selector = "input"): FakeNode | null {
     const named = /^\[data-([a-z]+)="(.*)"\]$/.exec(selector);
     if (named !== null) {
       return under(this).find((n) => n.dataset[named[1] as string] === named[2]) ?? null;
+    }
+    const name = /^\.([\w-]+)$/.exec(selector)?.[1];
+    if (name !== undefined) {
+      return under(this).find((n) => n.className.split(" ").includes(name)) ?? null;
     }
     if (/^(?:a|button|h[1-6]|tbody|form)$/.test(selector)) {
       return under(this).find((n) => n.tag === selector) ?? null;
@@ -169,6 +178,7 @@ export const fakeDocument = {
   activeElement: fakeBody as FakeNode,
   body: fakeBody,
   createElement: (tag: string) => new FakeNode(tag),
+  createElementNS: (_ns: string, tag: string) => new FakeNode(tag),
   createTextNode: (value: string) => {
     const node = new FakeNode("#text");
     node.ownText = value;

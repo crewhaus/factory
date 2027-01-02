@@ -1,6 +1,7 @@
 /**
  * Runs › Stopped short: an interrupted or failed run offers Retry with its CLI twin, a run
- * Home retried on its own says so, a queued run past its limit offers Start again, a run
+ * Home retried on its own says so, that retry offers Retry itself when it stopped short too,
+ * a queued run past its limit offers Start again, a run
  * already started again offers nothing more, and the list is built by `createElement` only.
  * Rendered, a button sends one request however often it is pressed, and what happened is
  * said where the console says things, with focus on the list's heading after it redraws.
@@ -119,6 +120,67 @@ describe("the recovery list's rows", () => {
         HRN,
       ),
     ).toEqual([]);
+  });
+
+  /** Home's own attempt at run 1. */
+  const auto = (state: string) => ({
+    id: RUN(2),
+    state,
+    trigger: { kind: "retry" },
+    attemptOf: RUN(1),
+  });
+  const original = { id: RUN(1), state: "interrupted", trigger: { kind: "api" } };
+  const retryRow = (kind: string) => ({
+    runId: RUN(2),
+    kind,
+    words: "Started automatically after an earlier run was interrupted, and it stopped short too.",
+    action: "retry",
+    target: RUN(2),
+    twin: `crewhaus runs retry ${RUN(2)} --harness ${HRN}`,
+  });
+  const actions = (runs: unknown[]) =>
+    recoveryItems(runs, HRN).map((i: { runId: string; action: string; target: string }) => [
+      i.runId,
+      i.action,
+      i.target,
+    ]);
+
+  test("an automatic retry that stopped short offers Retry itself, in one row for both runs", () => {
+    for (const state of ["failed", "interrupted"]) {
+      expect(recoveryItems([auto(state), original], HRN)).toEqual([retryRow(state)]);
+      // The run it retried is on an older page.
+      expect(recoveryItems([auto(state)], HRN)).toEqual([retryRow(state)]);
+    }
+    expect(recoveryRequest(recoveryItems([auto("failed"), original], HRN)[0], HRN)).toEqual({
+      id: "runs.retry",
+      opts: { params: { run: RUN(2) }, query: { harness: HRN } },
+    });
+  });
+
+  test("a stopped automatic retry adds no row once the work was started again, from either run", () => {
+    for (const state of ["failed", "interrupted"]) {
+      for (const now of ["queued", "running", "succeeded"]) {
+        // Somebody retried the attempt.
+        const again = { id: RUN(3), state: now, trigger: { kind: "api" }, attemptOf: RUN(2) };
+        expect(actions([again, auto(state), original])).toEqual([]);
+        expect(actions([again, auto(state)])).toEqual([]);
+        // Somebody started the first run again, after the attempt or before it.
+        const beside = { ...again, attemptOf: RUN(1) };
+        expect(actions([beside, auto(state), original])).toEqual([]);
+        expect(actions([auto(state), beside, original])).toEqual([]);
+        expect(actions([beside, auto(state)])).toEqual([]);
+      }
+      // That run has its own row when it stops short: one, for the run that stopped last.
+      const third = { id: RUN(3), state: "failed", trigger: { kind: "api" }, attemptOf: RUN(2) };
+      expect(actions([third, auto(state), original])).toEqual([[RUN(3), "retry", RUN(3)]]);
+    }
+  });
+
+  test("an automatic retry that has not stopped short is opened, and offered no Retry", () => {
+    for (const state of ["queued", "running", "succeeded", "cancelled"]) {
+      expect(actions([auto(state), original])).toEqual([[RUN(1), "inspect", RUN(2)]]);
+      expect(actions([auto(state)])).toEqual([[RUN(2), "inspect", RUN(2)]]);
+    }
   });
 
   test("each button sends the request its twin runs", () => {
@@ -295,8 +357,11 @@ describe("the recovery list, rendered", () => {
   };
 
   /** Mount the list over these runs; `retried` is what the list reads after a retry. */
-  async function mount(onRetry: (key: string | null) => Promise<Response>) {
-    let runs: unknown[] = [{ id: RUN(1), state: "interrupted", trigger: { kind: "api" } }];
+  async function mount(
+    onRetry: (key: string | null) => Promise<Response>,
+    first: unknown[] = [{ id: RUN(1), state: "interrupted", trigger: { kind: "api" } }],
+  ) {
+    let runs = first;
     const sent: Array<string | null> = [];
     answers = async (url, init) => {
       if (url === "/api/v1") return Response.json(TABLE);
@@ -328,6 +393,22 @@ describe("the recovery list, rendered", () => {
       root.find((n) => n.tag === "button" && n.textContent === "Retry") as FakeNode;
     return { root, button, sent, reloads: () => reloads };
   }
+
+  test("an automatic retry that failed is drawn once, with its state in words and a button that names it", async () => {
+    const page = await mount(
+      async () => Response.json({}),
+      [
+        { id: RUN(2), state: "failed", trigger: { kind: "retry" }, attemptOf: RUN(1) },
+        { id: RUN(1), state: "interrupted", trigger: { kind: "api" } },
+      ],
+    );
+    expect(page.button().getAttribute("aria-label")).toBe(`Retry: run ${RUN(2)}`);
+    const rows = page.root.find((n) => n.tag === "ul")?.children ?? [];
+    expect(rows).toHaveLength(1);
+    const what = rows[0]?.find((n) => n.className === "recovery-what")?.textContent;
+    expect(what).toBe(`failed ${RUN(2)} ${RECOVERY_COPY.retryStopped}`);
+    expect(rows[0]?.textContent).toContain(`crewhaus runs retry ${RUN(2)} --harness ${HRN}`);
+  });
 
   test("two presses while the first is in flight send one request", async () => {
     let release: (res: Response) => void = () => undefined;

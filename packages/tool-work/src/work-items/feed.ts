@@ -291,6 +291,7 @@ const STATUS_WORDS: Readonly<Record<MissedTickRow["label"], string>> = {
   "not-running": "Didn't run",
   asleep: "Didn't run",
   paused: "Didn't run",
+  busy: "Didn't run",
   late: "Ran late",
   "caught-up": "Caught up",
 };

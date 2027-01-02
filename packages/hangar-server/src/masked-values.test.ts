@@ -14,17 +14,20 @@ import { commandsLedgerOf } from "@crewhaus/control-service";
 import { applyGradersEdits } from "@crewhaus/eval-grader";
 import { createEnvScrubber } from "@crewhaus/harness-supervisor";
 import { gradersRevision } from "@crewhaus/quality-service";
+import { diffSpecYaml } from "@crewhaus/spec-patch";
 import { specRev } from "@crewhaus/spec-patch/commit";
 import { type V1Home, v1Home } from "./__test__/v1-home";
 import { UNBOUNDED_CHECKS, newlyMaskedSpan } from "./builders";
-import { type TextScrubber, maskSpecYaml, olderAnswer, versionedAnswer } from "./mask";
+import { type TextScrubber, homeAnswer, maskSpecYaml, servedText } from "./mask";
 import {
+  type MarkHit,
   type PlacedString,
   addedMark,
   commentsOf,
   markIn,
   marksOverHidden,
   parsedTree,
+  placeOfHit,
   shownTexts,
   walkPlaced,
 } from "./masked-values";
@@ -90,6 +93,15 @@ describe("a mark that was added to a text", () => {
     }
   });
 
+  test("a variable whose name holds a space is a mark, and a quotation with one is text", () => {
+    const scrubLine: TextScrubber = (text) => text.replaceAll("acme.internal", "«MY HOST»");
+    const shown = shownTexts(["deploy to acme.internal"], scrubLine);
+    expect(addedMark("deploy to «MY HOST» now", "deploy to acme.internal", shown)).toBe(
+      "«MY HOST»",
+    );
+    expect(addedMark("« bonjour » et «le Fram»", "bonjour", shown)).toBeUndefined();
+  });
+
   test("a mark of Home's is one also where the item holds the same word itself", () => {
     for (const stored of [
       "«ACME_HOST» is acme.internal",
@@ -100,8 +112,7 @@ describe("a mark that was added to a text", () => {
     ]) {
       const shown = shownTexts([stored], scrubHost);
       expect([stored, shown.hides, [...shown.names]]).toEqual([stored, true, ["«ACME_HOST»"]]);
-      for (const answer of [versionedAnswer, olderAnswer]) {
-        const view = String(answer(stored, scrubHost));
+      for (const view of servedText(stored, scrubHost)) {
         expect(addedMark(`${view} «ACME_HOST»`, stored, shown)).toBeDefined();
       }
     }
@@ -407,16 +418,14 @@ describe("what is refused, and what is saved", () => {
     ] as const) {
       let differ = 0;
       const tree = parsedTree(stored)?.tree;
-      for (const answer of [versionedAnswer, olderAnswer]) {
-        const asText = String(answer(maskSpecYaml(stored), known));
-        const asTree = tree === undefined ? stored : yamlOf(answer(tree, known));
-        for (const shown of [asText, asTree]) {
-          if (markIn(shown) === undefined) continue;
-          differ += 1;
-          const sent = edit(shown).replace("b: [\n", "");
-          expect([what, sent === shown]).toEqual([what, false]);
-          expect([what, refused(stored, sent, known).length > 0, sent]).toEqual([what, true, sent]);
-        }
+      const asText = String(homeAnswer(maskSpecYaml(stored), known));
+      const asTree = tree === undefined ? stored : yamlOf(homeAnswer(tree, known));
+      for (const shown of [asText, asTree]) {
+        if (markIn(shown) === undefined) continue;
+        differ += 1;
+        const sent = edit(shown).replace("b: [\n", "");
+        expect([what, sent === shown]).toEqual([what, false]);
+        expect([what, refused(stored, sent, known).length > 0, sent]).toEqual([what, true, sent]);
       }
       expect([what, differ > 0]).toEqual([what, true]);
       // The same edit made on the file itself is saved.
@@ -476,6 +485,130 @@ describe("what is refused, and what is saved", () => {
     expect(newlyMaskedSpan("", sent)).toBeNull();
   });
 
+  test("a value that stands in two places is kept in both", () => {
+    const stored = yamlOf({ a: USE, b: USE });
+    expect(refused(stored, yamlOf({ a: "Use *** very nicely", b: USE }))).toEqual(["value a"]);
+    expect(refused(stored, yamlOf({ a: USE, b: "Use *** very nicely" }))).toEqual(["value b"]);
+    // Also where the save holds it as often as the file does, in a place of its own.
+    const copied = yamlOf({ a: "Use *** very nicely", b: USE, c: USE });
+    expect(refused(stored, copied)).toEqual(["value a"]);
+    // Prose where it does not stand, and an edit beside both, are saved.
+    const more = yamlOf({ a: USE, b: USE, c: "Write ***bold*** words" });
+    expect(refused(stored, more)).toEqual([]);
+    expect(refused(more, more.replace("bold", "plain"))).toEqual([]);
+  });
+
+  test("a hidden value in a list without names may move, and the list keeps it", () => {
+    const H = USE;
+    const bold = "Write ***bold*** words";
+    const map = (text: string) => ({ text });
+    for (const [what, stored, sent] of [
+      ["an item in front, with prose", { l: [H, "p"] }, { l: [bold, H, "p"] }],
+      ["an item in front", { l: [H, "p"], k: "x" }, { l: ["n", H, "p"], k: bold }],
+      ["one taken out", { l: ["n", H, "p"], k: "x" }, { l: [H, "p"], k: bold }],
+      ["another order", { l: ["n", H, "p"], k: "x" }, { l: ["p", "n", H], k: bold }],
+      [
+        "another order of maps",
+        { l: [map("n"), map(H)], k: "x" },
+        { l: [map(H), map("n")], k: bold },
+      ],
+    ] as const) {
+      expect([what, refused(yamlOf(stored), yamlOf(sent))]).toEqual([what, []]);
+    }
+    // One the list holds less often is gone, wherever else the save puts a copy.
+    for (const [what, stored, sent, at] of [
+      ["a copy elsewhere", { l: [H, "p"], k: "x" }, { l: ["Use *** well", "p"], k: H }, "l.0"],
+      ["one of two", { l: [H, H], k: "x" }, { l: [H, "Use *** well"], k: H }, "l.1"],
+      ["in a map", { l: [map(H)], k: "x" }, { l: [map("Use *** well")], k: H }, "l.0.text"],
+      ["the list under another name", { l: [H], k: "x" }, { m: [H], k: bold }, "k"],
+    ] as const) {
+      expect([what, refused(yamlOf(stored), yamlOf(sent))]).toEqual([what, [`value ${at}`]]);
+    }
+  });
+
+  test("a variable whose name holds a space is a mark like any other", () => {
+    const known = createEnvScrubber({ "MY LINE": "AcmeSupportLine42" });
+    const stored = yamlOf({ a: "Call AcmeSupportLine42", b: "plain" });
+    const shown = String(homeAnswer(maskSpecYaml(stored), known));
+    expect(shown).toContain("«MY LINE»");
+    expect(refused(stored, shown, known)).toEqual(["value a"]);
+    expect(refused(stored, yamlOf({ a: "Dial «MY LINE» now", b: "plain" }), known)).toEqual([
+      "value a",
+    ]);
+    // Typed as prose where nothing is hidden, it is saved.
+    expect(refused("a: x\n", yamlOf({ a: "Call it «my name»" }), known)).toEqual([]);
+    // In front of a value YAML would end it at the space: it is one mark there too. (A tag with
+    // one is no YAML, so whoever parses the save refuses it.)
+    for (const [own, seen] of [
+      ["a: &AcmeSupportLine42 x\nb: y\n", "a: &«MY LINE» x\nb: y\n"],
+      ["a: [&AcmeSupportLine42 x]\nb: y\n", "a: [&«MY LINE» x]\nb: y\n"],
+    ] as const) {
+      expect(String(homeAnswer(maskSpecYaml(own), known))).toBe(seen);
+      const [hit] = marksOverHidden(own, seen, known);
+      expect([hit?.kind, hit?.mark]).toEqual(["beside", "«MY LINE»"]);
+      // An edit that keeps it, with marks of the author's own beside it, is saved.
+      expect(refused(own, own.replace("b: y", 'b: "***bold***"'), known)).toEqual([]);
+    }
+  });
+
+  test("a tag, an anchor or a directive is never saved as a mark", () => {
+    const secret = token(8);
+    for (const [what, stored, sent] of [
+      ["a tag", `a: !${secret} x\n`, "a: !*** x\n"],
+      ["an anchor", `a: &${secret} x\n`, "a: &*** x\n"],
+      [
+        "a directive",
+        `%TAG !e! tag:${secret},2000:\n---\na: x\n`,
+        "%TAG !e! tag:***,2000:\n---\na: x\n",
+      ],
+      ["a tag, where nothing was", "a: x\n", "a: !*** x\n"],
+      ["a second copy of an own one", "a: &*** x\n", "a: &*** x\nb: &*** y\n"],
+      // Too many spaces in a row: what stands beside its values is found plainly.
+      ["a tag in a text read plainly", `a: !${secret} x\n`, `a: !*** x\n#${" ".repeat(300)}.\n`],
+    ] as const) {
+      const [hit] = marksOverHidden(stored, sent);
+      expect([what, hit?.kind, hit?.mark, hit?.path]).toEqual([what, "beside", "***", []]);
+      expect(placeOfHit(hit as MarkHit)).toBe("a tag or a name in front of a value");
+    }
+    // An author's own stays, with an edit beside it, and so does the file as it is.
+    for (const own of [
+      "a: !*** x\nb: y\n",
+      "a: &*** x\nb: y\n",
+      "%TAG !e! tag:***,2000:\n---\na: x\nb: y\n",
+      `a: !${secret} x\nb: y\n`,
+    ]) {
+      expect([own, refused(own, own.replace("b: y", "b: z"))]).toEqual([own, []]);
+    }
+    // With nothing stored, only what is never typed is refused.
+    expect(marksOverHidden(undefined, "a: !*** x\n")).toEqual([]);
+    expect(marksOverHidden(undefined, "a: &«BOT_TOKEN» x\n").map((h) => h.kind)).toEqual([
+      "beside",
+    ]);
+  });
+
+  test("something hidden of which nobody can tell what it is shown as may be any mark", () => {
+    // Shown, the file is no YAML any more: no part of it can be paired with what is shown.
+    const scrub: TextScrubber = (text) => text.replaceAll("AcmeSupportLine42", '«LINE»"');
+    const stored = 'a: "Call AcmeSupportLine42"\nb: "plain"\n';
+    // Nothing of the file is gone in either.
+    expect(refused(stored, `${stored}c: "see ***"\n`, scrub)).toEqual(["value c"]);
+    expect(refused(stored, `${stored}c: "see it"\n`, scrub)).toEqual([]);
+  });
+
+  test("a hit says when the text that stood there has marks of its own beside a hidden value", () => {
+    const own = `*** and ${token(3)}`;
+    const [hit] = marksOverHidden(yamlOf({ a: own }), yamlOf({ a: "And ***" }));
+    expect(hit).toEqual({ path: ["a"], kind: "value", mark: "***", ownMarks: true });
+    const [plain] = marksOverHidden(yamlOf({ a: USE }), yamlOf({ a: "And ***" }));
+    expect(plain).toEqual({ path: ["a"], kind: "value", mark: "***" });
+    // Marks of its own and nothing hidden beside them: what is hidden stood elsewhere.
+    const [other] = marksOverHidden(
+      yamlOf({ a: "Say ***hi***", b: USE }),
+      yamlOf({ a: "And ***", b: "x" }),
+    );
+    expect(other).toEqual({ path: ["a"], kind: "value", mark: "***" });
+  });
+
   test("a mark is found however the lines of the text are laid out", () => {
     const stored = yamlOf({ criteria: [{ id: "c0", title: "Mentions AcmeSupportLine42" }] });
     const checks = [
@@ -505,6 +638,31 @@ describe("what is refused, and what is saved", () => {
   });
 });
 
+test("a credential with a character nobody sees in it is hidden whole, wherever it is cut", () => {
+  const secret = ["sk", "ant", "api03", "qwertzuiop1234567890ASDF"].join("-");
+  const pieces = secret.match(/.{6}/g) ?? [];
+  for (const unseen of ["\u200B", "\u2060\u00AD", String.fromCodePoint(0xe0041)]) {
+    for (let at = 1; at < secret.length; at += 1) {
+      const text = `Use ${secret.slice(0, at)}${unseen}${secret.slice(at)} ok`;
+      const file = `a: ${JSON.stringify(text)}\nb: y\n`;
+      for (const [what, shown] of [
+        ["the file", homeAnswer(maskSpecYaml(file))],
+        ["plain", homeAnswer(maskSpecYaml(`a: ${text}\n`))],
+        ["the tree", homeAnswer(parsedTree(file)?.tree)],
+        ["a diff", homeAnswer(diffSpecYaml("b: y\n", file))],
+      ] as const) {
+        const said = JSON.stringify(shown);
+        expect([at, what, said.includes("***"), pieces.filter((p) => said.includes(p))]).toEqual([
+          at,
+          what,
+          true,
+          [],
+        ]);
+      }
+    }
+  }
+});
+
 describe("over random files", () => {
   /** A small seeded generator (mulberry32), so a failure can be run again. */
   function random(seed: number): (below: number) => number {
@@ -530,6 +688,7 @@ describe("over random files", () => {
 
   test("a save that passes holds every hidden value the person did not take out", () => {
     const seed = Number(process.env["CREWHAUS_TEST_SEED"] ?? 20261229);
+    console.log(`masked values over random files: CREWHAUS_TEST_SEED=${seed}`);
     const pick = random(seed);
     const some = <T>(from: readonly T[]): T => from[pick(from.length)] as T;
     let serial = 0;
@@ -640,7 +799,7 @@ describe("over random files", () => {
         comments: many(pick(3), () => ""),
       };
       const stored = textOf(doc);
-      for (const answer of [undefined, versionedAnswer, olderAnswer]) {
+      for (const answer of [undefined, homeAnswer]) {
         // Either the file itself, as an editor of single settings works on it, or what Home shows.
         const shown = answer === undefined ? stored : String(answer(maskSpecYaml(stored), scrub));
         const view = answer === undefined ? structuredClone(doc) : seenIn(doc, shown);
@@ -895,6 +1054,71 @@ describe("at the doors of a running Home", () => {
       }
     }
   }, 120_000); // three harnesses, ten saves and more each
+
+  test("a value only Home's environment knows is hidden for each of the checks editors", async () => {
+    const row = (title: string) => checks([{ id: "line", title }]);
+    const h = await harness(row(`Dial ${ENV_ONLY}`));
+    await refusedAt(h, {
+      "the versioned API": () => viaV1(h, [setTitle("line", "Dial *** now")]),
+      "the older route's edits": () => older(h, { edits: [setTitle("line", "Dial *** now")] }),
+      "the older route's text": () => viaText(h, row("Dial *** now")),
+    });
+  }, 30_000);
+
+  test("a refusal says where typing the value in full does not help", async () => {
+    const h = await harness(checks([{ id: "both", title: `*** and ${token(3)}` }]));
+    const words =
+      "This text has marks of its own beside a hidden value: change it in eval/graders.yaml itself.";
+    const edits = [setTitle("both", "And ***")];
+    expect(JSON.stringify((await viaV1(h, edits)).body)).toContain(words);
+    expect(JSON.stringify((await older(h, { edits })).body)).toContain(words);
+    const spec = await specHarness(SPEC(`*** and ${token(3)}`));
+    const { body } = await spec.edit(INSTRUCTIONS, "And ***");
+    expect(String((body["issues"] as { message: string }[])[0]?.message)).toEndWith(
+      "This text has marks of its own beside a hidden value: change it in crewhaus.yaml itself.",
+    );
+  }, 30_000);
+
+  test("a spec, a version of it, its checks and a 412's diff are masked in one way", async () => {
+    // A credential with characters nobody sees in it is hidden to its end.
+    const parts = [token(9).slice(0, 32), token(9).slice(32)] as const;
+    const stored = SPEC(`Answer briefly. Use ${parts.join("\u200B")} to call.`);
+    const h = await specHarness(SPEC("Answer briefly."));
+    const old = specRev(h.text());
+    const versions = join(h.dir, ".crewhaus", "specs", "masks-spec");
+    mkdirSync(versions, { recursive: true });
+    writeFileSync(join(versions, "manifest.json"), JSON.stringify({ versions: ["v1"], pins: {} }));
+    writeFileSync(join(versions, "v1.yaml"), stored);
+    writeFileSync(join(h.dir, "crewhaus.yaml"), stored);
+    writeFileSync(h.file, checks([{ id: "line", title: `Use ${parts.join("\u200B")}` }]));
+    const shown = await h.shown();
+    const page = async (path: string) =>
+      (await home.call("GET", `/api/h/${h.id}/${path}`)).body as Row;
+    const spec = await page("spec");
+    expect(spec["yaml"]).toBe(shown);
+    const version = await page("spec/versions/v1");
+    expect(Object.values(version)).toContain(shown);
+    const graders = await page("builders/graders");
+    const listed = await home.call("GET", `/api/v1/harnesses/${h.id}/quality/criteria`);
+    const title = (listed.body["criteria"] as Row[])[0]?.["title"];
+    const tree = parsedTree(String(graders["yaml"]))?.tree as { criteria: Row[] };
+    expect([title, tree.criteria[0]?.["title"]]).toEqual(["Use ***", "Use ***"]);
+    const stale = await home.call("PUT", `/api/h/${h.id}/spec`, {
+      body: {
+        edits: [{ path: INSTRUCTIONS, value: "Hi." }],
+        expectedRev: old,
+        confirmName: "masks-spec",
+      },
+    });
+    expect(stale.status).toBe(412);
+    expect(String((stale.body["current"] as Row)["diff"])).toContain("***");
+    for (const answer of [spec, version, graders, stale.body]) {
+      const said = JSON.stringify(answer);
+      for (const part of parts) expect([part, said.includes(part)]).toEqual([part, false]);
+    }
+    // The names of the variables a spec asks for stay readable beside it.
+    expect(Array.isArray(spec["envRefs"])).toBe(true);
+  }, 60_000);
 
   test("a comment's value Home hid is never saved as its mark", async () => {
     const rows = [{ id: "kind", title: "Be kind" }];

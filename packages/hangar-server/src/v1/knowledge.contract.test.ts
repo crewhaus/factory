@@ -451,7 +451,7 @@ describe("articles kept here", () => {
     const hidden = ["door", "bell", "fourteen"].join("-");
     writeFileSync(join(h.dir, ".env"), `ACME_HOST=${hidden}\n`);
     const store = wiki(h, "wiki-w");
-    // No setting holds this one: only the newer routes hide it, for the name it stands under.
+    // No setting holds this one: it is hidden for the name it stands under.
     const named = ["blue", "door", "nine"].join("-");
     for (const [slug, value, stored, mark] of [
       ["by-name", named, `{"password": "${named}"}`, REDACTED],
@@ -467,7 +467,7 @@ describe("articles kept here", () => {
         expectVersion: 1,
       });
       expect([slug, res.status, errorOf(res)["reason"]]).toEqual([slug, 400, "masked_text"]);
-      // Nor by the older editor's way in, which shows less of it as hidden.
+      // Nor by the older editor's way in.
       const older = await home.call("PUT", `/api/h/${h.id}/memory/wiki/${slug}`, {
         body: { body: `${shown} And a word.`, expectedVersion: 1 },
       });

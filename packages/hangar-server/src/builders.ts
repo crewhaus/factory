@@ -70,7 +70,13 @@ import { HttpError } from "./http";
 import { readRegularHead, readTextCapped } from "./jsonl";
 import { type M3Context, type M3Handler, requireTypedConfirm } from "./m3";
 import { type TextScrubber, maskDiagnostic, maskSpecYaml, maskText } from "./mask";
-import { type MarkHit, marksOverHidden, parsedTree, placeOfHit } from "./masked-values";
+import {
+  type MarkHit,
+  marksOverHidden,
+  ownMarksWords,
+  parsedTree,
+  placeOfHit,
+} from "./masked-values";
 import { safeSpawnEnvScrubber } from "./runs";
 import {
   SPEC_SECURITY_PERMISSION,
@@ -532,7 +538,7 @@ export const graderWrite: M3Handler = (ctx) => {
   if (hit !== null) {
     throw new HttpError(
       409,
-      `this body holds a masked span (${hit.mark}) at ${placeOfHit(hit)}, which could stand for a value this editor does not show, so nothing was written. Type the value in full, make structured edits with \`${CRITERIA_APPLY_VERB}\`, edit ${GRADERS_PATH.join("/")} in an editor, or take the hidden entry out in a save of its own.`,
+      `this body holds a masked span (${hit.mark}) at ${placeOfHit(hit)}, which could stand for a value this editor does not show, so nothing was written. Type the value in full, make structured edits with \`${CRITERIA_APPLY_VERB}\`, edit ${GRADERS_PATH.join("/")} in an editor, or take the hidden entry out in a save of its own.${ownMarksWords(hit, GRADERS_PATH.join("/"))}`,
     );
   }
   let after: GradersConfig;

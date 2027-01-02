@@ -533,10 +533,13 @@ export const modelsOverview: M3Handler = (ctx) => {
   const spend = {
     totalUsdMicros: costs.totalUsdMicros,
     calls: costs.calls,
+    unpricedCalls: costs.unpricedCalls,
     rollups: costs.rollups,
     byRole: costs.byRole,
     byProfile: costs.byProfile,
     byModel: costs.byModel,
+    // Logs too long to read whole: above 0, every amount here is a floor.
+    truncatedFiles: costs.truncatedFiles,
     unknown: costs.unknown,
   };
   const sessionsReach = reachableSessionRoot(dir);

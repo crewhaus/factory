@@ -14,7 +14,21 @@ class FakeNode {
   readonly style: Record<string, string> = {};
   readonly classes = new Set<string>();
   ownText = "";
-  disabled = false;
+  private off = false;
+  get disabled(): boolean {
+    return this.off;
+  }
+  /** As in a browser, what is disabled can't hold the keyboard's focus. */
+  set disabled(value: boolean) {
+    this.off = value;
+    if (value && page.activeElement === this) page.activeElement = page.body;
+  }
+  /** What each call of `focus` asked for. */
+  readonly focusedWith: unknown[] = [];
+  focus(options?: unknown): void {
+    this.focusedWith.push(options);
+    if (!this.off) page.activeElement = this;
+  }
   parent: FakeNode | null = null;
   constructor(readonly tag: string) {}
   get className(): string {
@@ -72,6 +86,12 @@ class FakeNode {
   }
 }
 
+/** Where the keyboard is: the body when nowhere. */
+const page: { body: FakeNode; activeElement: FakeNode } = (() => {
+  const body = new FakeNode("body");
+  return { body, activeElement: body };
+})();
+
 const saved = {
   document: (globalThis as Record<string, unknown>)["document"],
   Node: (globalThis as Record<string, unknown>)["Node"],
@@ -80,6 +100,10 @@ beforeAll(() => {
   const g = globalThis as Record<string, unknown>;
   g["Node"] = FakeNode;
   g["document"] = {
+    get activeElement() {
+      return page.activeElement;
+    },
+    body: page.body,
     createElement: (tag: string) => new FakeNode(tag),
     createTextNode: (value: string) => {
       const node = new FakeNode("#text");
@@ -122,7 +146,6 @@ const row = (verdict: string, overrides: Record<string, unknown> = {}) => ({
 
 const RUN_PAYLOAD = {
   runId: RUN,
-  summary: { aggregates: { passRate: 0.5 } },
   sampleIds: ["s-pass", "s-fail", "s-error", "s-abstained", "s-canary"],
   stats: {
     passRate: 0.5,
@@ -136,6 +159,18 @@ const RUN_PAYLOAD = {
     flakyCount: 0,
   },
   rows: ["pass", "fail", "error", "abstained", "canary"].map((v) => row(v)),
+  withheld: null,
+};
+
+/** What a read answers in place of the words it left out. */
+const WITHHELD = {
+  needs: "h.read.content",
+  note: "Recorded text, such as answers, notes and errors, is not shown: reading it needs access to this harness's content.",
+};
+const saidOnce = (root: FakeNode): FakeNode => {
+  const notes = root.all("p").filter((p) => p.textContent === WITHHELD.note);
+  expect(notes.length).toBe(1);
+  return notes[0] as FakeNode;
 };
 
 describe("every verdict has a word", () => {
@@ -790,6 +825,205 @@ describe("the lab's cards draw a control only where its job can start", () => {
     expect(no.textContent).toContain(NOTE);
     const yes = lab.flywheelCard(CTX_LAB, flywheelRes({ flywheel: offered }), () => {});
     expect(buttons(yes)).toEqual(["Run the loop", "Scaffold workflows"]);
+  });
+});
+
+describe("where recorded words are left out", () => {
+  const CTX_LAB = { id: "hrn_0123456789abcdef" };
+  const noLaunches = { ok: true, status: 200, body: { launches: {} } };
+
+  test("a run's page says so once, above its cases, whose verdicts and scores are all there", () => {
+    const root = new FakeNode("div");
+    const rows = RUN_PAYLOAD.rows.map((each) => ({ ...each, note: "" }));
+    views.drawRun(root, CTX, RUN, { ...RUN_PAYLOAD, rows, withheld: WITHHELD });
+    const note = saidOnce(root);
+    // Ordinary text in reading order: nothing interrupts, and nothing is only in a tooltip.
+    expect([note.attrs["role"], note.attrs["title"]]).toEqual([undefined, undefined]);
+    const order = root.children;
+    const at = order.indexOf(note);
+    expect(at).toBeGreaterThan(-1);
+    expect(order.findIndex((child) => child.all("table").length > 0)).toBeGreaterThan(at);
+    for (const word of ["pass", "fail", "error", "needs a person", "canary", "1.00", "0.50"]) {
+      expect(root.all("table")[0]?.textContent).toContain(word);
+    }
+    // Changing the filter redraws the cases, not the sentence.
+    root
+      .all("button")
+      .find((b) => b.textContent === "fail")
+      ?.click();
+    saidOnce(root);
+  });
+
+  test("a run's page with nothing left out says nothing of it", () => {
+    const root = new FakeNode("div");
+    views.drawRun(root, CTX, RUN, RUN_PAYLOAD);
+    expect(root.all("p").filter((p) => p.classes.has("content-withheld"))).toEqual([]);
+    expect(root.textContent).toContain("why fail");
+  });
+
+  test("a card says so once under what it draws, and nothing when nothing is", () => {
+    const body = (withheld: unknown) => ({
+      ok: true,
+      status: 200,
+      body: {
+        present: true,
+        note: null,
+        baseline: { specHash: "spec-1" },
+        attribution: { comparable: true, providerDrift: true, mismatches: [], reason: "same" },
+        withheld,
+      },
+    });
+    const card = lab.sentinelCard(CTX_LAB, body(WITHHELD), () => {}, noLaunches);
+    saidOnce(card);
+    expect(card.textContent).toContain("spec-1");
+    for (const withheld of [null, undefined, {}, { note: "" }, "x"]) {
+      const quiet = lab.sentinelCard(CTX_LAB, body(withheld), () => {}, noLaunches);
+      expect(quiet.all("p").filter((p: FakeNode) => p.classes.has("content-withheld"))).toEqual([]);
+    }
+  });
+
+  test("each card that says so shows those words where they are not left out", () => {
+    const answer = (body: Record<string, unknown>) => ({
+      ok: true,
+      status: 200,
+      body: { present: true, note: null, withheld: null, ...body },
+    });
+    const crash = (message: string) => ({
+      cells: [
+        {
+          model: "m",
+          crash: { kind: "billing", retryable: false, remedy: "add credits", message },
+        },
+      ],
+    });
+    const suite = (failures: string[]) => ({
+      suites: [{ dir: "suite_fast_1", tier: "fast", entries: [{ name: "core", failures }] }],
+    });
+    const gap = (detail: string) => ({ gaps: [{ behavior: "Refund", kind: "tool", detail }] });
+    const split = (note: string) => ({
+      experiments: [{ name: "tone", variants: [], assignment: { name: "tone", note } }],
+    });
+    const mark = (correction: string) => ({
+      annotations: [{ runId: "r", sampleId: "s", verdict: "fail", note: "", correction }],
+    });
+    const said = "the words themselves";
+    const cards: Array<[string, (res: unknown) => FakeNode, Record<string, unknown>, unknown]> = [
+      ["matrix", (res) => lab.matrixCard(CTX_LAB, res), crash(said), crash("")],
+      ["suites", (res) => lab.suitesCard(CTX_LAB, res, () => {}), suite([said]), suite([])],
+      ["coverage", (res) => lab.coverageCard(CTX_LAB, res, () => {}), gap(said), gap("")],
+      ["experiments", (res) => lab.experimentsCard(CTX_LAB, res, () => {}), split(said), split("")],
+      ["annotations", (res) => lab.annotationsCard(res), mark(said), mark("")],
+    ];
+    for (const [name, draw, words, without] of cards) {
+      expect([name, draw(answer(words)).textContent.split(said).length]).toEqual([name, 2]);
+      const left = draw(answer({ ...(without as Record<string, unknown>), withheld: WITHHELD }));
+      saidOnce(left);
+      // Nothing introduces words that are not there.
+      for (const lead of ["It said", "Should have been", "Note on the split"]) {
+        expect([name, left.textContent.includes(lead)]).toEqual([name, false]);
+      }
+    }
+  });
+
+  describe("an optimizer run's files", () => {
+    const OPT = "opt_18f0a1b2c3";
+    const files = [{ name: "patch.json", kind: "file", size: 12 }];
+    const runs = [{ optRunId: OPT, at: null, hasDecisions: true }];
+
+    /** The run's button, and what stands beside it, with the server answering `body`. */
+    async function open(body: unknown, meanwhile: () => void = () => {}) {
+      const card = lab.optimizerCard(
+        CTX_LAB,
+        { ok: true, status: 200, body: { present: true, runs } },
+        () => {},
+        noLaunches,
+      );
+      const button = card.all("button").find((b: FakeNode) => b.textContent === "Artifacts");
+      const host = button.parent as FakeNode;
+      const status = host.all("p").find((p) => p.attrs["role"] === "status") as FakeNode;
+      const g = globalThis as Record<string, unknown>;
+      const real = g["fetch"];
+      let answer: () => void = () => {};
+      const asked = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      g["fetch"] = async () => {
+        await asked;
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      try {
+        button.focus();
+        button.click();
+        expect([button.disabled, page.activeElement === page.body]).toEqual([true, true]);
+        expect(status.textContent).toBe("");
+        meanwhile();
+        answer();
+        for (let i = 0; i < 50 && button.disabled; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } finally {
+        g["fetch"] = real;
+      }
+      return { button, host, status };
+    }
+
+    test("are announced from a status that was there before, and the button keeps the keyboard", async () => {
+      const { button, host, status } = await open({
+        present: true,
+        files,
+        decisions: { accepted: 1 },
+        withheld: WITHHELD,
+      });
+      expect(host.all("p").find((p) => p.attrs["role"] === "status")).toBe(status);
+      expect(status.textContent).toBe(`Files of ${OPT} shown.`);
+      expect(page.activeElement).toBe(button);
+      // The page stays where the person scrolled it.
+      expect(button.focusedWith.slice(1)).toEqual([{ preventScroll: true }]);
+      saidOnce(host);
+      expect(host.all("table")[0]?.textContent).toContain("patch.json");
+      expect(host.textContent).toContain("accepted");
+    });
+
+    test("that are none say so, and a person who moved on is left where they are", async () => {
+      const elsewhere = new FakeNode("input");
+      const { host, status } = await open({ present: true, files: [], withheld: null }, () =>
+        elsewhere.focus(),
+      );
+      expect(status.textContent).toBe("This run has no files.");
+      expect(page.activeElement).toBe(elsewhere);
+      expect(host.all("p").filter((p) => p.classes.has("content-withheld"))).toEqual([]);
+      page.activeElement = page.body;
+    });
+
+    test("of a run that is not there say so, and which command makes one", async () => {
+      const note = `no optimizer run "${OPT}" on this harness`;
+      const verb = "crewhaus optimize crewhaus.yaml";
+      const { host, status } = await open({ present: false, note, verb, files: [] });
+      expect(status.textContent).toBe(note);
+      expect(host.all("code").map((c) => c.textContent)).toEqual([verb]);
+      expect(host.textContent).not.toContain("has no files");
+    });
+
+    test("show the proposed change and its spec, which content access brings", async () => {
+      const { host } = await open({
+        present: true,
+        files,
+        decisions: null,
+        patch: { op: "replace", rationale: "shorter answers" },
+        patchedYaml: "name: lab\n",
+        patchedYamlTruncated: true,
+        withheld: null,
+      });
+      expect(host.all("pre").map((p) => p.textContent)).toEqual([
+        expect.stringContaining("shorter answers"),
+        "name: lab\n",
+      ]);
+      expect(host.textContent).toContain("Spec with the change (its beginning)");
+    });
   });
 });
 

@@ -35,9 +35,11 @@
  * READS NEVER MUTATE: the ratings browser folds raw JSONL under the shared
  * caps and never calls a store `list()` that would evict or compact.
  */
+import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { classifyRunId } from "@crewhaus/control-contract";
+import { canonicalJson, classifyRunId } from "@crewhaus/control-contract";
+import { ensureDigestKey, keyedDigest } from "@crewhaus/control-records";
 import {
   type FeedbackRecord,
   type FeedbackSource,
@@ -75,7 +77,7 @@ import { HttpError } from "./http";
 import { readJsonlCapped } from "./jsonl";
 import type { M3Context, M3Handler, M3Harness } from "./m3";
 import { jobArg } from "./m3";
-import { maskDeep, maskSpecYaml, maskText } from "./mask";
+import { type TextScrubber, homeAnswer, maskDeep, maskSpecYaml, maskText } from "./mask";
 import { timeIn } from "./people-marks";
 import { quotedTextIn } from "./quoted-text";
 import { resolveContained } from "./safety";
@@ -90,6 +92,7 @@ import {
   requireExpectedRev,
   requireSpecEditAuthority,
   requireWholeSpec,
+  scrubberOf,
 } from "./spec-edit";
 import { keyedScalar } from "./spec-lines";
 import { twinWord } from "./twin-word";
@@ -650,41 +653,107 @@ function readProposals(ctx: M3Context): AdviceProposal[] {
   return readProposalRows(ctx).map((r) => r.proposal);
 }
 
+/** What an apply of a proposal does to the spec: sets its path to `value`, or takes it out. */
+type ProposedChange = {
+  readonly path: readonly string[];
+  readonly op: string;
+  /** Absent: the path is taken out. */
+  readonly value?: unknown;
+};
+
+/** A proposal's change, without what an apply never writes: the value beside a `remove`. */
+function changeOf({
+  proposal,
+  rawValue,
+}: { readonly proposal: AdviceProposal; readonly rawValue: unknown }): ProposedChange {
+  const { path, op } = proposal;
+  return { path, op, ...(op === "remove" || rawValue === undefined ? {} : { value: rawValue }) };
+}
+
 /**
- * The credential a proposal's own value holds, in words that never hold the value:
- * a string `credentialFormIn` flags, a non-empty value under a key that names a
- * credential (`isCredentialKey`, read only), or anything the feed's masker hides.
- * The value is read, never changed.
+ * Whether Home shows a change word for word: the answer that carries it ({@link homeAnswer},
+ * with the scrubber of this harness's answers) is the change itself, on its own and under the
+ * names of its path. A person confirms what they read, so nothing else is offered to confirm.
+ */
+function isShownWhole(change: ProposedChange, scrub: TextScrubber): boolean {
+  const asked: Record<string, unknown> = { change };
+  if (change.value !== undefined) {
+    asked["placed"] = change.path.reduceRight<unknown>(
+      (inner, name) => ({ [name]: inner }),
+      change.value,
+    );
+  }
+  return canonicalJson(homeAnswer(asked, scrub)) === canonicalJson(asked);
+}
+
+/**
+ * The credential a proposal's own value holds, in words that never hold the value: a string
+ * `credentialFormIn` flags, or a non-empty value under a key that names a credential
+ * (`isCredentialKey`, read only). The value is read, never changed.
  */
 function credentialHeldBy(value: unknown): string | undefined {
-  const walk = (v: unknown): string | undefined => {
-    if (typeof v === "string") {
-      const form = credentialFormIn(v);
-      return form === undefined ? undefined : CREDENTIAL_FORM_WORDS[form];
-    }
-    if (Array.isArray(v)) {
-      for (const item of v) {
-        const words = walk(item);
-        if (words !== undefined) return words;
-      }
-      return undefined;
-    }
-    if (typeof v === "object" && v !== null) {
-      for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
-        if (isCredentialKey(k) && item !== null && item !== undefined && item !== "") {
-          return "a value under a key that names a credential";
-        }
-        const words = walk(item);
-        if (words !== undefined) return words;
-      }
+  if (typeof value === "string") {
+    const form = credentialFormIn(value);
+    return form === undefined ? undefined : CREDENTIAL_FORM_WORDS[form];
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const words = credentialHeldBy(item);
+      if (words !== undefined) return words;
     }
     return undefined;
-  };
-  const words = walk(value);
-  if (words !== undefined) return words;
-  return JSON.stringify(maskDeep(value)) !== JSON.stringify(value)
-    ? "a value the advice feed masks"
-    : undefined;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [k, item] of Object.entries(value)) {
+      if (isCredentialKey(k) && item !== null && item !== undefined && item !== "") {
+        return "a value under a key that names a credential";
+      }
+      const words = credentialHeldBy(item);
+      if (words !== undefined) return words;
+    }
+  }
+  return undefined;
+}
+
+/** The label of a proposal's digest. */
+const PROPOSAL_LABEL = "advice-proposal";
+
+/**
+ * The revision of one proposal: a digest of the change an apply would write, under the
+ * harness's own key, so it says nothing of the change to who has not read it. What only
+ * describes the change (the summary, the severity, the rationale) and the order of an
+ * object's keys are no part of it. Otherwise why there is none: a value canonical JSON
+ * cannot hold, which no apply writes either, or a key that cannot be read.
+ */
+async function proposalRevOf(
+  harnessDir: string,
+  change: ProposedChange,
+): Promise<{ readonly rev: string } | { readonly refused: string }> {
+  let text: string;
+  try {
+    text = canonicalJson(change);
+  } catch {
+    return { refused: "this proposal holds a value that can't be written" };
+  }
+  const key = await ensureDigestKey(harnessDir);
+  if (key.state !== "present") {
+    return {
+      refused: `Home can't tell one suggestion from another here: this harness's digest key can't be read (${key.reason})`,
+    };
+  }
+  return { rev: `hmac-sha256:${await keyedDigest(key.hmac, PROPOSAL_LABEL, [text])}` };
+}
+
+/**
+ * The proposal revision a confirm answers for: the preview's `proposalRev`, sent back.
+ * A confirm without one is answered 428, as one without the spec's revision is.
+ */
+function requireProposalRev(ctx: M3Context): string {
+  const raw = ctx.body["proposalRev"];
+  if (typeof raw !== "string" || raw === "") {
+    throw new HttpError(428, "send the proposalRev of the preview", { verb: null });
+  }
+  return raw;
 }
 
 /** `GET /api/h/:id/feedback/advice` — the advisory feed. */
@@ -747,11 +816,17 @@ export const adviceRun: M3Handler = (ctx) => {
  * Everything else goes through `applySpecEdits(..., { restrictToOptimizable:
  * true })`, the path check the optimizer runs under. A refused path
  * answers with the credential-redacted diff and `crewhaus propose` named in
- * the refusal — not silently dropped, and not quietly written.
+ * the refusal — not silently dropped, and not quietly written. A change that Home
+ * does not show word for word is refused too.
  *
- * The preview answers the spec's `rev`; `confirm: true` must send it back
- * as `expectedRev`, and the write is the guarded commit every spec write
- * takes (412 when the spec moved; the file's mode kept; a version recorded).
+ * The preview answers the whole `change` and two revisions, and `confirm: true` must
+ * send both revisions back:
+ *   - `rev`, as `expectedRev`: the spec the preview was made from. The write is the
+ *     guarded commit every spec write takes (412 with `current` when the spec moved; the
+ *     file's mode kept; a version recorded).
+ *   - `proposalRev`: the change the preview showed ({@link proposalRevOf}). When this
+ *     proposal holds another change, the answer is 412 `proposal_changed`, which says
+ *     nothing of it, and nothing is written.
  */
 export const adviceApply: M3Handler = async (ctx) => {
   const adviceId = ctx.params["adviceId"] as string;
@@ -770,7 +845,35 @@ export const adviceApply: M3Handler = async (ctx) => {
       applied: false,
     };
   }
-  const { proposal, rawValue } = row;
+  const { proposal } = row;
+  const change = changeOf(row);
+  const confirmed = ctx.body["confirm"] === true;
+  const revised = await proposalRevOf(ctx.harnessDir ?? "", change);
+  if ("refused" in revised) {
+    const reason = revised.refused;
+    throw new HttpError(409, reason, {
+      ok: false,
+      code: "edit_rejected",
+      reason,
+      adviceId,
+      applied: false,
+    });
+  }
+  const proposalRev = revised.rev;
+  // A confirm is for the change its preview showed, so this is asked before anything is
+  // said about the change that is here now.
+  const shown = ctx.body["proposalRev"];
+  if (confirmed && typeof shown === "string" && shown !== "" && shown !== proposalRev) {
+    const reason =
+      "This suggestion changed after you previewed it. Nothing was written. Preview it again.";
+    throw new HttpError(412, reason, {
+      ok: false,
+      code: "proposal_changed",
+      reason,
+      adviceId,
+      applied: false,
+    });
+  }
   const before = readSpecYaml(ctx.harnessDir ?? "");
   if (before === "") {
     return {
@@ -780,12 +883,16 @@ export const adviceApply: M3Handler = async (ctx) => {
     };
   }
 
-  // The person who confirms an apply sees the masked view, so a value that holds a
-  // credential is never written from here: the spec editor or `crewhaus propose`
-  // carries it, where the value itself is what is reviewed.
-  const held = proposal.op === "remove" ? undefined : credentialHeldBy(rawValue);
-  if (held !== undefined) {
-    const reason = `this proposal's value holds a credential (${held}) — nothing was written`;
+  // The person who confirms an apply reads what Home shows, so a change that is not shown
+  // whole is never written from here: the spec editor or `crewhaus propose` carries it,
+  // where the value itself is what is reviewed.
+  const scrub = scrubberOf(ctx);
+  const held = credentialHeldBy(change.value);
+  if (held !== undefined || !isShownWhole(change, scrub)) {
+    const reason =
+      held !== undefined
+        ? `this proposal's value holds a credential (${held}) — nothing was written`
+        : "Home does not show this change word for word (it holds a value from this harness's environment, or a text Home masks), so it can't be confirmed here — nothing was written";
     throw new HttpError(409, reason, {
       ok: false,
       code: "edit_rejected",
@@ -800,7 +907,7 @@ export const adviceApply: M3Handler = async (ctx) => {
   // The rationale a version records stays the masked text: it is not the value.
   const edit = {
     path: proposal.path,
-    ...(proposal.op === "remove" ? {} : { value: rawValue }),
+    ...("value" in change ? { value: change.value } : {}),
     ...(proposal.rationale !== "" ? { rationale: proposal.rationale } : {}),
   };
   // A change to a security surface, or one that raises spending, is the security edit
@@ -818,23 +925,25 @@ export const adviceApply: M3Handler = async (ctx) => {
   const humanOwnedRefusal = (reason: string): HttpError => {
     let diff: unknown = [];
     try {
-      diff = diffSpecYaml(before, applySpecEdits(before, [edit], parse).yaml).map((d) => ({
-        ...d,
-      }));
+      const after = applySpecEdits(before, [edit], parse).yaml;
+      diff = diffSpecYaml(before, after, { scrub }).map((d) => ({ ...d }));
     } catch {
       diff = [];
     }
     return new HttpError(
       409,
-      JSON.stringify({
-        error: "this proposal touches a human-owned path — the advice feed cannot write it",
+      "this proposal touches a human-owned path — the advice feed cannot write it",
+      {
+        ok: false,
+        code: "human_owned",
         adviceId,
         path: proposal.path,
         tier: proposal.tier,
         reason,
         route: "crewhaus propose",
         diff,
-      }),
+        applied: false,
+      },
     );
   };
 
@@ -862,32 +971,41 @@ export const adviceApply: M3Handler = async (ctx) => {
   }
   const applied = { yaml: preview.yaml };
 
-  if (ctx.body["confirm"] !== true) {
+  if (!confirmed) {
     return {
+      /** The whole change, as it is written: the diff cuts a long value short. */
+      change,
       ...found("preview — nothing was written", "crewhaus advise"),
       adviceId,
       applied: false,
       tier: proposal.tier,
-      diff: diffSpecYaml(before, applied.yaml).map((d) => ({ ...d })),
+      diff: diffSpecYaml(before, applied.yaml, { scrub }).map((d) => ({ ...d })),
       preview: maskSpecYaml(applied.yaml),
       /** Send it back as `expectedRev` with `confirm: true`. */
       rev: specRev(before),
-      confirmWith: 'send "confirm": true and "expectedRev": "<rev>" to write it',
+      /** Send it back under its own name with `confirm: true`. */
+      proposalRev,
+      confirmWith:
+        'send "confirm": true, "expectedRev": "<rev>" and "proposalRev": "<proposalRev>" to write it',
     };
   }
   const file = readSpecFile(ctx);
   requireWholeSpec(file);
+  const expectedRev = requireExpectedRev(ctx);
+  requireProposalRev(ctx);
   const committed = await commitHomeEdits(ctx, file, [edit], {
     writer: "home.advice",
-    expectedRev: requireExpectedRev(ctx),
+    expectedRev,
     restrict: true,
   });
   if ("refused" in committed) return { ...committed.refused, adviceId, applied: false };
   return {
     ...found(
-      committed.registered !== undefined
-        ? `applied to crewhaus.yaml and recorded as version ${committed.registered}`
-        : "applied to crewhaus.yaml",
+      !committed.wrote
+        ? "the spec holds this change already — nothing was written"
+        : committed.registered !== undefined
+          ? `applied to crewhaus.yaml and recorded as version ${committed.registered}`
+          : "applied to crewhaus.yaml",
       "crewhaus advise",
     ),
     adviceId,

@@ -4,7 +4,7 @@
  * What Home shows of a file is masked: a hidden value reads as a mark (`[redacted]`, `***`,
  * or `«NAME»` with the name of the variable that holds it). So every writer that takes a
  * document a person made from such a view asks {@link marksOverHidden} first: the spec editor
- * (`placeholderHits` in `./spec-edit`) and the checks editors (`newlyMaskedSpan` in
+ * (`maskedPlaceholderPaths` in `./spec-edit`) and the checks editors (`newlyMaskedSpan` in
  * `./builders`), each for its edits and for a whole text.
  *
  * It asks two things of the file as it is and as it would be. What does Home hide of it? The
@@ -26,10 +26,10 @@ import { MASK_MARK, type TextScrubber, servedDocument, servedText } from "./mask
 /**
  * Every mark the maskers leave: `[redacted]` for a value under a credential's name, `***`
  * for one with a credential's shape, and `«NAME»` for one the env scrubber knows. A name is
- * any run without whitespace or guillemets: env names and spec keys differ in which
- * punctuation they allow.
+ * any run without guillemets: env names and spec keys differ in which punctuation they
+ * allow, and a name may hold a space.
  */
-const MARK_RE = /\[redacted\]|\*\*\*|«[^«»\s]+»/;
+const MARK_RE = /\[redacted\]|\*\*\*|«[^«»]+»/;
 
 /** The first mark a text holds. */
 export const markIn = (text: string): string | undefined => MARK_RE.exec(text)?.[0];
@@ -129,6 +129,14 @@ export type PlacedString = {
    * may have moved there, and so may one of several with the same name.
    */
   readonly byName: boolean;
+  /** Where `byName` is false: the outermost list it may have moved in, and the stored one. */
+  readonly list: ListPair | undefined;
+};
+
+/** A list, and what the stored document holds at the same place when that is a list too. */
+type ListPair = {
+  readonly here: readonly unknown[];
+  readonly stored: readonly unknown[] | undefined;
 };
 
 /** A place, by its own name and the place it is in. */
@@ -195,11 +203,18 @@ export function walkPlaced(
   visit: (at: PlacedString) => boolean | undefined,
 ): boolean {
   if (!isBoundedTree(node) || !isBoundedTree(stored)) return false;
-  type Step = { node: unknown; prior: unknown; place: Place | undefined; byName: boolean };
-  const stack: Step[] = [{ node, prior: stored, place: undefined, byName: true }];
+  type Step = {
+    readonly node: unknown;
+    readonly prior: unknown;
+    readonly place: Place | undefined;
+    /** `undefined`: the place is known by names alone. */
+    readonly list: ListPair | undefined;
+  };
+  const stack: Step[] = [{ node, prior: stored, place: undefined, list: undefined }];
   while (stack.length > 0) {
     const step = stack.pop() as Step;
-    const { node: here, prior, place, byName } = step;
+    const { node: here, prior, place, list } = step;
+    const byName = list === undefined;
     if (typeof here === "string") {
       visit({
         get path() {
@@ -209,6 +224,7 @@ export function walkPlaced(
         text: here,
         stored: typeof prior === "string" ? prior : undefined,
         byName,
+        list,
       });
     } else if (Array.isArray(here)) {
       const items: readonly unknown[] | undefined = Array.isArray(prior) ? prior : undefined;
@@ -233,7 +249,7 @@ export function walkPlaced(
           node: here[i],
           prior: was,
           place: { name: String(i), in: place },
-          byName: byName && alike === 1,
+          list: list ?? (alike === 1 ? undefined : { here, stored: items }),
         });
       }
     } else if (isMapping(here)) {
@@ -252,9 +268,10 @@ export function walkPlaced(
             text: key,
             stored: known ? key : undefined,
             byName,
+            list,
           }) === false;
         if (stop) continue;
-        stack.push({ node: here[key], prior: known ? map[key] : ABSENT, place: at, byName });
+        stack.push({ node: here[key], prior: known ? map[key] : ABSENT, place: at, list });
       }
     }
   }
@@ -274,6 +291,24 @@ function scalarText(value: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * A text whose marks YAML takes for text wherever they stand: a `***` is a name of an alias to
+ * it, and a space or a bracket in a `«NAME»` ends a tag or an anchor. Each of those characters
+ * is one no text has a use for, until {@link marksAgain}.
+ */
+const marksAsText = (text: string): string =>
+  text
+    .replaceAll(MASK_MARK, "\uE000")
+    .replace(/«[^«»\r\n]+»/g, (mark) =>
+      mark.replace(/[ \t,[\]{}]/g, (char) => String.fromCharCode(0xe000 + char.charCodeAt(0))),
+    );
+const marksAgain = (text: string): string =>
+  text
+    .replaceAll("\uE000", MASK_MARK)
+    .replace(/«[^«»]+»/g, (mark) =>
+      mark.replace(/[\uE009-\uE07D]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xe000)),
+    );
+
 /** The comments of a text, in its order. */
 export function commentsOf(text: string): string[] {
   if (!text.includes("#")) return [];
@@ -283,6 +318,38 @@ export function commentsOf(text: string): string[] {
     text.match(/#.*/g) ??
     [];
   return comments.map((comment) => comment.trimEnd());
+}
+
+/** How often each of `found` stands there. */
+function timesOf(found: readonly string[]): Map<string, number> {
+  const times = new Map<string, number>();
+  for (const one of found) times.set(one, (times.get(one) ?? 0) + 1);
+  return times;
+}
+
+/**
+ * The tags, anchors and `%` directives of `sent` that hold a mark and stand in `stored` less
+ * often, or not at all: what stands beside a value is no text of its own, so each is
+ * compared word for word. Where either text can't be told apart, both are scanned plainly.
+ */
+function newBeside(storedText: string, sentText: string): string[] {
+  if (markIn(sentText) === undefined || !/[!&%]/.test(sentText)) return [];
+  const [stored, sent] = [marksAsText(storedText), marksAsText(sentText)];
+  const [own, next] = [placedYaml(stored), placedYaml(sent)];
+  const read =
+    own !== undefined && next !== undefined
+      ? [
+          own.beside.map(({ start, end }) => stored.slice(start, end)),
+          next.beside.map(({ start, end }) => sent.slice(start, end)),
+        ]
+      : [stored, sent].map((text) => text.match(/^%.*|[!&][^\s,[\]{}]+/gm) ?? []);
+  const [was, now] = read.map((all) => timesOf(all.map((one) => marksAgain(one.trimEnd())))) as [
+    Map<string, number>,
+    Map<string, number>,
+  ];
+  return [...now]
+    .filter(([token, times]) => markIn(token) !== undefined && times > (was.get(token) ?? 0))
+    .map(([token]) => token);
 }
 
 /** How often each scalar, key and comment stands in a document. */
@@ -308,23 +375,18 @@ function textsOf(tree: unknown, comments: readonly string[]): Map<string, number
   return found;
 }
 
-/**
- * What a `***` is read as where YAML would take it for the name of an alias: a character no
- * text has a use for.
- */
-const STARS_AS_TEXT = "\uE000";
-
 /** The tree of a text whose marks may stand where no quotes are. */
 function markedTree(text: string): { readonly tree: unknown } | undefined {
-  if (!text.includes(MASK_MARK)) return parsedTree(text);
-  const parsed = parsedTree(text.replaceAll(MASK_MARK, STARS_AS_TEXT));
-  if (parsed === undefined || !isBoundedTree(parsed.tree)) return parsed;
-  const said = (value: string): string => value.replaceAll(STARS_AS_TEXT, MASK_MARK);
+  const marked = marksAsText(text);
+  const parsed = parsedTree(marked);
+  if (marked === text || parsed === undefined || !isBoundedTree(parsed.tree)) return parsed;
   const read = (node: unknown): unknown => {
-    if (typeof node === "string") return said(node);
+    if (typeof node === "string") return marksAgain(node);
     if (Array.isArray(node)) return node.map(read);
     if (!isMapping(node)) return node;
-    return Object.fromEntries(Object.entries(node).map(([key, inner]) => [said(key), read(inner)]));
+    return Object.fromEntries(
+      Object.entries(node).map(([key, inner]) => [marksAgain(key), read(inner)]),
+    );
   };
   return { tree: read(parsed.tree) };
 }
@@ -386,18 +448,17 @@ function hiddenOf(text: string, tree: unknown, scrub: TextScrubber | undefined):
     }
   };
   const served = servedDocument(text, tree, scrub);
-  for (const seen of served.trees) beside(tree, seen);
-  const comments = commentsOf(text);
-  for (const seen of served.texts) {
-    if (seen === text) continue;
+  beside(tree, served.tree);
+  const seen = served.text;
+  if (seen !== text) {
     beside(tree, markedTree(seen)?.tree ?? ABSENT);
     // The comments that are shown as they are pair off; each of the others may be any of the rest.
     const standing = new Map<string, number>();
-    for (const comment of commentsOf(seen.replaceAll(MASK_MARK, STARS_AS_TEXT))) {
-      const said = comment.replaceAll(STARS_AS_TEXT, MASK_MARK);
+    for (const comment of commentsOf(marksAsText(seen))) {
+      const said = marksAgain(comment);
       standing.set(said, (standing.get(said) ?? 0) + 1);
     }
-    const own = comments.filter((comment) => {
+    const own = commentsOf(text).filter((comment) => {
       const times = standing.get(comment) ?? 0;
       if (times > 0) standing.set(comment, times - 1);
       return times === 0;
@@ -416,16 +477,26 @@ function hiddenOf(text: string, tree: unknown, scrub: TextScrubber | undefined):
 /** Where a mark stands that is not written, and which mark. */
 export type MarkHit = {
   readonly path: string[];
-  /** In a mapping's key, a string value or a comment; `budget`: the document is too large to read. */
-  readonly kind: "key" | "value" | "comment" | "budget";
+  /**
+   * In a mapping's key, a string value, a comment, or a tag, an anchor or a directive beside
+   * the values (`beside`); `budget`: the document is too large to read.
+   */
+  readonly kind: "key" | "value" | "comment" | "beside" | "budget";
   readonly mark: string;
+  /** The text that stood there has marks of its own beside a hidden value: no text typed in its place is told from a view. */
+  readonly ownMarks?: true;
 };
 
 /** A document's texts beside those of the file it replaces. */
 type Compared = {
   /** Whether the file holds `text` word for word, and no less often than the document does. */
   readonly isOwn: (text: string) => boolean;
-  /** Whether Home hides `text`, and the document holds it less often than the file does. */
+  /** Whether Home hides any of `text`. */
+  readonly isHidden: (text: string) => boolean;
+  /**
+   * Whether Home hides `text`, and the document holds it less often than the file does, or
+   * something else where the file holds it.
+   */
   readonly isGone: (text: string) => boolean;
   /** Whether anything hidden is gone. */
   readonly isAnyGone: boolean;
@@ -447,14 +518,30 @@ function compared(
   if (known) hidden = hiddenOf(stored, tree, scrub);
   else {
     // A file nobody can read as settings is one hidden text, when Home hides any of it.
-    const { texts } = servedDocument(stored, undefined, scrub);
-    const whole = new Set(texts.some((text) => text !== stored) ? [stored] : []);
+    const { text: seen } = servedDocument(stored, undefined, scrub);
+    const whole = new Set(seen !== stored ? [stored] : []);
     for (const text of whole) was.set(text, 1);
     hidden = { texts: whole, untold: whole, shown: [] };
   }
   const gone = new Set(
     [...hidden.texts].filter((text) => (now.get(text) ?? 0) < (was.get(text) ?? 0)),
   );
+  // One that stands in several places is gone when any of them holds something else. In a list
+  // whose items have no name it may have moved, so there the list holds it less often.
+  if (known) {
+    const timesIn = new Map<readonly unknown[], Map<string, number>>();
+    const times = (list: readonly unknown[] | undefined, text: string): number => {
+      if (list === undefined) return 0;
+      const all = timesIn.get(list) ?? textsOf(list, []);
+      timesIn.set(list, all);
+      return all.get(text) ?? 0;
+    };
+    walkPlaced(sentTree, tree, ({ text, stored: now, list }) => {
+      if (now === text || !hidden.texts.has(text)) return true;
+      if (list === undefined || times(list.stored, text) < times(list.here, text)) gone.add(text);
+      return true;
+    });
+  }
   const shown = new Set(hidden.shown.flatMap(({ as }) => as));
   const shownOfGone = new Set(
     hidden.shown.filter(({ own }) => own.some((text) => gone.has(text))).flatMap(({ as }) => as),
@@ -465,6 +552,7 @@ function compared(
       const times = was.get(text) ?? 0;
       return times > 0 && (now.get(text) ?? 0) <= times;
     },
+    isHidden: (text) => hidden.texts.has(text),
     isGone: (text) => gone.has(text),
     isAnyGone: gone.size > 0,
     couldStandFor: (text, ofGone = false) =>
@@ -487,6 +575,9 @@ function compared(
  * So `***` typed as prose is saved, and an author's own mark may move. Where a place is known
  * by its number in a list, a text that stands there may have moved up into it: it is refused
  * when something gone is shown as it. The same goes for a comment, which has no place.
+ *
+ * A tag, an anchor or a directive that holds a mark is refused unless the file holds the same
+ * one, and no less often.
  *
  * With nothing stored, no text is a view of anything, and only the last rule holds. A stored
  * text that cannot be read as settings, or is too large or nested too deep, is hidden whole
@@ -527,7 +618,10 @@ export function marksOverHidden(
         ? !byName && all().couldStandFor(text, true)
         : isRefused(text, byName ? prior : undefined);
     // A refused key is refused with its whole entry; nothing below it needs naming.
-    if (refused) hits.push({ path: at.path, kind, mark });
+    if (refused) {
+      const ownMarks = prior !== undefined && markIn(prior) !== undefined && all().isHidden(prior);
+      hits.push({ path: at.path, kind, mark, ...(ownMarks ? { ownMarks } : {}) });
+    }
     return !refused;
   });
   const comments = new Set(commentsOf(sent));
@@ -538,8 +632,16 @@ export function marksOverHidden(
     hits.push({ path: [], kind: "comment", mark });
     break;
   }
+  const beside = newBeside(file, sent).find((token) => file !== "" || holdsPlaceholder(token));
+  if (beside !== undefined) hits.push({ path: [], kind: "beside", mark: markIn(beside) ?? "" });
   return hits;
 }
+
+/** What a refusal adds where typing the value in full does not help: `file` is the one to change. */
+export const ownMarksWords = (hit: MarkHit, file: string): string =>
+  hit.ownMarks === true
+    ? ` This text has marks of its own beside a hidden value: change it in ${file} itself.`
+    : "";
 
 /** A path as a refusal names it: a segment that holds a mark is not quoted. */
 export function pathInWords(path: readonly string[]): string {
@@ -550,6 +652,7 @@ export function pathInWords(path: readonly string[]): string {
 /** Where a hit is, as a refusal says it. */
 export function placeOfHit({ kind, path }: MarkHit): string {
   if (kind === "comment") return "a comment";
+  if (kind === "beside") return "a tag or a name in front of a value";
   if (kind !== "key") return pathInWords(path);
   const parent = pathInWords(path.slice(0, -1));
   return parent === "" ? "a name at the top of the file" : `a name under ${parent}`;

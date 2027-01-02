@@ -63,17 +63,9 @@ const WORKSPACE_FOLLOW_UP =
 
 const EXEMPT: Readonly<Record<string, Exemption>> = {
   "apps/cli/src/hangar-cmd.ts": { sites: 1, reason: `the Hangar lock; ${HOME}` },
-  "apps/cli/src/hoist-models.ts": {
-    sites: 1,
-    reason: `\`crewhaus hoist-models\` rewrites .crewhaus/routing/arms.jsonl. ${WORKSPACE_FOLLOW_UP}`,
-  },
   "apps/cli/src/judge-calibrate.ts": {
     sites: 1,
     reason: "the temp name carries 4 random bytes, so it cannot be planted in advance",
-  },
-  "apps/cli/src/memory-cli.ts": {
-    sites: 1,
-    reason: `\`crewhaus memory migrate\` rewrites .crewhaus memory files. ${WORKSPACE_FOLLOW_UP}`,
   },
   "packages/checkpoint-store/src/index.ts": {
     sites: 2,
@@ -116,10 +108,6 @@ const APPEND_EXEMPT: Readonly<Record<string, Exemption>> = {
     sites: 1,
     reason:
       "`crewhaus rate` mirrors a rating into .crewhaus/sessions/<id>.jsonl right after the event log's contained append to the same file in the same command, which refuses a link there first",
-  },
-  "apps/cli/src/watchme-report.ts": {
-    sites: 1,
-    reason: "the report seam's appendFile; no report step calls it (they write whole files)",
   },
   "packages/audit-log/src/file-anchor-store.ts": {
     sites: 1,
@@ -349,7 +337,7 @@ test("no write goes through a temp name derived from its target, unless listed w
   expect([...found.values()].reduce((a, b) => a + b, 0)).toBe(
     Object.values(EXEMPT).reduce((a, e) => a + e.sites, 0),
   );
-  expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(14);
+  expect([...found.values()].reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(12);
   // Reads every source file of the tree; bun's 5s default is not a margin.
 }, 20_000);
 

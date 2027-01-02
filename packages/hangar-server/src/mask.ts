@@ -112,8 +112,7 @@ function maskerWith(scrub?: TextScrubber): MaskTreeOptions {
  * marks included, and no two keys become one. A payload with nothing to replace or mask comes
  * back equal, unless one of its strings takes more reading than `beforeMask` gives it.
  *
- * First consumers: the dispatch sites, the v1 router's exits and the legacy transcript
- * exits, each once, before `maskDeep` with the same scrubber.
+ * First consumer: {@link homeAnswer}, before `maskDeep` with the same scrubber.
  */
 export function readyForMask(value: unknown, scrub?: TextScrubber): unknown {
   return beforeMask(value, { ...maskerWith(scrub), keepsUnseen: true });
@@ -137,49 +136,38 @@ export function maskSpecYaml(yamlText: string): string {
 // What Home answers with
 // ---------------------------------------------------------------------------
 
-/** A payload as a versioned route or stream sends it. */
-export function versionedAnswer(value: unknown, scrub?: TextScrubber): unknown {
+/**
+ * The one mask an answer about a harness goes through: made ready ({@link readyForMask}), then
+ * masked ({@link maskDeep}), with one scrubber. A text that is put on one line or cut for an
+ * answer goes through it first.
+ */
+export function homeAnswer(value: unknown, scrub?: TextScrubber): unknown {
   return maskDeep(readyForMask(value, scrub), scrub);
 }
 
-/** A payload as an older route sends it. */
-export function olderAnswer(value: unknown, scrub?: TextScrubber): unknown {
-  return maskDeep(value, scrub);
-}
-
-/** Every way Home sends a payload. */
-const ANSWERS = [versionedAnswer, olderAnswer] as const;
-
 /**
  * What Home shows of one text that is no document: an article's, a fact's, one value of a record.
- * The older routes mask such a text before they send it, so that is one way more.
+ * Some routes mask such a text before it goes through {@link homeAnswer}, so that is one way more.
  *
  * First consumer: `./masked-values`, which asks it what a person may be sending back.
  */
 export function servedText(text: string, scrub?: TextScrubber): readonly string[] {
-  return [
-    ...ANSWERS.map((answer) => String(answer(text, scrub))),
-    String(olderAnswer(maskText(text), scrub)),
-  ];
+  return [text, maskText(text)].map((each) => String(homeAnswer(each, scrub)));
 }
 
 /** A YAML file as Home shows it: the text of the file, and its settings as parsed. */
-export type ServedDocument = {
-  readonly texts: readonly string[];
-  readonly trees: readonly unknown[];
-};
+export type ServedDocument = { readonly text: string; readonly tree: unknown };
 
 /**
- * What Home shows of a YAML file, by every way it answers: the exits the routes themselves
- * send through, over the masked text of the file ({@link maskSpecYaml}) and over its tree.
+ * What Home shows of a YAML file: the exit its routes send through ({@link homeAnswer}),
+ * over the masked text of the file ({@link maskSpecYaml}) and over its tree.
  *
  * First consumer: `./masked-values`, which asks it what a person may be sending back.
  */
 export function servedDocument(text: string, tree: unknown, scrub?: TextScrubber): ServedDocument {
-  const masked = maskSpecYaml(text);
   return {
-    texts: ANSWERS.map((answer) => String(answer(masked, scrub))),
-    trees: ANSWERS.map((answer) => answer(tree, scrub)),
+    text: String(homeAnswer(maskSpecYaml(text), scrub)),
+    tree: homeAnswer(tree, scrub),
   };
 }
 

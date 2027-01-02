@@ -12,18 +12,20 @@
  * migrations and doctors can see at a glance what has been backfilled.
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { CrewhausError } from "@crewhaus/errors";
 import { MEMORY_SCHEMA_VERSION, type MemoryListItem, isMemoryEntry } from "@crewhaus/memory-store";
 import { type Migration, MigrationEngine } from "@crewhaus/migration-engine";
+import {
+  HARNESS_LOG_MAX_BYTES,
+  HarnessFileError,
+  harnessFile,
+  keepHarnessFile,
+  readHarnessFile,
+  requireHarnessFile,
+  rewritePrivateFile,
+} from "./harness-file";
 import { printable } from "./printable";
 
 export class MemoryCliError extends CrewhausError {
@@ -214,6 +216,8 @@ export type MigrateMemoriesReport = {
   readonly migrated: number;
   readonly skipped: number;
   readonly dryRun: boolean;
+  /** The files left as they are, each with the reason. Nothing is stamped then. */
+  readonly left: ReadonlyArray<{ readonly name: string; readonly reason: string }>;
   /** Absolute path of the stamped meta file (absent on dry runs). */
   readonly metaPath?: string;
 };
@@ -224,7 +228,9 @@ export type MigrateMemoriesReport = {
  * skipped, so a re-run migrates 0 and rewrites nothing. Non-entry lines
  * (tombstones, future line kinds, malformed junk) pass through VERBATIM —
  * this migration never destroys data. Writes are atomic (tmp + rename).
- * With `dryRun` no file is touched and no meta is stamped.
+ * With `dryRun` no file is touched and no meta is stamped. A store that is no
+ * regular file inside the harness, or is larger than is read, is left as it is
+ * and named in `left`; the others are migrated.
  */
 export function migrateMemories(
   rootDir: string,
@@ -235,12 +241,20 @@ export function migrateMemories(
   const memoriesDir = join(rootDir, MEMORIES_SUBDIR);
   const engine = createMemoryMigrationEngine();
   const files: MigrateMemoriesFileReport[] = [];
+  const left: Array<{ name: string; reason: string }> = [];
   let totalMigrated = 0;
   let totalSkipped = 0;
 
   for (const specName of listMemorySpecs(memoriesDir)) {
-    const filePath = join(memoriesDir, `${specName}.jsonl`);
-    const raw = readFileSync(filePath, "utf-8");
+    const name = `${specName}.jsonl`;
+    const at = harnessFile(rootDir, join(MEMORIES_SUBDIR, name));
+    const read = readHarnessFile(at, HARNESS_LOG_MAX_BYTES);
+    if (read === "absent") continue;
+    if ("refused" in read) {
+      left.push({ name, reason: read.refused });
+      continue;
+    }
+    const raw = read.text;
     const outLines: string[] = [];
     let migrated = 0;
     let skipped = 0;
@@ -273,25 +287,28 @@ export function migrateMemories(
       outLines.push(JSON.stringify(migratedEntry));
       migrated += 1;
     }
+    if (!dryRun && migrated > 0) {
+      const refused = rewritePrivateFile(at, `${outLines.join("\n")}\n`);
+      if (refused !== undefined) {
+        left.push({ name, reason: refused });
+        continue;
+      }
+    }
     files.push({ specName, migrated, skipped, passthrough });
     totalMigrated += migrated;
     totalSkipped += skipped;
-    if (!dryRun && migrated > 0) {
-      const tmpPath = `${filePath}.tmp`;
-      writeFileSync(tmpPath, outLines.length > 0 ? `${outLines.join("\n")}\n` : "", {
-        mode: 0o600,
-      });
-      renameSync(tmpPath, filePath);
-    }
   }
 
   // Dry runs write nothing; a harness with no memory files has nothing to
-  // stamp either (new stores write v2 natively).
-  if (dryRun || files.length === 0) {
-    return { files, migrated: totalMigrated, skipped: totalSkipped, dryRun };
+  // stamp either (new stores write v2 natively), and the stamp says all of them are done.
+  const report = { files, migrated: totalMigrated, skipped: totalSkipped, dryRun };
+  if (dryRun || files.length === 0 || left.length > 0) return { ...report, left };
+  try {
+    return { ...report, left, metaPath: stampMemoriesMeta(rootDir, now) };
+  } catch (err) {
+    if (!(err instanceof HarnessFileError)) throw err;
+    return { ...report, left: [{ name: "meta.json", reason: err.message }] };
   }
-  const metaPath = stampMemoriesMeta(rootDir, now);
-  return { files, migrated: totalMigrated, skipped: totalSkipped, dryRun, metaPath };
 }
 
 /**
@@ -299,12 +316,12 @@ export function migrateMemories(
  * absent; other top-level keys are preserved). Returns the meta path.
  */
 export function stampMemoriesMeta(rootDir: string, now: () => Date = () => new Date()): string {
-  const crewhausDir = join(rootDir, ".crewhaus");
-  const metaPath = join(crewhausDir, "meta.json");
+  const at = harnessFile(rootDir, join(".crewhaus", "meta.json"));
+  const text = requireHarnessFile(at);
   let meta: Record<string, unknown> = {};
-  if (existsSync(metaPath)) {
+  if (text !== undefined) {
     try {
-      const parsed = JSON.parse(readFileSync(metaPath, "utf-8")) as unknown;
+      const parsed = JSON.parse(text) as unknown;
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         meta = parsed as Record<string, unknown>;
       }
@@ -316,9 +333,8 @@ export function stampMemoriesMeta(rootDir: string, now: () => Date = () => new D
     schemaVersion: MEMORY_SCHEMA_VERSION,
     migratedAt: now().toISOString(),
   };
-  mkdirSync(crewhausDir, { recursive: true });
-  writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
-  return metaPath;
+  keepHarnessFile(at, `${JSON.stringify(meta, null, 2)}\n`);
+  return at.shown;
 }
 
 /** Render the `migrate memories` report, one line per file + a summary. */

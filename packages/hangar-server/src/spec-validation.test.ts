@@ -602,7 +602,14 @@ describe("every spec write and its preview use the schema the harness is checked
     expect(preview.status).toBe(200);
     expect(preview.body["applied"]).toBe(false);
     expect(typeof preview.body["rev"]).toBe("string");
-    const applied = await t.api(route, post({ confirm: true, expectedRev: preview.body["rev"] }));
+    const applied = await t.api(
+      route,
+      post({
+        confirm: true,
+        expectedRev: preview.body["rev"],
+        proposalRev: preview.body["proposalRev"],
+      }),
+    );
     expect(applied.status).toBe(200);
     expect(applied.body["applied"]).toBe(true);
     expect(readFileSync(join(dir, "crewhaus.yaml"), "utf8")).toContain("You help briefly.");

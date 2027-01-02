@@ -93,7 +93,42 @@ describe("the budget card's model", () => {
 
   test("the bar's name says it counts calls in progress", () => {
     expect(BUDGET_COPY.bar(42)).toBe("42% of the limit spent or held by calls in progress");
-    expect(SOURCE).toContain('"aria-label": BUDGET_COPY.bar(');
+    // The markup draws the model's bar and says the model's words.
+    expect(SOURCE).toContain("const { percent, label, partial } = model.bar;");
+  });
+
+  test("the bar shows what is known: exact, a floor, what is held, or nothing", () => {
+    const bar = (over: Record<string, unknown>) => budgetModel(fold(over)).bar;
+    // Every call had a price and every record was read: the rounded share, as ever.
+    expect(bar({ spentUsdMicros: 21_300_000 })).toEqual({
+      percent: 43,
+      label: "43% of the limit spent or held by calls in progress",
+      partial: false,
+    });
+    // Some calls had no price, or some records could not be read: a floor, rounded down.
+    for (const partly of [{ unknownCalls: 1 }, { truncated: true }, { gaps: 2 }]) {
+      expect(bar({ spentUsdMicros: 40_000_000, reservedUsdMicros: 2_300_000, ...partly })).toEqual({
+        percent: 84,
+        label: "At least 84% of the limit spent or held by calls in progress",
+        partial: true,
+      });
+      // 29 of 100 is 29: the amounts are multiplied before they are divided.
+      expect(bar({ spentUsdMicros: 14_500_000, ...partly })?.percent).toBe(29);
+    }
+    // No call had a price: only what calls in progress hold is known.
+    expect(bar({ spentUsdMicros: 0, reservedUsdMicros: 10_000_000, unknownCalls: 3 })).toEqual({
+      percent: 20,
+      label: "20% of the limit held by calls in progress; spend not known",
+      partial: true,
+    });
+    // …and with nothing held there is nothing to draw.
+    expect(bar({ spentUsdMicros: 0, unknownCalls: 3 })).toBeNull();
+    // Past the limit is full, and so is a limit of $0.
+    expect(bar({ spentUsdMicros: 60_000_000 })?.percent).toBe(100);
+    expect(bar({ capUsdMicros: 0, spentUsdMicros: 0 })?.percent).toBe(100);
+    // A state with no period has no bar at all.
+    expect("bar" in budgetModel(null)).toBe(false);
+    expect("bar" in budgetModel({ present: false, why: "no_period" })).toBe(false);
   });
 
   test("a spec that could not be read is unknown, never no limit", () => {

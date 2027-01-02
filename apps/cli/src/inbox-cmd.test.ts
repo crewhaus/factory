@@ -24,12 +24,14 @@ import { createCheckpointStore, newGraphRunId } from "@crewhaus/checkpoint-store
 import { mintRunId } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
 import { append, runsLedger } from "@crewhaus/control-records";
+import type { LocalIdentity } from "@crewhaus/control-service";
 import { openHangarRegistry } from "@crewhaus/harness-registry";
 import {
   createPendingApprovalStore,
   generateApprovalId,
   hashApprovalInput,
 } from "@crewhaus/session-store";
+import { linkLocalMember, setUpOwner } from "../../../packages/control-service/src/test-helpers";
 import { PLANTED_TEXT, noneRaw, rawMarks } from "./__fixtures__/display-controls";
 import { SHOW_NEEDS_ONE, runInboxCommand, whoOf } from "./inbox-cmd";
 
@@ -145,6 +147,32 @@ describe("crewhaus inbox", () => {
     // A harness with no members is its machine's user's: they allow it themselves.
     expect(text).toContain("grant-always:");
     expect(text).not.toContain("grant-propose:");
+  });
+
+  test("where Home's records name an owner, only they are offered a rule; anyone else asks them", async () => {
+    const a = harness("alpha");
+    await park(a.dir, { channel: "ops", text: "ship it" });
+    const hangarRoot = env["CREWHAUS_HANGAR_ROOT"] as string;
+    const [ana, rae] = ["ana", "rae"].map((username) => ({ username, hostname: "laptop" })) as [
+      LocalIdentity,
+      LocalIdentity,
+    ];
+    linkLocalMember(hangarRoot, rae, await setUpOwner(hangarRoot, ana));
+    const offered = async (identity: LocalIdentity, ...argv: string[]) => {
+      const { lines } = await runInboxCommand(argv, { env, now: () => NOW, identity });
+      const text = lines.join("\n");
+      return [/att_[0-9a-z]{26} grant-always/, /att_[0-9a-z]{26} grant-propose/].map((re) =>
+        re.test(text),
+      );
+    };
+    const before = treeOf(base);
+    const { lines } = await run(["list"]);
+    const ref = /att_[0-9a-z]{26}/.exec(lines.join("\n"))?.[0] as string;
+    for (const argv of [["list"], ["show", ref]]) {
+      expect([argv[0], await offered(ana, ...argv)]).toEqual([argv[0], [true, false]]);
+      expect([argv[0], await offered(rae, ...argv)]).toEqual([argv[0], [false, true]]);
+    }
+    expect(treeOf(base)).toEqual(before);
   });
 
   test("--json is the list Home's API answers, with what a harness sent masked", async () => {

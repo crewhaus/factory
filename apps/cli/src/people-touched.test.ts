@@ -233,7 +233,8 @@ describe("withoutTouched", () => {
     };
     const places =
       /SESSIONS_SUBDIR|SESSIONS_RELPATH|"sessions"|sessionJsonlPath|sessionLogPath|sessionsDir\b|rankedSessionLogs|listSessionIds|sessionIdsByRecency/;
-    const opens = /\b(?:readFileSync|readFile|openEventLog|createReadStream|Bun\.file)\(/;
+    const opens =
+      /\b(?:readFileSync|readFile|readHarnessFile|requireHarnessFile|openEventLog|createReadStream|Bun\.file)\(/;
     const starts = /^(?=(?:export )?(?:async )?function |(?:export )?const \w+ = (?:async )?\()/m;
     const sources = readdirSync(import.meta.dir).filter((name) => /(?<!\.test)\.ts$/.test(name));
     expect(sources.length).toBeGreaterThan(100);

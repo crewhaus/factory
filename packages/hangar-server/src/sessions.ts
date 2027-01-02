@@ -36,13 +36,12 @@ import {
   harnessSessionRoots,
   resolveHarnessSessionRoot,
 } from "@crewhaus/session-store";
-import { maskCredentialTokens } from "@crewhaus/spec-patch";
 import type { RequestAccess } from "./access";
 import { MAX_RAW_LINES, SESSION_ID_RE, SESSION_JSON_RE } from "./constants";
 import { readHarnessEnvFiles } from "./env-file";
 import { realOr } from "./harness-paths";
 import { readJsonCapped, readJsonlCapped } from "./jsonl";
-import { maskDeep } from "./mask";
+import { type TextScrubber, homeAnswer, maskDeep, maskText } from "./mask";
 import { resolveContained } from "./safety";
 
 export type SessionRootInfo = {
@@ -597,6 +596,9 @@ function markerKindOf(
   return "other";
 }
 
+/** For a reader that is given no scrubber. */
+const asItIs: TextScrubber = (text) => text;
+
 /** True when a session id string has the on-disk shape. */
 export function isSessionId(id: string): boolean {
   return SESSION_ID_RE.test(id);
@@ -607,9 +609,14 @@ export function isSessionId(id: string): boolean {
  * conversational turns, tool_use/tool_result pairs (with `isError`), and a
  * metadata gutter of side-channel kinds. Capped + torn-tolerant; text and
  * payloads pass the credential masker (defense in depth — transcripts are
- * the harness's own data, but a pasted key must still never render).
+ * the harness's own data, but a pasted key must still never render), each
+ * read whole by `scrub`, the harness's own scrubber, before it is masked.
  */
-export function readTranscript(sessionRoot: string, id: string): TranscriptView | undefined {
+export function readTranscript(
+  sessionRoot: string,
+  id: string,
+  scrub: TextScrubber = asItIs,
+): TranscriptView | undefined {
   // Containment even though `id` is shape-checked upstream: either file may
   // be a symlink pointing out of the session root.
   const logPath = resolveContained(sessionRoot, `${id}.jsonl`);
@@ -645,7 +652,7 @@ export function readTranscript(sessionRoot: string, id: string): TranscriptView 
         const call = tools[at] as TranscriptToolCall;
         tools[at] = {
           ...call,
-          result: maskDeep(b.content),
+          result: maskDeep(b.content, scrub),
           isError: b.is_error === true,
         };
       }
@@ -653,14 +660,15 @@ export function readTranscript(sessionRoot: string, id: string): TranscriptView 
         markers.push({
           line,
           kind: markerKindOf(p as Readonly<Record<string, unknown>>, lastSide),
-          text: maskCredentialTokens(flatText(textOfContent(p.content))),
+          // Masked as it was written, then put on one line.
+          text: flatText(String(homeAnswer(textOfContent(p.content), scrub))),
         });
         return;
       }
       const text = textOfContent(p.content);
       const toolResultOnly = blocks.length > 0 && blocks.every((b) => b.type === "tool_result");
       if (!toolResultOnly && (typeof p.content === "string" || text !== "")) {
-        turns.push({ role: "user", text: maskCredentialTokens(text), line });
+        turns.push({ role: "user", text: maskText(scrub(text)), line });
       }
       return;
     }
@@ -675,7 +683,7 @@ export function readTranscript(sessionRoot: string, id: string): TranscriptView 
             tools.push({
               toolUseId,
               name: b.name,
-              input: maskDeep(b.input),
+              input: maskDeep(b.input, scrub),
               line,
               isError: false,
             });
@@ -683,12 +691,12 @@ export function readTranscript(sessionRoot: string, id: string): TranscriptView 
         }
       }
       const text = textOfContent(content);
-      if (text !== "") turns.push({ role: "assistant", text: maskCredentialTokens(text), line });
+      if (text !== "") turns.push({ role: "assistant", text: maskText(scrub(text)), line });
       return;
     }
 
     if (GUTTER_KINDS.has(kind)) {
-      gutter.push({ kind, line, payload: maskDeep(payload) });
+      gutter.push({ kind, line, payload: maskDeep(payload, scrub) });
       return;
     }
 
@@ -746,7 +754,11 @@ function thinkingBlocks(obj: unknown, line: number): RawAnnotation[] {
 }
 
 /** The `?raw=1` escape hatch: capped raw lines, still masked, with thinking labelled. */
-export function readTranscriptRaw(sessionRoot: string, id: string): RawTranscript | undefined {
+export function readTranscriptRaw(
+  sessionRoot: string,
+  id: string,
+  scrub: TextScrubber = asItIs,
+): RawTranscript | undefined {
   const logPath = resolveContained(sessionRoot, `${id}.jsonl`);
   if (logPath === undefined) return undefined;
   if (!existsSync(logPath)) return undefined;
@@ -760,7 +772,7 @@ export function readTranscriptRaw(sessionRoot: string, id: string): RawTranscrip
   });
   return {
     id,
-    raw: read.rawLines.map((l) => maskCredentialTokens(l)),
+    raw: read.rawLines.map((l) => maskText(scrub(l))),
     annotations,
     truncated: read.truncated,
   };

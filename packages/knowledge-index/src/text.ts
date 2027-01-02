@@ -1,17 +1,17 @@
 /**
  * What the index keeps of a text: a title of at most 80 characters and a preview of at most
- * 280, both with anything credential-shaped masked before they are cut. Home masks again on
- * the way out, with the harness's own secrets.
+ * 280. The credentials that `maskText` and the knowledge detectors find are masked before either
+ * is cut. Home masks again on the way out, with the harness's own secrets.
  */
 import { maskKnowledgeSecrets } from "@crewhaus/harness-lifecycle/knowledge-sync";
-import { maskCredentialTokens } from "@crewhaus/spec-patch";
+import { maskText } from "@crewhaus/spec-patch";
 
 export const TITLE_MAX = 80;
 export const PREVIEW_MAX = 280;
 
 /** The text with credential-shaped runs masked, its lines kept. */
 export function maskedBody(text: string): string {
-  return maskKnowledgeSecrets(maskCredentialTokens(text));
+  return maskKnowledgeSecrets(maskText(text));
 }
 
 /** The text on one line with credential-shaped runs masked. */

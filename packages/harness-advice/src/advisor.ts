@@ -187,7 +187,20 @@ export type AdvisorInputs = {
   /** The pending approvals, or `null` when they could not be read (nothing is raised). */
   readonly pendingApprovals: PendingApprovalsInput | null;
   /** `spentUsd` is `null` when spend is unknown (the sessions folder is unreachable). */
-  readonly budget: { readonly declaredUsd: number | null; readonly spentUsd: number | null };
+  readonly budget: {
+    readonly declaredUsd: number | null;
+    readonly spentUsd: number | null;
+    /**
+     * How many of the calls behind `spentUsd` had no price. Above 0, `spentUsd` is a
+     * floor and every item about it says "at least". Absent reads as 0.
+     */
+    readonly unpricedCalls?: number;
+    /**
+     * A log behind `spentUsd` was too long to read whole, so `spentUsd` is a floor in the
+     * same way. Absent reads as false.
+     */
+    readonly partlyRead?: boolean;
+  };
   readonly adviceProposals: number;
   readonly overdueDreams: readonly string[];
   // ---- 0.6.0 — the hybrid-routing signals ---------------------------------
@@ -263,6 +276,12 @@ export type RoleSpendInput = {
   readonly totalUsdMicros: number;
   /** role → priced micros, from `foldHarnessCosts().byRole`. */
   readonly byRole: Readonly<Record<string, number>>;
+  /** How many calls had no price, so their cost is in none of the figures above. Absent reads as 0. */
+  readonly unpricedCalls?: number;
+  /** role → how many of its calls had no price. Absent reads as none. */
+  readonly unpricedByRole?: Readonly<Record<string, number>>;
+  /** A log behind these figures was too long to read whole. Absent reads as false. */
+  readonly partlyRead?: boolean;
 };
 
 export type SunsetInput = {
@@ -302,6 +321,44 @@ export const ESCALATION_RATE_CEILING = 0.3;
 
 /** Roles whose spend is auxiliary to the turn the user is waiting on. */
 const JUDGE_ROLES = ["judge", "committee"] as const;
+
+/**
+ * `part` of `whole` as a whole percentage that is never more than the truth, for an
+ * "at least N%". Both are integers (micro-dollars), and the multiplication comes
+ * first, so 29 of 100 is 29 and not 28.
+ */
+const floorPercent = (part: number, whole: number): number => Math.floor((part * 100) / whole);
+
+/**
+ * `at least $X` for a spend known only in part, never more than the truth: rounded down to
+ * the cent, and below one cent written out in full, because "at least $0.00" says nothing.
+ */
+export function atLeastUsd(micros: number): string {
+  const cents = Math.floor(micros / 10_000);
+  const dollars =
+    cents > 0 || micros <= 0
+      ? (cents / 100).toFixed(2)
+      : (micros / 1_000_000).toFixed(6).replace(/0+$/, "");
+  return `at least $${dollars}`;
+}
+
+/**
+ * What the judge's share of the spend is known to be. `exact`: every call had a
+ * price. `floor`: only the judge's own calls had none, so its true share is at least
+ * the priced one (the missing cost adds to both sides). `unknown`: another role's call
+ * had no price, or one that no role accounts for, or a log was not read whole, and the
+ * missing cost could be any part.
+ */
+function judgeShareBasis(roleSpend: RoleSpendInput): "exact" | "floor" | "unknown" {
+  if (roleSpend.partlyRead === true) return "unknown";
+  const byRole = roleSpend.unpricedByRole ?? {};
+  let placed = 0;
+  for (const n of Object.values(byRole)) placed += n;
+  let judges = 0;
+  for (const role of JUDGE_ROLES) judges += byRole[role] ?? 0;
+  if (Math.max(placed, roleSpend.unpricedCalls ?? 0) > judges) return "unknown";
+  return judges > 0 ? "floor" : "exact";
+}
 
 /**
  * Inputs → open items, worst first. Pure. The ordering inside a severity
@@ -471,7 +528,12 @@ export function deriveAdvisorItems(
 
   // --- is it spending safely ----------------------------------------------
   // Unknown spend opens no budget item: it is neither near a limit nor none.
+  // With some calls unpriced, or a log read only in part, the spend is a floor, and each
+  // item says "at least".
   const { declaredUsd, spentUsd } = inputs.budget;
+  const spendIsFloor = (inputs.budget.unpricedCalls ?? 0) > 0 || inputs.budget.partlyRead === true;
+  const spentMicros = Math.round((spentUsd ?? 0) * 1_000_000);
+  const spent = spendIsFloor ? atLeastUsd(spentMicros) : `$${(spentUsd ?? 0).toFixed(2)}`;
   if (spentUsd !== null && declaredUsd !== null && declaredUsd > 0) {
     const ratio = spentUsd / declaredUsd;
     if (ratio >= 1) {
@@ -479,7 +541,7 @@ export function deriveAdvisorItems(
         id: `budget-exceeded-${BUDGET_PERIOD}`,
         severity: "critical",
         title: "spend has exceeded the declared budget",
-        detail: `$${spentUsd.toFixed(2)} spent against a $${declaredUsd.toFixed(2)} budget`,
+        detail: `${spent} spent against a $${declaredUsd.toFixed(2)} budget`,
         explain:
           "the budget: block is the ceiling you declared for this harness — past it, the runtime's on_exceed ladder decides what still runs",
         guidance: "review the per-model breakdown on Costs, then raise the ceiling or cut a model",
@@ -491,8 +553,10 @@ export function deriveAdvisorItems(
       open({
         id: `budget-near-${Math.min(9, Math.floor(ratio * 10))}-${BUDGET_PERIOD}`,
         severity: "warn",
-        title: `spend is at ${Math.round(ratio * 100)}% of the declared budget`,
-        detail: `$${spentUsd.toFixed(2)} of $${declaredUsd.toFixed(2)}`,
+        title: spendIsFloor
+          ? `spend is at least ${floorPercent(spentMicros, Math.round(declaredUsd * 1_000_000))}% of the declared budget`
+          : `spend is at ${Math.round(ratio * 100)}% of the declared budget`,
+        detail: `${spent} of $${declaredUsd.toFixed(2)}`,
         explain: "at 100% the on_exceed ladder engages — decide now, not at the cliff",
         guidance: "check which model is spending on Costs; a model-usage report shows the split",
         screen: "costs",
@@ -505,7 +569,7 @@ export function deriveAdvisorItems(
       id: "budget-absent",
       severity: "suggestion",
       title: "no budget declared, and this harness is spending",
-      detail: `$${spentUsd.toFixed(2)} recorded with no budget: block in the spec`,
+      detail: `${spent} recorded with no budget: block in the spec`,
       explain: "a budget: block is the only thing that caps a runaway loop's spend",
       guidance: "declare budget: { usd: <ceiling> } in the spec (a human-owned path — use propose)",
       screen: "costs",
@@ -677,10 +741,12 @@ export function deriveAdvisorItems(
     }
   }
 
-  // Unknown spend has no judge share to measure.
+  // Unknown spend has no judge share to measure, and neither has a spend where the
+  // unknown part could be the worker's.
   const roleSpend = inputs.roleSpend;
   const spendTotal = roleSpend?.totalUsdMicros ?? 0;
-  if (roleSpend !== null && spendTotal > 0) {
+  const shareBasis = roleSpend === null ? "unknown" : judgeShareBasis(roleSpend);
+  if (roleSpend !== null && spendTotal > 0 && shareBasis !== "unknown") {
     let auxiliary = 0;
     for (const role of JUDGE_ROLES) auxiliary += roleSpend.byRole[role] ?? 0;
     const share = auxiliary / spendTotal;
@@ -688,8 +754,11 @@ export function deriveAdvisorItems(
       open({
         id: "judge-spend-dominates",
         severity: "warn",
-        title: `the judge is ${Math.round(share * 100)}% of this harness's spend`,
-        detail: `$${(auxiliary / 1_000_000).toFixed(4)} of $${(spendTotal / 1_000_000).toFixed(4)} went to grading rather than answering`,
+        title:
+          shareBasis === "floor"
+            ? `the judge is at least ${floorPercent(auxiliary, spendTotal)}% of this harness's spend`
+            : `the judge is ${Math.round(share * 100)}% of this harness's spend`,
+        detail: `$${(auxiliary / 1_000_000).toFixed(4)} of $${(spendTotal / 1_000_000).toFixed(4)}${shareBasis === "floor" ? " in priced calls" : ""} went to grading rather than answering`,
         explain:
           "grading every turn with a strong judge can cost more than answering with one — which inverts the whole point of a cheap-worker topology",
         guidance:

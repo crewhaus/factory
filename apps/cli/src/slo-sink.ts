@@ -28,7 +28,10 @@
  * deployment-controller `rollback` when a spec-registry + `slo.rollback` target
  * are present.
  */
+import { join } from "node:path";
 import type { SloMitigationEvent, SloMitigationSink } from "@crewhaus/runtime-core";
+import { SHARED_FILE_MODE, harnessFile, writeHarnessFile } from "./harness-file";
+import { printable } from "./printable";
 
 /** Minimal audit seam — structurally satisfied by `@crewhaus/audit-log`. */
 export type SloAuditSink = {
@@ -136,6 +139,19 @@ export function intakeGatePayload(
   now = Date.now(),
 ): IntakeGateFile {
   return { version: 1, paused, ...(reason !== "" ? { reason } : {}), ts: now };
+}
+
+/**
+ * Write the intake gate of the harness in `harnessDir`, a regular file inside it. Answers
+ * what happened, as the run prints it; the run goes on when it was not written.
+ */
+export function writeIntakeGate(harnessDir: string, paused: boolean, reason: string): string {
+  const gate = harnessFile(harnessDir, join(".crewhaus", "slo", "intake.json"));
+  const text = `${JSON.stringify(intakeGatePayload(paused, reason), null, 2)}\n`;
+  const refused = writeHarnessFile(gate, text, SHARED_FILE_MODE);
+  return refused === undefined
+    ? `intake ${paused ? "PAUSED" : "resumed"} → ${gate.shown} (${reason})`
+    : `intake is not ${paused ? "paused" : "resumed"}: ${printable(refused)}`;
 }
 
 /**

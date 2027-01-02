@@ -16,7 +16,8 @@
  *   New entries follow the reader only while they are at the bottom; scrolled up,
  *   nothing moves and "N new events — Jump to latest" says what arrived. A stream
  *   that pauses or drops is opened again from the last frame it sent (`followRun`);
- *   one that is refused says that live updates stopped.
+ *   one that ends first asks whether the run has ended, and is opened again only when it
+ *   has not; one that is refused says that live updates stopped.
  * - **Links.** Every entry has "Copy link", which opens the timeline at it; "Why did
  *   this happen?" where it is a step; "Context used" on a model call.
  * - **Play back** steps through the whole record, oldest first, reading timeline pages
@@ -74,31 +75,48 @@ export const LIVE_STOPPED = Object.freeze({
 /**
  * What the end of the Timeline's live stream means: `"stop"` (this side closed it, or
  * the run ended), `"refused"` (said once, never tried again: a refusal, or the stream
- * said the session ended) or `"retry"` (a pause at a cap, a new execution of the run,
- * or a drop: opened again from the last frame). `reason` is the stream's own:
- * `"ended"`, `"dropped"`, `"closed"` or `"refused:<status>"`.
+ * said the session ended), `"check"` (it ended and sent no frame that says the run has:
+ * the run's summary is read to know) or `"retry"` (a pause at a cap, a new execution of
+ * the run, or a drop: opened again from the last frame). `reason` is the stream's own:
+ * `"ended"`, `"dropped"`, `"closed"` or `"refused:<status>"`; `paused` says it sent a
+ * pause before it ended.
  */
-export function liveStreamNext({ reason, ended = false, aborted = false, signedOut = false }) {
+export function liveStreamNext({
+  reason,
+  ended = false,
+  aborted = false,
+  signedOut = false,
+  paused = false,
+}) {
   if (aborted || ended || reason === "closed") return "stop";
   if (signedOut) return "refused";
   if (typeof reason === "string" && reason.startsWith("refused:")) return "refused";
-  return "retry";
+  return reason === "ended" && !paused ? "check" : "retry";
 }
 
 /**
  * Follow a run's stream while it goes on. A summary whose status is final opens
  * nothing (answers null). Each frame but a pause reaches `onFrame`; a terminal run
- * event closes the stream after it. When the stream ends for any other reason it is
- * opened again after a doubling wait, with `lastEventId` set to the last frame's id
- * (a pause's `resumeFrom` when it names one), so nothing is read twice. A refusal
- * reaches `onStopped(reason)` once. `open` is `openRunStream`'s shape; the timers are
- * injected. Answers `{stop, cursor}`.
+ * event closes the stream after it. A stream that pauses or drops is opened again
+ * after a wait, with `lastEventId` set to the last frame's id (a pause's `resumeFrom`
+ * when it names one), so nothing is read twice. The wait doubles from one try to the
+ * next, and starts over only once a frame has moved the reader on: a pause, or an
+ * entry of the record. A gap is neither.
+ *
+ * One that ends by itself asks `reread()` (the run's summary again, in `call`'s shape):
+ *  - the run has ended: `onFrame(null)` once ("the run has ended, read once more"), and
+ *    nothing is opened again;
+ *  - the read is refused: `onStopped("refused:<status>")`, as for a refused stream;
+ *  - the run goes on, or its state could not be read: opened again after the wait.
+ * A refusal reaches `onStopped(reason)` once. `open` is `openRunStream`'s shape; the
+ * timers are injected. Answers `{stop, cursor}`.
  */
 export function followRun({
   summary,
   open,
   onFrame,
   onStopped,
+  reread = async () => null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (handle) => clearTimeout(handle),
   retry = LIVE_RETRY,
@@ -111,19 +129,47 @@ export function followRun({
   let attempt = 0;
   let stream = null;
   let timer = null;
+  const openLater = () => {
+    attempt += 1;
+    const wait = Math.min(retry.maxMs, retry.firstMs * 2 ** (attempt - 1));
+    timer = setTimer(() => {
+      timer = null;
+      connect();
+    }, wait);
+  };
+  /** The stream ended and did not say that the run has: ask, once. */
+  const check = async () => {
+    let answer = null;
+    try {
+      answer = await reread();
+    } catch {
+      // Not knowing is not an end: the stream is opened again.
+    }
+    if (stopped) return;
+    if (answer?.ok === true && isFinalStatus(answer.body)) {
+      ended = true;
+      onFrame(null);
+    } else if (answer?.ok === false && answer.status > 0 && answer.status < 500) {
+      onStopped?.(`refused:${answer.status}`);
+    } else openLater();
+  };
   const connect = () => {
     if (stopped) return;
+    let paused = false;
     const handle = open({
       lastEventId: cursor,
       onFrame: (frame) => {
         if (stopped || ended) return;
-        attempt = 0;
         const id = typeof frame?.id === "string" && frame.id !== "" ? frame.id : null;
         if (frame?.event === "stream.pause") {
+          attempt = 0;
+          paused = true;
           const from = frame.data?.payload?.resumeFrom;
           cursor = typeof from === "string" && from !== "" ? from : (id ?? cursor);
           return;
         }
+        // A gap is no entry of the record: it never starts the wait over.
+        if (id !== null && id !== cursor && frame.event !== "stream.gap") attempt = 0;
         if (id !== null) cursor = id;
         if (frame?.event === "auth.expired" || frame?.event === "auth.revoked") {
           signedOut = true;
@@ -136,18 +182,10 @@ export function followRun({
       },
       onEnd: (reason) => {
         stream = null;
-        const next = liveStreamNext({ reason, ended, aborted: stopped, signedOut });
-        if (next === "stop") return;
-        if (next === "refused") {
-          onStopped?.(signedOut ? "signed-out" : reason);
-          return;
-        }
-        attempt += 1;
-        const wait = Math.min(retry.maxMs, retry.firstMs * 2 ** (attempt - 1));
-        timer = setTimer(() => {
-          timer = null;
-          connect();
-        }, wait);
+        const next = liveStreamNext({ reason, ended, aborted: stopped, signedOut, paused });
+        if (next === "refused") onStopped?.(signedOut ? "signed-out" : reason);
+        else if (next === "check") void check();
+        else if (next === "retry") openLater();
       },
     });
     stream = handle;
@@ -726,14 +764,14 @@ export async function mountRunTab(content, ctx) {
   else if (target !== null) await openAt(target);
 
   // Live: only while the run has not ended, and the stream only nudges a read.
-  const summary = await v1Call("inspect.summary", {
-    params: { run: ctx.run },
-    query: { harness: ctx.harness },
-  });
+  const readSummary = () =>
+    v1Call("inspect.summary", { params: { run: ctx.run }, query: { harness: ctx.harness } });
+  const summary = await readSummary();
   if (ctx.signal.aborted || !summary.ok) return;
   const live = followRun({
     summary: summary.body,
     open: (opts) => openRunStream({ run: ctx.run, harness: ctx.harness, ...opts }),
+    reread: readSummary,
     // A frame only nudges; the run's end makes one last read.
     onFrame: () => timeline.nudge(merged),
     onStopped: (reason) => {

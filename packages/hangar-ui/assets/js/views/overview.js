@@ -26,7 +26,14 @@ import {
 } from "../util.js";
 import { availabilityCard } from "./availability.js";
 import { budgetCard } from "./budget.js";
-import { COSTS_UNREACHABLE, dayRow, totalText } from "./costs.js";
+import {
+  COSTS_UNREACHABLE,
+  PARTLY_READ_NOTE,
+  addPriceLine,
+  dayRow,
+  partlyRead,
+  totalText,
+} from "./costs.js";
 import { qualityCard, v1OverviewCards } from "./overview-cards.js";
 import { procCard } from "./proc.js";
 
@@ -242,7 +249,8 @@ export function costCard(payload) {
   if (costs !== null && typeof costs.unknown === "string" && costs.unknown !== "") {
     return card("Spend (7d)", emptyFor(COSTS_UNREACHABLE));
   }
-  if (costs === null || (costs.calls === 0 && days.every((d) => d.usdMicros === 0))) {
+  const inPart = partlyRead(costs);
+  if (costs === null || (costs.calls === 0 && !inPart && days.every((d) => d.usdMicros === 0))) {
     return card(
       "Spend (7d)",
       emptyState("No cost data yet. Cost tracking is on by default.", "crewhaus run crewhaus.yaml"),
@@ -250,15 +258,19 @@ export function costCard(payload) {
   }
   // A day with no figure is unknown, never $0; one whose calls had no price says so.
   const rows = days.slice(-7).map(dayRow);
-  const unpriced = days.slice(-7).reduce((n, d) => n + (Number(d.unpricedCalls) || 0), 0);
   return card("Spend (7d)", [
     el("div", { class: "big-stat" }, [
-      el("span", { class: "stat-num", text: totalText(costs.spend7dUsdMicros, unpriced) }),
+      el("span", {
+        class: "stat-num",
+        text: totalText(costs.spend7dUsdMicros, costs.unpricedCalls7d, costs.calls7d, inPart),
+      }),
     ]),
     chart(chartModel({ kind: "bars", title: "Spend per day", rows, format: fmtUsd, noun: "day" }), {
       labelHead: "Day",
       valueHead: "Spend",
     }),
+    costs.unpricedCalls7d > 0 ? addPriceLine() : null,
+    inPart ? el("p", { class: "muted", text: PARTLY_READ_NOTE }) : null,
   ]);
 }
 

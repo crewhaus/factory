@@ -141,11 +141,18 @@ export type ToolApprovalDeps = {
   readonly now: () => number;
   /** The approver projection reader; the default caches for one second. */
   readonly approvers?: (harnessDir: string) => ApproverRead;
+  /** See {@link Judged}. */
+  readonly ownsHome?: (who: ApprovalPrincipal) => boolean;
 };
 
 type Judged = {
   readonly approvers: (harnessDir: string) => ApproverRead;
   readonly now: () => number;
+  /**
+   * Whether the person owns the Home this is decided in, asked where a harness has no list
+   * of who may approve. Not given: nobody does.
+   */
+  readonly ownsHome?: (who: ApprovalPrincipal) => boolean;
 };
 
 /** Why a call cannot become a standing rule, in words. */
@@ -182,9 +189,10 @@ export function authorizerFor(
 }
 
 /**
- * Whether `who` may make and end standing rules on the harness: anyone in single-owner
- * mode, the owner on a governed harness, never a service, and nobody when the projection
- * cannot be read.
+ * Whether `who` may make and end standing rules on the harness: its owner. A harness with
+ * an approver projection has the owner that names. One without is its Home's owner's, as
+ * `ownsHome` answers it: where no owner is on record, a caller whom no record names is the
+ * owner. Never a service, and nobody when the projection or the records cannot be read.
  */
 export function mayManage(
   harnessDir: string | undefined,
@@ -193,7 +201,7 @@ export function mayManage(
 ): boolean {
   if (harnessDir === undefined || who.service === true) return false;
   const read = deps.approvers(harnessDir);
-  if (read.state === "absent") return true;
+  if (read.state === "absent") return deps.ownsHome?.(who) === true;
   if (read.state !== "present" || who.principal === undefined) return false;
   return memberMayDecide(read.projection, who.principal, "owner", deps.now());
 }
@@ -261,7 +269,12 @@ export async function resolveToolApproval(
   if (!APPROVAL_ID_RE.test(request.ref)) {
     return { outcome: "invalid", record: null, reason: `"${request.ref}" is not an approval id` };
   }
-  const judged: Judged = { approvers: deps.approvers ?? readApproverProjection, now: deps.now };
+  const { now, ownsHome } = deps;
+  const judged: Judged = {
+    approvers: deps.approvers ?? readApproverProjection,
+    now,
+    ...(ownsHome !== undefined ? { ownsHome } : {}),
+  };
   const { harnessDir, who } = request;
   const root = request.rootDir;
   const always = request.always === true;

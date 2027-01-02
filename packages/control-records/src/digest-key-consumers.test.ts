@@ -20,6 +20,11 @@ type Row = {
 
 const CONSUMERS: readonly Row[] = [
   {
+    file: "packages/hangar-server/src/feedback-ops.ts",
+    calls: 1,
+    why: "The revision of a suggestion, which a confirm sends back; none is stored.",
+  },
+  {
     file: "packages/hangar-server/src/v1/knowledge-thredz.ts",
     calls: 1,
     why: "The digest of each field a command may have set, on its receipt.",

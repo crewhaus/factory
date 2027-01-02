@@ -4,7 +4,15 @@
  * No model / credentials needed.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLANTED, noneRaw, rawMarks } from "./__fixtures__/display-controls";
@@ -171,13 +179,13 @@ function writeRatedSession(root: string, correction?: string): void {
 }
 
 /** A `.crewhaus/feedback` record. */
-function writeFiledRecord(root: string, correction: string): void {
+function writeFiledRecord(root: string, correction: string, sessionId = S2): void {
   const dir = join(root, ".crewhaus", "feedback");
   mkdirSync(dir, { recursive: true });
   const record = {
     schemaVersion: 1,
     id: "fb_filed",
-    sessionId: S2,
+    sessionId,
     turnNumber: 1,
     modality: "comment",
     rating: {},
@@ -290,3 +298,131 @@ describe("lessons update shows mined text with its controls escaped", () => {
     expect(rawMarks(retired.stdout)).toEqual([...noneRaw]);
   }, 20_000);
 });
+
+describe.skipIf(process.platform === "win32")(
+  "lessons and preferences stay inside the harness",
+  () => {
+    const S3 = "sess_00000000000000f3";
+    const LEARNED = "releases come from the main branch";
+    /** A harness whose operator "ops" and a filed "guest" each left a correction. */
+    const learned = (): { root: string; kept: string; prefs: string; lessons: string } => {
+      const root = newTempRoot();
+      writeMinimalSpec(root);
+      writeRatedSession(root, LEARNED);
+      writeFileSync(
+        join(root, ".crewhaus", "sessions", `${S3}.jsonl`),
+        `${[
+          { kind: "user_message", payload: { content: "what is the port?" } },
+          { kind: "assistant_message", payload: { content: [{ type: "text", text: "80" }] } },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join("\n")}\n`,
+      );
+      writeFiledRecord(root, "the port is 8080", S3);
+      const outside = newTempRoot();
+      const kept = join(outside, "kept.md");
+      writeFileSync(kept, "kept\n");
+      return {
+        root,
+        kept,
+        prefs: join(root, ".crewhaus", "preferences"),
+        lessons: join(root, "LESSONS.md"),
+      };
+    };
+    const update = (root: string, ...more: string[]) =>
+      runCli(["lessons", "update", "--sessions", "all", ...more], root);
+
+    test("a preference file that is a link is left as it is and counted, and the rest is written", async () => {
+      const h = learned();
+      mkdirSync(h.prefs, { recursive: true });
+      symlinkSync(h.kept, join(h.prefs, "guest.md"));
+      const run = await update(h.root, "--yes");
+      expect(run.exitCode).toBe(1);
+      expect(run.stderr).toContain("[lessons] 1 preference file left as it is:\n");
+      expect(run.stderr).toMatch(/guest\.md" .*link/);
+      expect(run.stdout).not.toMatch(/new in .*guest\.md/);
+      expect(run.stdout).toContain("[lessons] wrote 1 per-user preference file(s)");
+      expect(readFileSync(h.kept, "utf-8")).toBe("kept\n");
+      expect(readFileSync(h.lessons, "utf-8")).toContain(LEARNED);
+      expect(readFileSync(join(h.prefs, "ops.md"), "utf-8")).toContain(LEARNED);
+    }, 30_000);
+
+    test("the count that --yes is asked for holds nothing of a file that is left out", async () => {
+      const both = await update(learned().root);
+      const h = learned();
+      mkdirSync(h.prefs, { recursive: true });
+      symlinkSync(h.kept, join(h.prefs, "guest.md"));
+      const one = await update(h.root);
+      const count = (said: string): number => Number(/refused: (\d+) of/.exec(said)?.[1]);
+      expect(count(both.stderr)).toBeGreaterThan(0);
+      expect(count(one.stderr)).toBe(count(both.stderr) - 1);
+    }, 90_000); // starts the command line twice
+
+    test("a FIFO in the place of a preference file ends nothing early and is waited for by nobody", async () => {
+      const h = learned();
+      mkdirSync(h.prefs, { recursive: true });
+      expect(await Bun.spawn(["mkfifo", join(h.prefs, "ops.md")]).exited).toBe(0);
+      const run = await update(h.root, "--yes");
+      expect(run.exitCode).toBe(1);
+      expect(run.stderr).toContain("[lessons] 1 preference file left as it is:");
+      expect(readFileSync(join(h.prefs, "guest.md"), "utf-8")).toContain("8080");
+    }, 30_000); // a command that waited for the pipe would run out of this
+
+    test("a folder of preferences that leads out is refused for each file in it", async () => {
+      const h = learned();
+      symlinkSync(join(h.kept, ".."), h.prefs);
+      const run = await update(h.root, "--yes");
+      expect(run.exitCode).toBe(1);
+      expect(run.stderr).toContain("[lessons] 2 preference files left as they are:");
+      expect(existsSync(join(h.kept, "..", "ops.md"))).toBe(false);
+      expect(readFileSync(h.lessons, "utf-8")).toContain(LEARNED);
+    }, 30_000);
+
+    for (const [what, place] of [
+      ["LESSONS.md", "LESSONS.md"],
+      ["the list of retired lessons", join(".crewhaus", "lessons", "retired.jsonl")],
+    ] as const) {
+      test(`${what} that is a link ends the command, and nothing is written`, async () => {
+        const h = learned();
+        mkdirSync(join(h.root, ".crewhaus", "lessons"), { recursive: true });
+        symlinkSync(h.kept, join(h.root, place));
+        const run = await update(h.root, "--yes");
+        expect(run.exitCode).toBe(1);
+        expect(run.stderr).toMatch(/link.*Nothing was written\./);
+        expect(run.stdout).not.toContain("new in");
+        expect(readFileSync(h.kept, "utf-8")).toBe("kept\n");
+        expect(existsSync(join(h.root, ".crewhaus", "lessons", "provenance.jsonl"))).toBe(false);
+        expect(existsSync(h.prefs)).toBe(false);
+        if (place !== "LESSONS.md") expect(existsSync(h.lessons)).toBe(false);
+      }, 30_000);
+    }
+
+    test("retire takes a lesson out of a regular file only, and records nothing otherwise", async () => {
+      const h = learned();
+      expect((await update(h.root, "--yes")).exitCode).toBe(0);
+      const before = readFileSync(h.lessons, "utf-8");
+      const unknown = await runCli(["lessons", "retire", `l${"0".repeat(16)}`], h.root);
+      const id = /\n {2}(l[0-9a-f]{16}) /.exec(unknown.stderr)?.[1] ?? "";
+      const named = join(h.root, "named.md");
+      symlinkSync("LESSONS.md", named);
+      const byName = await runCli(["lessons", "retire", id, "-o", named], h.root);
+      expect([byName.exitCode, byName.stderr]).toEqual([1, expect.stringContaining("link")]);
+      const retired = join(h.root, ".crewhaus", "lessons", "retired.jsonl");
+      expect(existsSync(retired)).toBe(false);
+      symlinkSync(h.kept, retired);
+      const noList = await runCli(["lessons", "retire", id], h.root);
+      expect([noList.exitCode, noList.stderr]).toEqual([1, expect.stringContaining("link")]);
+      expect(readFileSync(h.lessons, "utf-8")).toBe(before);
+      expect(readFileSync(h.kept, "utf-8")).toBe("kept\n");
+    }, 90_000); // starts the command line four times
+
+    test("-o names a file elsewhere", async () => {
+      const h = learned();
+      const out = join(h.kept, "..", "new", "lessons.md");
+      const run = await update(h.root, "--yes", "-o", out);
+      expect([run.exitCode, run.stderr]).toEqual([0, ""]);
+      expect(readFileSync(out, "utf-8")).toContain(LEARNED);
+      expect(existsSync(h.lessons)).toBe(false);
+    }, 30_000);
+  },
+);

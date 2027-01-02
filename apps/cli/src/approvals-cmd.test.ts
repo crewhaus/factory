@@ -1426,8 +1426,38 @@ describe("permissions suggest --apply on a harness with an approver list", () =>
     expect(said).toContain("Needs the owner.");
     expect(settingsApplyGate(r.harness, deps(OWNER_USER))).toBeUndefined();
     expect(readFileSync(settings).equals(before)).toBe(true);
-    // With no approver list, the harness is its single owner's.
-    expect(settingsApplyGate(tmp("approvals-plain-"), deps(STRANGER))).toBeUndefined();
+  }, 30_000);
+
+  test("with no list it is the Home's owner's, and the file keeps its bytes for anyone else", async () => {
+    const { hangarRoot, owner } = await home();
+    linkMember(hangarRoot, MEMBER_USER, owner);
+    const r = rig(hangarRoot);
+    const settings = join(r.harness, ".crewhaus", "settings.json");
+    mkdirSync(join(r.harness, ".crewhaus"), { recursive: true });
+    writeFileSync(settings, "{}\n");
+    const gate = (at: string, identity: LocalIdentity) =>
+      settingsApplyGate(r.harness, {
+        control: directControl({ env: { ...r.env, CREWHAUS_HANGAR_ROOT: at }, identity }),
+        identity,
+        stderr: () => {},
+      });
+    expect(gate(hangarRoot, OWNER_USER)).toBeUndefined();
+    for (const other of [MEMBER_USER, STRANGER]) expect(gate(hangarRoot, other)).toBe(51);
+    // A computer whose Home knows nobody is its local user's.
+    expect(gate(join(tmp("approvals-nobody-"), "hangar"), STRANGER)).toBeUndefined();
+
+    // The same for a rule made from a request.
+    const p = await park(sessionsOf(r.harness));
+    const asked = await r.run(["grant", p.id, "--always"], { identity: MEMBER_USER });
+    expect(asked.code).toBe(0);
+    expect(readFileSync(settings, "utf8")).toBe("{}\n");
+    const rules = readStandingRules(r.harness);
+    expect(rules.state === "present" ? rules.rows : []).toEqual([]);
+    const proposals = readProposals(r.harness);
+    expect(proposals.state === "present" && proposals.rows.length).toBe(1);
+
+    writeFileSync(join(hangarRoot, "access", "grants.jsonl"), "{not json\n");
+    expect(gate(hangarRoot, OWNER_USER)).toBe(51);
   }, 30_000);
 });
 

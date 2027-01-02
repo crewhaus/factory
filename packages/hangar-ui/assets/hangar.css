@@ -1804,6 +1804,17 @@ dialog.modal::backdrop {
   min-width: min(220px, 100%);
   max-width: 100%;
 }
+/* A status stands here before it says anything, for a screen reader: it takes no room empty. */
+.job-action > [role="status"] {
+  margin: 0;
+}
+/* An error text or a note under a figure in a table: it wraps, and never widens the row. */
+.recorded-words {
+  min-width: 16ch;
+  max-width: 60ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 /* Inside a dense table the twin must not widen the row — it scrolls itself. */
 .fleet .job-action {
   min-width: 0;
@@ -1903,6 +1914,13 @@ dialog.modal::backdrop {
   margin-top: 4px;
 }
 /* What a harness sent and its commands wrap inside the card: the page reflows at 320 px. */
+/* The whole value a suggestion would write: it wraps, so no end of a line is out of sight. */
+.proposal-value {
+  margin: 0;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .attention-body pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

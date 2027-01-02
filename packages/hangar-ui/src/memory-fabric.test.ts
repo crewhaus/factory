@@ -297,14 +297,14 @@ describe("editorGate", () => {
     );
   });
 
-  test("the marks are the ones the server leaves", () => {
+  test("the marks are the ones the server leaves, but for a space in a name", () => {
     const pattern = (path: string): string => {
       const source = readFileSync(new URL(path, import.meta.url), "utf8");
       return /\nconst MARK_RE = (\/.+\/);\n/.exec(source)?.[1] ?? `no MARK_RE in ${path}`;
     };
-    expect(pattern("../assets/js/ui/marks.js")).toBe(
-      pattern("../../hangar-server/src/masked-values.ts"),
-    );
+    const server = pattern("../../hangar-server/src/masked-values.ts");
+    expect(server).toContain("«[^«»]+»");
+    expect(pattern("../assets/js/ui/marks.js")).toBe(server.replace("«[^«»]+»", "«[^«»\\s]+»"));
     expect(pattern("../assets/js/ui/marks.js")).toStartWith("/");
   });
 

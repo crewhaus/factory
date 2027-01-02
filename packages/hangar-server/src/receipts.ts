@@ -41,8 +41,8 @@ import {
 import { HARNESS_ID_RE, type HangarHarnessEntry } from "@crewhaus/harness-registry";
 import { currentRequestAccess } from "./access";
 import { type CommandContext, commandContext } from "./command-context";
-import { HttpError, errResponse, json } from "./http";
-import { type TextScrubber, maskDeep } from "./mask";
+import { HttpError, errResponse, json, refusalAnswer } from "./http";
+import { type TextScrubber, homeAnswer } from "./mask";
 import { matchRequest } from "./route-match";
 import type { RouteRow } from "./route-table";
 import { receiptFor } from "./v1/host-name";
@@ -202,7 +202,11 @@ function withReceiptOn(handled: Handled, receipt: CommandReceipt, scrub: TextScr
     // A body that was never read streams through as it is.
     return new Response(handled.text ?? response.body, { status: response.status, headers });
   }
-  const merged = { ...body, receipt: maskDeep(receiptFor(receipt, currentRequestAccess()), scrub) };
+  // The handler's own fields are masked already.
+  const merged = {
+    ...body,
+    receipt: homeAnswer(receiptFor(receipt, currentRequestAccess()), scrub),
+  };
   return new Response(`${JSON.stringify(merged)}\n`, { status: response.status, headers });
 }
 
@@ -310,10 +314,7 @@ export function createReceipts(deps: ReceiptsDeps): WithReceipt {
         } catch (err) {
           if (err instanceof HttpError) {
             // A refusal that carries fields beside its message (`needs`, `paths`) keeps them.
-            response =
-              err.body === undefined
-                ? errResponse(err.status, err.message)
-                : json(maskDeep({ error: err.message, ...err.body }, scrub), err.status);
+            response = refusalAnswer(err, scrub);
           } else {
             deps.onWarn(
               `hangar-server: unhandled route error: ${err instanceof Error ? err.message : String(err)}`,
@@ -357,18 +358,17 @@ export function createReceipts(deps: ReceiptsDeps): WithReceipt {
     if (!answer.ok) {
       const { code, message } = answer.refusal;
       const status = code === "idempotency_key_reused" ? 422 : code === "invalid" ? 400 : 503;
-      return json({ error: message, code }, status);
+      return json(homeAnswer({ error: message, code }, scrub), status);
     }
     if (answer.replayed) {
       const terminal = ["succeeded", "failed", "rejected", "cancelled"].includes(
         answer.receipt.state,
       );
-      const shown = {
-        receipt: maskDeep(receiptFor(answer.receipt, currentRequestAccess()), scrub),
-      };
-      return json(shown, terminal ? 200 : 202, {
-        [IDEMPOTENT_REPLAYED_HEADER]: "true",
-      });
+      return json(
+        homeAnswer({ receipt: receiptFor(answer.receipt, currentRequestAccess()) }, scrub),
+        terminal ? 200 : 202,
+        { [IDEMPOTENT_REPLAYED_HEADER]: "true" },
+      );
     }
     const handled = answer.value;
     // An effect was passed, so it always answers; this is only for the type.

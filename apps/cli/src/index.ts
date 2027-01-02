@@ -1079,6 +1079,13 @@ import {
   persistJudgeCalibrationReport,
   reportLine,
 } from "./graders-report";
+import {
+  type HarnessFile,
+  SHARED_FILE_MODE,
+  harnessFile,
+  readHarnessFile,
+  writeHarnessFile,
+} from "./harness-file";
 // Item 32 — incident bundle assembly (trigger classification, audit-window
 // join, cost summary, eval-report-styled render), in a side-effect-free module
 // so it is unit-testable (this entry file runs an argv switch on import).
@@ -1590,7 +1597,6 @@ import {
   loadScopeAuditSnapshot,
   renderGateReport,
   scopeAuditBaselinePath,
-  scopeAuditDir,
   scopeAuditSnapshotPath,
 } from "./scope-audit-drift";
 // AUTOMATION-OPPORTUNITIES.md item 50 — `crewhaus security corpus` core
@@ -1694,7 +1700,7 @@ import { type SessionTailCursor, advanceSessionTail, pickSessionToTail } from ".
 // doctor-checks.ts / alert-sink.ts.
 import { runSloProbe } from "./slo-doctor";
 import { makeSloRollback } from "./slo-rollback";
-import { buildSloSink, intakeGatePayload } from "./slo-sink";
+import { buildSloSink, writeIntakeGate } from "./slo-sink";
 import { commitCliSpec, createSpecFile, exitOnOptimizeConflict, specRev } from "./spec-commit";
 // Item 69 — `crewhaus state backup|restore` core (tarball snapshot of the
 // cwd `.crewhaus` state dir + full/merge restore), in a module with no
@@ -1873,6 +1879,12 @@ function die(message: string | CrewhausError): never {
   // A failure can quote what a record holds: it prints with its display controls escaped.
   process.stderr.write(`${printableLines(rendered.text)}\n`);
   process.exit(rendered.exitCode);
+}
+
+/** Write a file that holds what the harness learned, or end `command` with the reason. */
+function keepFile(command: string, at: HarnessFile, text: string, mode?: number): void {
+  const refused = writeHarnessFile(at, text, mode);
+  if (refused !== undefined) die(`${command}: ${refused}`);
 }
 
 function printVersion(): void {
@@ -5084,15 +5096,7 @@ async function runRunCli(
       ...(wantsPause
         ? {
             pauseIntake: async (paused, reason): Promise<void> => {
-              const gatePath = join(cwd, ".crewhaus", "slo", "intake.json");
-              mkdirSync(dirname(gatePath), { recursive: true });
-              writeFileSync(
-                gatePath,
-                `${JSON.stringify(intakeGatePayload(paused, reason), null, 2)}\n`,
-              );
-              process.stderr.write(
-                `[slo] intake ${paused ? "PAUSED" : "resumed"} → ${gatePath} (${reason})\n`,
-              );
+              process.stderr.write(`[slo] ${writeIntakeGate(cwd, paused, reason)}\n`);
             },
           }
         : {}),
@@ -7342,19 +7346,25 @@ async function runDoctorPhilosophyAlignment(args: ParsedArgs): Promise<void> {
     }
   }
 
+  const keepSnapshot = (path: string): void =>
+    keepFile(
+      "doctor",
+      harnessFile(rootDir, relative(rootDir, path)),
+      `${JSON.stringify(snapshot, null, 2)}\n`,
+      SHARED_FILE_MODE,
+    );
+
   // Snapshot persistence: --json always writes the dated file;
   // --accept-baseline additionally writes baseline.json.
   if (jsonMode || acceptMode) {
-    mkdirSync(scopeAuditDir(rootDir), { recursive: true });
     const snapshotPath = scopeAuditSnapshotPath(rootDir, () => Date.now());
-    writeFileSync(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+    keepSnapshot(snapshotPath);
     statusOut(`wrote ${snapshotPath}\n`);
   }
 
   if (acceptMode) {
-    mkdirSync(scopeAuditDir(rootDir), { recursive: true });
     const baselinePath = scopeAuditBaselinePath(rootDir);
-    writeFileSync(baselinePath, `${JSON.stringify(snapshot, null, 2)}\n`);
+    keepSnapshot(baselinePath);
     statusOut(
       `accepted ${snapshot.findings.length} finding(s) as the baseline → ${baselinePath}\n`,
     );
@@ -7705,15 +7715,15 @@ async function runOptimize(args: ParsedArgs): Promise<void> {
   let fewShotPool: FewShotExample[] | undefined;
   let fewShotPoolFile: string | undefined;
   if (typeof fewShotFlag === "string") {
-    fewShotPoolFile =
+    const poolAt =
       fewShotFlag === "auto"
-        ? join(
+        ? harnessFile(
             dirname(absSpec),
-            FEWSHOT_SUBDIR,
-            `${parseSpec(readFileSync(absSpec, "utf-8")).name}.jsonl`,
+            join(FEWSHOT_SUBDIR, `${parseSpec(readFileSync(absSpec, "utf-8")).name}.jsonl`),
           )
-        : resolve(fewShotFlag);
-    fewShotPool = readFewShotPool(fewShotPoolFile);
+        : harnessFile(dirname(absSpec), FEWSHOT_SUBDIR, resolve(fewShotFlag));
+    fewShotPoolFile = poolAt.shown;
+    fewShotPool = readFewShotPool(poolAt);
     if (fewShotPool.length === 0) {
       die(`no few-shot pool at ${fewShotPoolFile} — run \`crewhaus fewshot harvest\` first`);
     }
@@ -13822,11 +13832,18 @@ async function runDatasetMine(args: ParsedArgs): Promise<void> {
   // (input + reason) is redacted at sample construction unless --no-redact,
   // so raw PII/secrets never reach the quarantine file or a promoted version.
   const redact = args.flags["no-redact"] === true ? undefined : redactDatasetText;
-  const quarantineDir = join(process.cwd(), QUARANTINE_SUBDIR);
-  mkdirSync(quarantineDir, { recursive: true });
-  const quarantinePath = join(quarantineDir, `${specName}-hardcases.jsonl`);
+  const quarantineAt = harnessFile(
+    process.cwd(),
+    join(QUARANTINE_SUBDIR, `${specName}-hardcases.jsonl`),
+  );
+  const quarantinePath = quarantineAt.shown;
   const quarantineSamples = candidates.map((c) => candidateToSample(c, redact));
-  writeFileSync(quarantinePath, `${quarantineSamples.map((s) => JSON.stringify(s)).join("\n")}\n`);
+  keepFile(
+    "dataset mine",
+    quarantineAt,
+    `${quarantineSamples.map((s) => JSON.stringify(s)).join("\n")}\n`,
+    SHARED_FILE_MODE,
+  );
   process.stdout.write(
     `[dataset mine] ${candidates.length} candidate(s) quarantined → ${quarantinePath}\n`,
   );
@@ -15655,14 +15672,23 @@ async function runAdvise(args: ParsedArgs): Promise<void> {
   const generatedAt = new Date().toISOString();
   const suggestions = buildSuggestionsFile(findings, ctx.sessionIds, generatedAt);
 
-  const outDir = strFlag(args, "out") ?? join(process.cwd(), ".crewhaus", "advice");
-  mkdirSync(outDir, { recursive: true });
-  const suggestionsPath = join(outDir, "suggestions.json");
-  const reportPath = join(outDir, "report.html");
-  writeFileSync(suggestionsPath, `${JSON.stringify(suggestions, null, 2)}\n`);
-  writeFileSync(
-    reportPath,
+  const outFolder = strFlag(args, "out");
+  const adviceFile = (name: string): HarnessFile =>
+    harnessFile(
+      process.cwd(),
+      join(".crewhaus", "advice", name),
+      outFolder === undefined ? undefined : { folder: outFolder },
+    );
+  const suggestionsAt = adviceFile("suggestions.json");
+  const reportAt = adviceFile("report.html");
+  const suggestionsPath = suggestionsAt.shown;
+  const reportPath = reportAt.shown;
+  keepFile("advise", suggestionsAt, `${JSON.stringify(suggestions, null, 2)}\n`, SHARED_FILE_MODE);
+  keepFile(
+    "advise",
+    reportAt,
     renderAdviceHtml({ findings, sessionIds: ctx.sessionIds, generatedAt }),
+    SHARED_FILE_MODE,
   );
 
   if (args.flags["json"] === true) {
@@ -17031,11 +17057,11 @@ function gatherTurnsAndFeedbackBySource(
  * Read a persisted few-shot pool file, skipping malformed lines and any line
  * whose id is not the one its provenance names (`isConsistentFewShotExample`).
  */
-function readFewShotPool(file: string): FewShotExample[] {
-  if (!existsSync(file)) return [];
-  return parseJsonlObjects(readFileSync(file, "utf-8"))
-    .filter(isFewShotExample)
-    .filter(isConsistentFewShotExample);
+function readFewShotPool(at: HarnessFile): FewShotExample[] {
+  const read = readHarnessFile(at);
+  if (read === "absent") return [];
+  if ("refused" in read) die(`few-shot pool: ${read.refused}`);
+  return parseJsonlObjects(read.text).filter(isFewShotExample).filter(isConsistentFewShotExample);
 }
 
 /**
@@ -17056,11 +17082,16 @@ async function runFewshot(args: ParsedArgs): Promise<void> {
   }
   // The pool file: --out override, else the cwd spec's name, else a default.
   const specName = readCwdSpecName();
-  const poolFile = strFlag(args, "out") ?? join(process.cwd(), FEWSHOT_SUBDIR, `${specName}.jsonl`);
+  const poolAt = harnessFile(
+    process.cwd(),
+    join(FEWSHOT_SUBDIR, `${specName}.jsonl`),
+    strFlag(args, "out"),
+  );
+  const poolFile = poolAt.shown;
   const k = intFlag(args, "k") ?? 5;
 
   if (action === "show") {
-    const pool = readFewShotPool(poolFile);
+    const pool = readFewShotPool(poolAt);
     if (pool.length === 0)
       die(`no few-shot pool at ${poolFile} — run \`crewhaus fewshot harvest\``);
     process.stdout.write(`${formatFewShotForPrompt(pool, k)}\n`);
@@ -17095,9 +17126,8 @@ async function runFewshot(args: ParsedArgs): Promise<void> {
   if (examples.length === 0) {
     die(`no up-rated turns qualified (min-score ${minScore}); matched ${stats.qualified}`);
   }
-  const merged = mergePools(readFewShotPool(poolFile), examples);
-  mkdirSync(dirname(poolFile), { recursive: true });
-  writeFileSync(poolFile, poolToJsonl(merged), { mode: 0o600 });
+  const merged = mergePools(readFewShotPool(poolAt), examples);
+  keepFile("fewshot harvest", poolAt, poolToJsonl(merged));
   process.stdout.write(
     `[fewshot] harvested ${examples.length} example(s) → ${merged.length} in pool → ${poolFile}\n`,
   );
@@ -17182,7 +17212,12 @@ async function runFaq(args: ParsedArgs): Promise<void> {
     );
   }
 
-  const skillDir = strFlag(args, "out") ?? join(process.cwd(), ".crewhaus", "skills", "faq");
+  const outFolder = strFlag(args, "out");
+  const skillFile = harnessFile(
+    process.cwd(),
+    join(".crewhaus", "skills", "faq", "SKILL.md"),
+    outFolder === undefined ? undefined : { folder: outFolder },
+  );
   const skillMd = buildFaqSkill(entries, { harnessName: readCwdSpecName() });
   // Fail loudly if the emitted skill somehow does not parse — the whole point
   // is that skills-registry auto-discovers it.
@@ -17192,10 +17227,9 @@ async function runFaq(args: ParsedArgs): Promise<void> {
   } catch (err) {
     die(`internal: emitted FAQ SKILL.md failed to parse: ${(err as Error).message}`);
   }
-  mkdirSync(skillDir, { recursive: true });
-  writeFileSync(join(skillDir, "SKILL.md"), skillMd, { mode: 0o600 });
+  keepFile("faq distill", skillFile, skillMd);
   process.stdout.write(
-    `[faq] distilled ${entries.length} FAQ entry(ies) → ${join(skillDir, "SKILL.md")} (auto-discovered by future runs)\n`,
+    `[faq] distilled ${entries.length} FAQ entry(ies) → ${skillFile.shown} (auto-discovered by future runs)\n`,
   );
 }
 
@@ -17276,10 +17310,24 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   };
 
   // A lesson a person retired is never added again.
-  const { lessonId, readRetiredLessons, recordLessonProvenance } = await import(
-    "./knowledge-edit-cmd"
-  );
-  const retired = readRetiredLessons(process.cwd());
+  const {
+    KnowledgeEditError,
+    LESSONS_MD,
+    lessonId,
+    lessonsFileText,
+    readRetiredLessons,
+    recordLessonProvenance,
+  } = await import("./knowledge-edit-cmd");
+  /** What ends the command before anything of it is written. */
+  const orStop = <T>(step: () => T): T => {
+    try {
+      return step();
+    } catch (err) {
+      if (err instanceof KnowledgeEditError) die(`${err.message}. Nothing was written.`);
+      throw err;
+    }
+  };
+  const retired = orStop(() => readRetiredLessons(process.cwd()));
   const freshLessons = (
     await mineLessons(turns, feedback, failureSignals, { lowScore, redact, screen })
   ).filter((l) => !retired.has(lessonId(l)));
@@ -17292,8 +17340,9 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   );
 
   // Merge into the existing LESSONS.md, preserving its human-authored preamble.
-  const lessonsFile = strFlag(args, "out") ?? join(process.cwd(), "LESSONS.md");
-  const existingRaw = existsSync(lessonsFile) ? readFileSync(lessonsFile, "utf-8") : "";
+  const lessonsAt = harnessFile(process.cwd(), LESSONS_MD, strFlag(args, "out"));
+  const lessonsFile = lessonsAt.shown;
+  const existingRaw = orStop(() => lessonsFileText(lessonsAt)) ?? "";
   const { preamble, lessons: existing } = parseLessonsMd(existingRaw);
   const merged = mergeLessons(existing, freshLessons);
   const known = new Set(existing.map((l) => l.key));
@@ -17307,9 +17356,19 @@ async function runLessons(args: ParsedArgs): Promise<void> {
     ),
   );
   const prefsDir = join(process.cwd(), PREFERENCES_SUBDIR);
+  const prefsAt = (rater: string): HarnessFile =>
+    harnessFile(process.cwd(), join(PREFERENCES_SUBDIR, preferenceFileName(rater)));
+  /** The files left as they are, each with the reason. */
+  const left = new Map<string, string>();
   const newNotes = prefs.flatMap((p) => {
-    const file = join(prefsDir, preferenceFileName(p.rater));
-    const held = new Set(existsSync(file) ? readFileSync(file, "utf-8").split("\n") : []);
+    const at = prefsAt(p.rater);
+    const file = at.shown;
+    const read = readHarnessFile(at);
+    if (read !== "absent" && "refused" in read) {
+      left.set(file, read.refused);
+      return [];
+    }
+    const held = new Set(read === "absent" ? [] : read.text.split("\n"));
     return p.notes
       .filter((note) => !held.has(`- ${note}`))
       .map((note) => ({ rater: p.rater, file, note }));
@@ -17339,27 +17398,44 @@ async function runLessons(args: ParsedArgs): Promise<void> {
   }
 
   // Which sessions each new lesson came from (ids only), beside the file.
-  recordLessonProvenance(process.cwd(), newLessons, () => new Date());
+  orStop(() => recordLessonProvenance(process.cwd(), newLessons, () => new Date()));
   // TODO(#56 F7): `merged` grows unbounded across updates (dedupe never evicts)
   // — add a cap/prune (e.g. keep the newest/highest-signal N lessons) so the
   // auto-injected LESSONS.md can't bloat the system prompt over time.
-  writeFileSync(lessonsFile, renderLessonsMd(merged, preamble), { mode: 0o600 });
+  keepFile("lessons update", lessonsAt, renderLessonsMd(merged, preamble));
   process.stdout.write(
     `[lessons] ${freshLessons.length} mined → ${merged.length} in ${lessonsFile} (auto-loaded at run start)\n`,
   );
 
   // Per-user preference files.
-  if (prefs.length > 0) {
-    mkdirSync(prefsDir, { recursive: true });
-    for (const p of prefs) {
-      writeFileSync(join(prefsDir, preferenceFileName(p.rater)), renderPreferencesMd(p), {
-        mode: 0o600,
-      });
-    }
+  let wrote = 0;
+  for (const p of prefs) {
+    const at = prefsAt(p.rater);
+    if (left.has(at.shown)) continue;
+    const refused = writeHarnessFile(at, renderPreferencesMd(p));
+    if (refused === undefined) wrote += 1;
+    else left.set(at.shown, refused);
+  }
+  if (wrote > 0) {
     process.stdout.write(
-      `[lessons] wrote ${prefs.length} per-user preference file(s) under ${prefsDir}\n`,
+      `[lessons] wrote ${wrote} per-user preference file(s) under ${prefsDir}\n`,
     );
   }
+  if (left.size > 0) {
+    // Not everything was done, so the command does not end as if it was.
+    process.stderr.write(
+      `${[
+        `[lessons] ${filesLeft(left.size, "preference file")}`,
+        ...[...left.values()].map((reason) => `  ${printable(reason)}`),
+      ].join("\n")}\n`,
+    );
+    process.exitCode = 1;
+  }
+}
+
+/** "1 file left as it is:", or "2 files left as they are:". */
+function filesLeft(count: number, what: string): string {
+  return count === 1 ? `1 ${what} left as it is:` : `${count} ${what}s left as they are:`;
 }
 
 /**
@@ -17861,13 +17937,21 @@ async function runMigrateMemories(args: ParsedArgs): Promise<void> {
   const report = migrateMemories(process.cwd(), {
     dryRun: args.flags["dry-run"] === true,
   });
-  if (report.files.length === 0) {
+  if (report.files.length === 0 && report.left.length === 0) {
     process.stdout.write(
       `[migrate] no memory files under ${join(process.cwd(), MEMORIES_SUBDIR)} — nothing to do\n`,
     );
     return;
   }
   for (const line of formatMigrateMemoriesReport(report)) process.stdout.write(`${line}\n`);
+  if (report.left.length > 0) {
+    die(
+      [
+        `migrate memories: ${filesLeft(report.left.length, "file")}`,
+        ...report.left.map(({ reason }) => `  ${reason}`),
+      ].join("\n"),
+    );
+  }
 }
 
 // -------- 0.3.0 memory release: crewhaus wiki --------
@@ -22221,12 +22305,23 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
   const health = scoreMcpHealth(statsRecords);
 
   // Load the current quarantine set (persisted across runs).
-  const mcpDir = join(cwd, ".crewhaus", "mcp");
-  const quarantinePath = join(mcpDir, "quarantine.json");
+  const mcpFile = (name: string): HarnessFile =>
+    harnessFile(cwd, join(".crewhaus", "mcp", `${name}.json`));
+  // A file of these that is not read or written is said, and the doctor goes on without it.
+  const leftOut = (refused: string): void => {
+    process.stderr.write(`[mcp doctor] ${printable(refused)}\n`);
+  };
+  const quarantineAt = mcpFile("quarantine");
   let quarantined: string[] = [];
-  if (existsSync(quarantinePath)) {
+  const gate = readHarnessFile(quarantineAt);
+  // What was not read is not written over either, and then nobody can say who is on the list.
+  const gateRead = gate === "absent" || "text" in gate;
+  /** Why the list on record is not the one this check decided. */
+  let listKept: string | undefined = gateRead ? undefined : gate.refused;
+  if (!gateRead) leftOut(gate.refused);
+  else if (gate !== "absent") {
     try {
-      const parsed = JSON.parse(readFileSync(quarantinePath, "utf-8")) as { servers?: unknown };
+      const parsed = JSON.parse(gate.text) as { servers?: unknown };
       if (Array.isArray(parsed.servers)) {
         quarantined = parsed.servers.filter((s): s is string => typeof s === "string");
       }
@@ -22252,7 +22347,6 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
       }
     }
     if (Object.keys(mcpServers).length > 0) {
-      mkdirSync(mcpDir, { recursive: true });
       const host = new McpHost({ logger });
       for (const [name, cfg] of Object.entries(mcpServers)) {
         // 0.3.0 — env/header values are IrSecretRef; an unresolvable env
@@ -22287,11 +22381,13 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
             // F5 — the server name is an mcp_servers KEY (schema is
             // z.string().min(1), not safeName), so `../../evil` would escape
             // .crewhaus/mcp/. Sanitise to a bare filename segment before joining.
-            const snapshotPath = join(mcpDir, `${safeMcpFileName(name)}.json`);
+            const snapshotAt = mcpFile(safeMcpFileName(name));
             let previous: McpServerSnapshot | undefined;
-            if (existsSync(snapshotPath)) {
+            const held = readHarnessFile(snapshotAt);
+            const heldRead = held === "absent" || "text" in held;
+            if (heldRead && held !== "absent") {
               try {
-                previous = JSON.parse(readFileSync(snapshotPath, "utf-8")) as McpServerSnapshot;
+                previous = JSON.parse(held.text) as McpServerSnapshot;
               } catch {
                 previous = undefined;
               }
@@ -22303,7 +22399,14 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
               lines.push(...driftLines);
             }
             // Persist the fresh snapshot as the new baseline.
-            writeFileSync(snapshotPath, `${JSON.stringify(snapshot, null, 2)}\n`);
+            const refused = heldRead
+              ? writeHarnessFile(
+                  snapshotAt,
+                  `${JSON.stringify(snapshot, null, 2)}\n`,
+                  SHARED_FILE_MODE,
+                )
+              : held.refused;
+            if (refused !== undefined) leftOut(refused);
           } catch (err) {
             lines.push(
               `  ✗ ${name}: probe failed — ${err instanceof Error ? err.message : String(err)}`,
@@ -22321,13 +22424,18 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
   const nextQuarantined = new Set(quarantined);
   for (const s of decision.quarantine) nextQuarantined.add(s);
   for (const s of decision.restore) nextQuarantined.delete(s);
-  if (decision.quarantine.length > 0 || decision.restore.length > 0) {
-    mkdirSync(mcpDir, { recursive: true });
-    writeFileSync(
-      quarantinePath,
+  if (gateRead && (decision.quarantine.length > 0 || decision.restore.length > 0)) {
+    listKept = writeHarnessFile(
+      quarantineAt,
       `${JSON.stringify({ version: 1, servers: [...nextQuarantined].sort(), ts: Date.now() }, null, 2)}\n`,
+      SHARED_FILE_MODE,
     );
+    if (listKept !== undefined) leftOut(listKept);
   }
+  /** Who is on the list on record, which is what a run goes by; `null` when it can't be read. */
+  const onRecord = !gateRead
+    ? null
+    : [...(listKept === undefined ? nextQuarantined : quarantined)].sort();
 
   // Render.
   const anyChronic = health.some((h) => h.chronic);
@@ -22336,7 +22444,8 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
       `${jsonOut({
         health,
         quarantine: decision,
-        quarantined: [...nextQuarantined].sort(),
+        quarantined: onRecord,
+        ...(listKept !== undefined ? { quarantineNotKept: listKept } : {}),
         ...(wantProbe ? { driftDetected, drift: driftEntries } : {}),
       })}\n`,
     );
@@ -22349,12 +22458,19 @@ async function runMcpDoctor(args: ParsedArgs): Promise<void> {
     }
     for (const s of decision.quarantine) {
       const h = health.find((x) => x.server === s);
-      process.stdout.write(
-        `${printable(quarantineNotice(s, `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`))}\n`,
-      );
+      const why = `${((h?.errorRate ?? 0) * 100).toFixed(0)}% errors over ${h?.calls ?? 0} calls`;
+      const line =
+        listKept === undefined
+          ? quarantineNotice(s, why)
+          : `[mcp] server "${s}" should be set aside (${why}), but that could not be recorded: ${listKept}`;
+      process.stdout.write(`${printable(line)}\n`);
     }
     for (const s of decision.restore) {
-      process.stdout.write(`${printable(`[mcp] server "${s}" recovered — tools restored`)}\n`);
+      const line =
+        listKept === undefined
+          ? `[mcp] server "${s}" recovered — tools restored`
+          : `[mcp] server "${s}" recovered, but that could not be recorded: ${listKept}`;
+      process.stdout.write(`${printable(line)}\n`);
     }
   }
   // Exit 1 on a chronic server or (probe mode) detected drift; else 0.
@@ -22718,11 +22834,15 @@ async function runSecurityCorpus(args: ParsedArgs, action: "build" | "check"): P
   const minSupport = intFlag(args, "min-support") ?? 3;
   const candidates = clusterCandidateRules(nearMisses, minSupport);
 
-  mkdirSync(corpusDir(rootDir), { recursive: true });
   const cPath = corpusPath(rootDir);
   const candPath = candidateRulesPath(rootDir);
-  writeFileSync(cPath, `${JSON.stringify(corpus, null, 2)}\n`);
-  writeFileSync(candPath, `${JSON.stringify(candidates, null, 2)}\n`);
+  for (const [path, held] of [
+    [cPath, corpus],
+    [candPath, candidates],
+  ] as const) {
+    const at = harnessFile(rootDir, relative(rootDir, path));
+    keepFile("security corpus", at, `${JSON.stringify(held, null, 2)}\n`, SHARED_FILE_MODE);
+  }
 
   if (json) {
     process.stdout.write(`${JSON.stringify({ corpus, candidates }, null, 2)}\n`);
@@ -22822,15 +22942,24 @@ async function runEgressReview(args: ParsedArgs): Promise<void> {
   }
 
   if (args.flags["propose"] === true) {
-    const outDir = strFlag(args, "out") ?? join(rootDir, ".crewhaus", "egress-review");
-    mkdirSync(outDir, { recursive: true });
+    const outFolder = strFlag(args, "out");
+    const suggestionsAt = harnessFile(
+      rootDir,
+      join(".crewhaus", "egress-review", "suggestions.json"),
+      outFolder === undefined ? undefined : { folder: outFolder },
+    );
     const suggestions = buildSuggestionsFile(
       findings,
       ctx.clusters.map((c) => c.sinkId),
       generatedAt,
     );
-    const suggestionsPath = join(outDir, "suggestions.json");
-    writeFileSync(suggestionsPath, `${JSON.stringify(suggestions, null, 2)}\n`);
+    const suggestionsPath = suggestionsAt.shown;
+    keepFile(
+      "egress review",
+      suggestionsAt,
+      `${JSON.stringify(suggestions, null, 2)}\n`,
+      SHARED_FILE_MODE,
+    );
     process.stdout.write(
       `  [propose] ${suggestions.suggestions.length} eval-gated patch(es) → ${suggestionsPath} (feed to \`optimize --from-advice\`)\n`,
     );
@@ -22931,10 +23060,9 @@ async function runPiiTune(args: ParsedArgs): Promise<void> {
   for (const line of renderPiiTuneLines(ctx, candidates, gaps)) process.stdout.write(`  ${line}\n`);
 
   if (args.flags["write"] === true) {
-    const outDir = join(rootDir, ".crewhaus");
-    mkdirSync(outDir, { recursive: true });
-    const policyPath = join(outDir, "pii-policy.json");
-    writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`);
+    const policyAt = harnessFile(rootDir, join(".crewhaus", "pii-policy.json"));
+    const policyPath = policyAt.shown;
+    keepFile("pii tune", policyAt, `${JSON.stringify(policy, null, 2)}\n`, SHARED_FILE_MODE);
     process.stdout.write(
       `  [write] ${policy.allow.length} hashed allow entry(ies) → ${policyPath} (review, then the redactor honours it additively; keep the SAME --secret)\n`,
     );
@@ -23659,7 +23787,7 @@ async function runWatchmeHarnessReport(opts: {
         }
       : undefined;
   const deps: WatchmeReportDeps = {
-    fs: nodeReportFs,
+    fs: nodeReportFs(dirname(opts.crewhausDir)),
     touched: () => touchedIn(dirname(opts.crewhausDir), join(opts.crewhausDir, "sessions")),
     now: Date.now,
     store: openWatchmeStore(opts.crewhausDir, { specName: opts.ir.name }),
@@ -24023,7 +24151,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
         const { report, files } = await runWatchmeAllReport(
           { harnesses: entries, outDir },
           {
-            fs: nodeReportFs,
+            fs: nodeReportFs(cwd),
             now: Date.now,
             redact: watchmeSyncRedactor(),
             readHarness,
@@ -24209,6 +24337,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
         outFlag !== undefined
           ? resolve(outFlag)
           : join(crewhausDir, "watchme", "synthesized", `${name}.yaml`);
+      const reportFs = nodeReportFs(cwd);
       const result = await runWatchmeSynthesize(
         {
           name,
@@ -24222,8 +24351,8 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
           rootDir: cwd,
           fs: {
             exists: existsSync,
-            mkdirp: (dir) => mkdirSync(dir, { recursive: true, mode: 0o700 }),
-            write: (path, text) => writeFileSync(path, text, { mode: 0o600 }),
+            mkdirp: reportFs.mkdirp,
+            write: reportFs.writeFile,
           },
           ...(interactive
             ? {
@@ -24251,7 +24380,7 @@ async function runWatchme(args: ParsedArgs, action: string): Promise<void> {
                     proposedVersion: "0.1.0",
                   });
                   const patchPath = `${outPath}.patch.json`;
-                  writeFileSync(patchPath, assembled.patchJson, { mode: 0o600 });
+                  reportFs.writeFile(patchPath, assembled.patchJson);
                   process.stdout.write(
                     `[watchme] proposal bundle ${patchPath} — open the review PR with \`crewhaus propose ${outPath}\`\n`,
                   );
