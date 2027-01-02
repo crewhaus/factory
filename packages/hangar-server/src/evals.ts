@@ -29,8 +29,15 @@ import {
 import { parseGraders, readGradersText } from "./checks-file";
 import { MAX_JSONL_LINES, OPT_RUN_ID_RE, RUN_ID_RE, SAFE_SEGMENT_RE } from "./constants";
 import { MAX_TEXT_BYTES } from "./constants";
-import { readEvalIndexLatest, readPinnedBaselines } from "./eval-files";
+import {
+  type EvalIndexRead,
+  latestRunsOf,
+  readEvalIndexLatest,
+  readEvalIndexWhole,
+  readPinnedBaselines,
+} from "./eval-files";
 import { type LaunchOffer, launchOffers } from "./eval-inputs";
+import { type Withheld, baselinesOf, runRowOf, runRowsOf, wordsFor } from "./evals-fields";
 import { readJsonCapped, readJsonlCapped, readTextCapped } from "./jsonl";
 import { resolveInside } from "./safety";
 
@@ -78,7 +85,11 @@ export type EvalsView = {
   readonly launch: LaunchOffer;
 };
 
-/** Run-history rows + pinned baselines, and an honest word when unreadable. */
+/**
+ * Run-history rows + pinned baselines, and an honest word when unreadable. To compute with
+ * in this process, never to answer with: the baselines are the file's own, folders of this
+ * computer included. An answer takes {@link evalsAnswerOf}.
+ */
 export function evalsView(harnessDir: string): EvalsView {
   const evalsDir = evalsDirOf(harnessDir);
   let runs: RunIndexEntry[] = [];
@@ -107,16 +118,36 @@ export function evalsView(harnessDir: string): EvalsView {
   };
 }
 
+/**
+ * The history as Home serves it: each run and each baseline by its typed fields. Whatever
+ * answers with a part of {@link evalsView} takes that part from here.
+ *
+ * First consumers: `GET /api/h/:id/evals`, and the advisor's trend and reports.
+ */
+export function evalsAnswerOf(view: EvalsView) {
+  return {
+    runs: view.runs.flatMap((run) => {
+      const row = runRowOf(run);
+      if (row === undefined) return [];
+      return [run.pinRefusal === undefined ? row : { ...row, pinRefusal: run.pinRefusal }];
+    }),
+    baselines: baselinesOf(view.baselines),
+    unreadable: view.unreadable,
+    launch: view.launch,
+  };
+}
+
 export type EvalRunView = {
   readonly runId: string;
-  /** Parsed `results.json` (the run summary incl. per-sample rows). */
-  readonly summary: unknown;
   /** Sample dirs present under the run dir. */
   readonly sampleIds: readonly string[];
   /** The run's figures, read from the real records. */
   readonly stats: RunStats;
-  /** One row per sample, joined to its directory once, here. */
+  /** One row per sample, joined to its directory once, here. Its `note`, a grader's reason
+   *  or an error's text, is `""` for a reader without content access. */
   readonly rows: readonly SampleRow[];
+  /** Which access shows what this view leaves out; `null` when nothing is. */
+  readonly withheld: Withheld | null;
 };
 
 /**
@@ -127,8 +158,15 @@ function readRunSummary(runDir: string): unknown {
   return readJsonCapped(join(runDir, "results.json")) ?? null;
 }
 
-/** One run's summary + sample ids. RunId is shape-validated and re-rooted. */
-export function evalRunView(harnessDir: string, runId: string): EvalRunView | undefined {
+/**
+ * One run's figures, rows and sample ids. RunId is shape-validated and re-rooted. `content`
+ * is whether the caller may read what was recorded in words; without it, each note is left out.
+ */
+export function evalRunView(
+  harnessDir: string,
+  runId: string,
+  opts: { readonly content?: boolean } = {},
+): EvalRunView | undefined {
   if (!isRunId(runId)) return undefined;
   const runDir = resolveInside(harnessDir, [".crewhaus", "evals", runId]);
   if (runDir === undefined || !existsSync(runDir)) return undefined;
@@ -155,12 +193,14 @@ export function evalRunView(harnessDir: string, runId: string): EvalRunView | un
   } catch {
     row = undefined;
   }
+  const words = wordsFor(opts.content === true);
+  const rows = runRowsOf(sampleRowsOf(summary, sampleIds), words);
   return {
     runId,
-    summary,
     sampleIds,
     stats: runStatsOf(summary, row),
-    rows: sampleRowsOf(summary, sampleIds),
+    rows,
+    withheld: words.withheld(),
   };
 }
 
@@ -354,7 +394,15 @@ export function evalSampleView(
 
 export type EvalHealthState = "healthy" | "regressed" | "not_measured";
 
-export type EvalHealth = { readonly state: EvalHealthState; readonly note: string };
+export type EvalHealth = {
+  readonly state: EvalHealthState;
+  readonly note: string;
+  /**
+   * The history is there and was not read, or its newest run was not (`state` is then that of
+   * the runs before it): what it said before still stands.
+   */
+  readonly unreadable?: true;
+};
 
 const PROBLEM_NOTE: Readonly<Record<MeasurementProblem, string>> = {
   partial: "the latest run stopped at its budget",
@@ -367,16 +415,32 @@ const PROBLEM_NOTE: Readonly<Record<MeasurementProblem, string>> = {
  * pinned RUN (not a pass rate), so the baseline's own figure comes from the run
  * index. Both are read with resumed runs collapsed, so a resumed baseline's
  * newest figure is the one that counts. No runs, no baseline or an unreadable
- * history is `not_measured`: nothing says the harness is healthy.
+ * history is `not_measured`: nothing says the harness is healthy. A history that was not
+ * read to its newest run says so (`unreadable`).
  */
 export function evalHealth(evalsDir: string, specName: string): EvalHealth {
-  const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
-  let rows: RunIndexEntry[];
+  let index: EvalIndexRead;
   try {
-    rows = readEvalIndexLatest(evalsDir);
+    index = readEvalIndexWhole(evalsDir);
   } catch {
-    return notMeasured(unreadableNote(INDEX_FILENAME));
+    return notRead(INDEX_FILENAME);
   }
+  const health = healthOfRuns(latestRunsOf(index.rows), evalsDir, specName);
+  return index.torn ? { ...health, unreadable: true } : health;
+}
+
+const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
+const notRead = (file: string): EvalHealth => ({
+  ...notMeasured(unreadableNote(file)),
+  unreadable: true,
+});
+
+/** {@link evalHealth} of these runs, each once. */
+function healthOfRuns(
+  rows: readonly RunIndexEntry[],
+  evalsDir: string,
+  specName: string,
+): EvalHealth {
   if (rows.length === 0) return notMeasured("no eval runs recorded");
   let latest = rows[0] as RunIndexEntry;
   for (const e of rows) {
@@ -393,7 +457,7 @@ export function evalHealth(evalsDir: string, specName: string): EvalHealth {
       specName,
     }).entry;
   } catch {
-    return notMeasured(unreadableNote(BASELINES_FILENAME));
+    return notRead(BASELINES_FILENAME);
   }
   if (base === undefined) return notMeasured("no baseline pinned");
   const baseRunId = base.runId;

@@ -45,6 +45,7 @@ import { openMemory } from "./episodes";
 import { MAX_INAPP_DELIVERIES } from "./legacy";
 import {
   type HeldNotice,
+  type Plan,
   type PlanInput,
   type PlannedNotice,
   type Remembered,
@@ -152,6 +153,8 @@ export type TickState = {
   uncheckedAt?: number;
   /** The harnesses whose run ledger cannot be read to its end, and since when, until each is. */
   readonly unread: Map<string, number>;
+  /** The harnesses whose failed runs have no spec to name their cause, and since when. */
+  readonly specUnread: Map<string, number>;
   tally: Tally;
   expiryAt: number;
   expiryOffset: number;
@@ -167,6 +170,7 @@ export function createTickState(): TickState {
     turns: new Map(),
     turn: 0,
     unread: new Map(),
+    specUnread: new Map(),
     tally: noTally(),
     expiryAt: 0,
     expiryOffset: 0,
@@ -625,26 +629,40 @@ const waitsForAnother = (
 ): boolean => planned.after?.some((notice) => !isDone(ports, state, notice)) === true;
 
 /**
+ * Keep since when each of `still` has been so, and forget every other. A time the clock was
+ * set back from starts again. Answers the ones that are new.
+ */
+function keepSince(since: Map<string, number>, still: ReadonlySet<string>, now: number): string[] {
+  for (const harness of since.keys()) if (!still.has(harness)) since.delete(harness);
+  const fresh = [...still].filter((harness) => !since.has(harness));
+  for (const harness of still) since.set(harness, Math.min(since.get(harness) ?? now, now));
+  return fresh;
+}
+
+/**
  * Remember since when a harness's run ledger could not be read to its end, for as long as that
  * lasts, and say it once: what failed there meanwhile is told once it is read. One that was
- * not read at all has its own warning.
+ * not read at all has its own warning. So has a spec, whose time is kept beside it.
  */
 function noteUnread(
   ports: NotificationPorts,
   state: TickState,
   input: TickInput,
-  unread: readonly string[],
-  now: number,
+  plan: Plan,
 ): void {
   // One whose folder is away is not here at all: that is another matter than its records.
   const here = new Set(input.harnesses.map((h) => h.id));
-  const still = new Set(unread.filter((h) => here.has(h)));
-  for (const harness of state.unread.keys()) if (!still.has(harness)) state.unread.delete(harness);
-  const read = new Set(input.attention.map((a) => a.harness));
-  for (const harness of still) {
-    if (state.unread.has(harness)) continue;
-    state.unread.set(harness, now);
-    if (!read.has(harness)) continue;
+  const specless = input.attention.filter((a) => a.specUnread === true).map((a) => a.harness);
+  // One whose records were not read at all said nothing of its spec.
+  const asBefore = plan.runsUnread.filter((h) => state.specUnread.has(h));
+  const without = [...specless, ...asBefore].filter((h) => here.has(h));
+  keepSince(state.specUnread, new Set(without), plan.now);
+  const behind = new Set(
+    input.attention.filter((a) => a.runsBehind === true).map((a) => a.harness),
+  );
+  const still = new Set(plan.runsUnread.filter((h) => here.has(h)));
+  for (const harness of keepSince(state.unread, still, plan.now)) {
+    if (!behind.has(harness)) continue;
     ports.onWarn?.(
       `notifications: the run records of ${harness} could not be read whole, so what failed there waits`,
     );
@@ -671,8 +689,11 @@ export async function runNotificationsTick(
   state.sender.dropWaiting();
   const input = await ports.gather(now);
   const memory = openMemory(notificationsLedger(ports.hangarRoot), (m) => ports.onWarn?.(m));
-  const unreadSince = new Map(state.unread);
-  const recall = (): Remembered => ({ ...memory.remembered(), unreadSince });
+  const since = {
+    unreadSince: new Map(state.unread),
+    specUnreadSince: new Map(state.specUnread),
+  };
+  const recall = (): Remembered => ({ ...memory.remembered(), ...since });
   const planNow = () => planNotices({ ...input, now, remembered: recall() });
   const carried = (n: PlannedNotice): boolean => unavailable(ports, input, n) === undefined;
   let plan = planNow();
@@ -728,7 +749,7 @@ export async function runNotificationsTick(
   const held = plan.held.filter(
     (planned) => !isDone(ports, state, planned.notice) && !waitsForAnother(ports, state, planned),
   );
-  noteUnread(ports, state, input, plan.unread, now);
+  noteUnread(ports, state, input, plan);
   await memory.keepSummaries(plan, held, (notice) => isDone(ports, state, notice));
   await memory.forget(plan);
   await expireOld(ports, state, now);

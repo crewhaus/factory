@@ -80,6 +80,19 @@ import {
   sentinelArgv,
 } from "./eval-inputs";
 import { isOptRunId } from "./evals";
+import {
+  type Words,
+  adviceDecisionsOf,
+  assignmentOf,
+  cellSummaryOf,
+  matrixBestOf,
+  matrixRowOf,
+  nameOf,
+  proposedPatchOf,
+  runRowOf,
+  voiceReportOf,
+  wordsFor,
+} from "./evals-fields";
 import { HttpError } from "./http";
 import {
   appendJsonLine,
@@ -96,7 +109,7 @@ import { WORKFLOWS_DIR_SEGMENTS, isScaffoldedWorkflow } from "./scaffolded-workf
 import { reachableSessionRoot } from "./sessions";
 import { SPEC_SECURITY_PERMISSION, readSpecFile } from "./spec-edit";
 import { twinWord } from "./twin-word";
-import { isoInstantOf } from "./v1/quality-fields";
+import { field, isoInstantOf } from "./v1/quality-fields";
 
 // ---------------------------------------------------------------------------
 // The read envelope + the tolerant filesystem probes this area shares
@@ -354,10 +367,18 @@ export function describeCellCrash(message: string): CellCrash {
 
 const evalsSegments = (...rest: string[]): string[] => [".crewhaus", "evals", ...rest];
 
+/**
+ * Whether this request's caller may read the harness's content: its agents' answers and what
+ * people wrote. The one place a read of this module asks. It leaves words out of an answer
+ * ({@link wordsFor}) and refuses nothing by itself.
+ */
+const readsContent = (ctx: M3Context): boolean => ctx.authorize("h.read.content").allow;
+
 /** Run-history rows with resumed runs collapsed. Never the raw index: an
  *  N-times-resumed run occupies N+1 lines, and every figure derived from the
  *  raw log counts it N+1 times with its truncated early pass rates dragging
- *  the average down. */
+ *  the average down. A line that is no run is skipped, and each name a line
+ *  holds is checked, before they are ({@link readEvalIndexLatest}). */
 function runIndex(ctx: M3Context): RunIndexEntry[] {
   const dir = safeContain(ctx, evalsSegments());
   if (dir === undefined) return [];
@@ -488,7 +509,18 @@ function matrixRootNames(ctx: M3Context): string[] {
   );
 }
 
-function cellsFromMatrixJson(root: string, matrix: Record<string, unknown>): MatrixCellView[] {
+/** A cell's recorded failure: what kind it is for everyone, its text as {@link Words} says. */
+function recordedCrash(error: string | undefined, words: Words): CellCrash | null {
+  if (error === undefined) return null;
+  const { kind, message, remedy, retryable } = describeCellCrash(maskText(error));
+  return { kind, message: words.show(message, ""), remedy, retryable };
+}
+
+function cellsFromMatrixJson(
+  root: string,
+  matrix: Record<string, unknown>,
+  words: Words,
+): MatrixCellView[] {
   const rows = Array.isArray(matrix["rows"]) ? matrix["rows"] : [];
   const out: MatrixCellView[] = [];
   for (const raw of rows) {
@@ -498,15 +530,15 @@ function cellsFromMatrixJson(root: string, matrix: Record<string, unknown>): Mat
     const status = row["status"] === "error" || error !== undefined ? "error" : "ok";
     out.push({
       root,
-      cell: str(row["slug"]) ?? "(cell)",
-      model: str(row["model"]) ?? "(model)",
+      cell: nameOf(row["slug"]) ?? "(cell)",
+      model: nameOf(row["model"]) ?? "(model)",
       status,
       passRate: num(row["passRate"]) ?? null,
       meanScore: num(row["meanScore"]) ?? null,
       sampleCount: num(row["sampleCount"]) ?? null,
       p95LatencyMs: num(row["p95LatencyMs"]) ?? null,
       costPer1kSamplesUsd: num(row["costPer1kSamplesUsd"]) ?? null,
-      crash: error !== undefined ? describeCellCrash(maskText(error)) : null,
+      crash: recordedCrash(error, words),
     });
   }
   return out;
@@ -522,6 +554,7 @@ function cellsFromMatrixJson(root: string, matrix: Record<string, unknown>): Mat
  */
 export const evalMatrix: M3Handler = (ctx) => {
   const roots = matrixRootNames(ctx);
+  const words = wordsFor(readsContent(ctx));
   const cells: MatrixCellView[] = [];
   const rootViews: Array<Record<string, unknown>> = [];
   for (const root of roots) {
@@ -536,7 +569,7 @@ export const evalMatrix: M3Handler = (ctx) => {
               return {
                 root,
                 cell: slug,
-                model: str(asObject(summary?.["config"])?.["model"]) ?? slug,
+                model: nameOf(asObject(summary?.["config"])?.["model"]) ?? slug,
                 status: summary === undefined ? "error" : "ok",
                 passRate: num(aggregates?.["passRate"]) ?? null,
                 meanScore: num(aggregates?.["meanScore"]) ?? null,
@@ -549,13 +582,14 @@ export const evalMatrix: M3Handler = (ctx) => {
                   summary === undefined ? describeCellCrash("cell produced no results.json") : null,
               };
             })
-        : cellsFromMatrixJson(root, matrix);
+        : cellsFromMatrixJson(root, matrix, words);
     cells.push(...rootCells);
     rootViews.push({
       root,
-      generatedAt: str(matrix?.["generatedAt"]) ?? mtimeIso(safeContain(ctx, evalsSegments(root))),
-      datasetName: str(matrix?.["datasetName"]) ?? null,
-      best: asObject(matrix?.["best"]) ?? null,
+      generatedAt:
+        isoInstantOf(matrix?.["generatedAt"]) ?? mtimeIso(safeContain(ctx, evalsSegments(root))),
+      datasetName: nameOf(matrix?.["datasetName"]) ?? null,
+      best: matrixBestOf(matrix?.["best"]),
       cellCount: rootCells.length,
       summarized: matrix !== undefined,
     });
@@ -568,6 +602,7 @@ export const evalMatrix: M3Handler = (ctx) => {
       ),
       cells,
       roots: [],
+      withheld: null,
     };
   }
   return {
@@ -578,13 +613,16 @@ export const evalMatrix: M3Handler = (ctx) => {
     cells,
     roots: rootViews,
     crashed: cells.filter((c) => c.crash !== null).length,
+    withheld: words.withheld(),
   };
 };
 
 /** `GET /api/h/:id/evals/matrix/:cell` — one cell's detail, for the
- *  cell-vs-cell diff the matrix view offers. */
+ *  cell-vs-cell diff the matrix view offers: its row, its cases' verdicts and
+ *  scores, and, with content access, what was answered and why it was graded so. */
 export const evalMatrixCell: M3Handler = (ctx) => {
   const cell = ctx.params["cell"] as string;
+  const words = wordsFor(readsContent(ctx));
   for (const root of matrixRootNames(ctx)) {
     const matrix = asObject(readJson(ctx, evalsSegments(root, "matrix.json")));
     const rawRows = matrix === undefined ? [] : matrix["rows"];
@@ -596,8 +634,7 @@ export const evalMatrixCell: M3Handler = (ctx) => {
     // cells an operator opened this view to understand.
     const hasDir = isDirAt(safeContain(ctx, evalsSegments(root, cell)));
     if (!hasDir && row === undefined) continue;
-    const summary = hasDir ? readJson(ctx, evalsSegments(root, cell, "results.json")) : undefined;
-    const error = str(row?.["error"]);
+    const results = hasDir ? readJson(ctx, evalsSegments(root, cell, "results.json")) : undefined;
     return {
       ...found(
         null,
@@ -605,10 +642,11 @@ export const evalMatrixCell: M3Handler = (ctx) => {
       ),
       cell,
       root,
-      model: str(row?.["model"]) ?? cell,
-      row: row ?? null,
-      summary: summary ?? null,
-      crash: error !== undefined ? describeCellCrash(maskText(error)) : null,
+      model: nameOf(row?.["model"]) ?? cell,
+      row: row === undefined ? null : matrixRowOf(row, words),
+      summary: cellSummaryOf(results, words),
+      crash: recordedCrash(str(row?.["error"]), words),
+      withheld: words.withheld(),
     };
   }
   return {
@@ -622,6 +660,7 @@ export const evalMatrixCell: M3Handler = (ctx) => {
     row: null,
     summary: null,
     crash: null,
+    withheld: null,
   };
 };
 
@@ -640,6 +679,7 @@ const SUITE_DIR_RE = /^suite_([a-z]+)_([0-9TZ]+)$/;
  * entry's deflated pass rate is not evidence that the tier held.
  */
 export const evalSuites: M3Handler = (ctx) => {
+  const words = wordsFor(readsContent(ctx));
   const suites: Array<Record<string, unknown>> = [];
   for (const name of listNames(safeContain(ctx, evalsSegments()))) {
     const m = name.match(SUITE_DIR_RE);
@@ -652,7 +692,7 @@ export const evalSuites: M3Handler = (ctx) => {
       .map((entry) => {
         const partial = entry["partial"] === true;
         return {
-          name: str(entry["name"]) ?? "(entry)",
+          name: nameOf(entry["name"]) ?? "(entry)",
           // A partial entry never passes, whatever the file recorded: its
           // aborted samples counted as errors, so its figures are deflated.
           passed: entry["passed"] === true && !partial,
@@ -661,15 +701,19 @@ export const evalSuites: M3Handler = (ctx) => {
           meanScore: num(asObject(entry["aggregates"])?.["meanScore"]) ?? num(entry["meanScore"]),
           minPassRate: num(entry["min_pass_rate"]) ?? num(entry["minPassRate"]) ?? null,
           minMeanScore: num(entry["min_mean_score"]) ?? num(entry["minMeanScore"]) ?? null,
-          failures: (Array.isArray(entry["failures"]) ? entry["failures"] : []).map((f) =>
-            maskText(String(f)),
+          failures: words.show(
+            (Array.isArray(entry["failures"]) ? entry["failures"] : [])
+              .filter((f): f is string => typeof f === "string")
+              .map((f) => maskText(f)),
+            [],
           ),
         };
       });
     suites.push({
       dir: name,
       tier: m[1] ?? "unknown",
-      startedAt: str(suite["startedAt"]) ?? mtimeIso(safeContain(ctx, evalsSegments(name))),
+      startedAt:
+        isoInstantOf(suite["startedAt"]) ?? mtimeIso(safeContain(ctx, evalsSegments(name))),
       passed: suite["passed"] === true && entries.every((e) => e.passed),
       entries,
       partialEntries: entries.filter((e) => e.partial).length,
@@ -680,9 +724,14 @@ export const evalSuites: M3Handler = (ctx) => {
     return {
       ...absent("no CI suite runs recorded", "crewhaus eval suite <suite> --tier fast"),
       suites,
+      withheld: null,
     };
   }
-  return { ...found(null, "crewhaus eval suite <suite> --tier fast"), suites };
+  return {
+    ...found(null, "crewhaus eval suite <suite> --tier fast"),
+    suites,
+    withheld: words.withheld(),
+  };
 };
 
 const SUITE_TIERS = new Set(["fast", "nightly", "release"]);
@@ -732,7 +781,16 @@ export function trendSeries(entries: readonly RunIndexEntry[], pinned: ReadonlyS
     const points = s.points.map((p) => {
       const entry = byRun.get(p.runId);
       return {
-        ...p,
+        runId: p.runId,
+        ts: p.ts,
+        passRate: p.passRate,
+        meanScore: p.meanScore,
+        sampleCount: p.sampleCount,
+        ...field("costUsd", p.costUsd),
+        ...field("p95LatencyMs", p.p95LatencyMs),
+        ...field("flakyCount", p.flakyCount),
+        ...field("partial", p.partial),
+        ...field("pinned", p.pinned),
         agentCostUsd: entry?.agentCostUsd ?? null,
         judgeCostUsd: entry?.judgeCostUsd ?? null,
         replayed: entry?.replayed === true,
@@ -1198,6 +1256,7 @@ const COVERAGE_CANDIDATES: ReadonlyArray<readonly string[]> = [
  * sessions" (`dataset mine`) a real hand-off rather than a slogan.
  */
 export const evalCoverage: M3Handler = (ctx) => {
+  const words = wordsFor(readsContent(ctx));
   for (const segments of COVERAGE_CANDIDATES) {
     const report = asObject(readJson(ctx, segments));
     if (report === undefined) continue;
@@ -1205,19 +1264,24 @@ export const evalCoverage: M3Handler = (ctx) => {
       .map((g) => asObject(g))
       .filter((g): g is Record<string, unknown> => g !== undefined)
       .map((gap) => ({
-        behavior: str(gap["behavior"]) ?? str(gap["name"]) ?? "(behavior)",
-        kind: str(gap["kind"]) ?? null,
-        frequency: num(gap["frequency"]) ?? num(gap["count"]) ?? null,
-        sessions: (Array.isArray(gap["sessions"]) ? gap["sessions"] : []).map((s) => String(s)),
-        detail: maskText(str(gap["detail"]) ?? ""),
+        // `eval coverage` names a gap's `subject` and counts its `sessions`.
+        behavior:
+          nameOf(gap["subject"]) ?? nameOf(gap["behavior"]) ?? nameOf(gap["name"]) ?? "(behavior)",
+        kind: nameOf(gap["kind"]) ?? null,
+        frequency: num(gap["frequency"]) ?? num(gap["count"]) ?? num(gap["sessions"]) ?? null,
+        sessions: (Array.isArray(gap["sessions"]) ? gap["sessions"] : []).filter(
+          (s): s is string => typeof s === "string" && SESSION_ID_SHAPE.test(s),
+        ),
+        detail: words.show(maskText(str(gap["detail"]) ?? ""), ""),
       }));
     return {
       ...found(null, "crewhaus eval coverage -o .crewhaus/coverage --format json"),
       gaps,
       source: segments.join("/"),
-      generatedAt: str(report["generatedAt"]) ?? mtimeIso(safeContain(ctx, segments)),
+      generatedAt: isoInstantOf(report["generatedAt"]) ?? mtimeIso(safeContain(ctx, segments)),
       sessionsScanned: num(report["sessionsScanned"]) ?? null,
       handoff: "crewhaus dataset mine --sessions all",
+      withheld: words.withheld(),
     };
   }
   return {
@@ -1230,6 +1294,7 @@ export const evalCoverage: M3Handler = (ctx) => {
     generatedAt: null,
     sessionsScanned: null,
     handoff: "crewhaus dataset mine --sessions all",
+    withheld: null,
   };
 };
 
@@ -1269,15 +1334,16 @@ export const sentinel: M3Handler = (ctx) => {
   const config = asObject(baselineRun?.["config"]) ?? {};
   const baseline = {
     dir: SENTINEL_BASELINE.join("/"),
-    runId: str(baselineRun?.["runId"]) ?? null,
-    specHash: str(config["specHash"]) ?? null,
-    datasetHash: str(config["datasetHash"]) ?? null,
-    gradersHash: str(config["gradersHash"]) ?? null,
-    judgeModel: str(config["judgeModel"]) ?? null,
-    frozenAt: str(baselineRun?.["startedAt"]) ?? mtimeIso(baselineDir),
+    runId: nameOf(baselineRun?.["runId"]) ?? null,
+    specHash: nameOf(config["specHash"]) ?? null,
+    datasetHash: nameOf(config["datasetHash"]) ?? null,
+    gradersHash: nameOf(config["gradersHash"]) ?? null,
+    judgeModel: nameOf(config["judgeModel"]) ?? null,
+    frozenAt: isoInstantOf(baselineRun?.["startedAt"]) ?? mtimeIso(baselineDir),
   };
   const runs = runIndex(ctx).sort((a, b) => (a.ts < b.ts ? 1 : -1));
-  const lastRun = runs[0] ?? null;
+  const lastEntry = runs[0];
+  const lastRun = lastEntry === undefined ? null : (runRowOf(lastEntry) ?? null);
   const mismatches: string[] = [];
   if (lastRun !== null) {
     if (baseline.specHash !== null && lastRun.specHash !== baseline.specHash) {
@@ -1333,6 +1399,7 @@ export const sentinelRun: M3Handler = (ctx) => {
  *  than an empty panel it cannot interpret. */
 export const voiceEvals: M3Handler = (ctx) => {
   const target = ctx.entry?.target ?? "";
+  const words = wordsFor(readsContent(ctx));
   if (target !== "voice") {
     return {
       ...absent(`voice replays apply to the voice target only (this harness is "${target}")`, null),
@@ -1340,13 +1407,14 @@ export const voiceEvals: M3Handler = (ctx) => {
       target,
       report: null,
       replays: 0,
+      withheld: null,
     };
   }
   const replays = listNames(safeContain(ctx, [".crewhaus", "voice-replays"])).filter((n) =>
     n.endsWith(".jsonl"),
   ).length;
-  const report = asObject(readJson(ctx, evalsSegments("voice", "voice-eval.json")));
-  if (report === undefined) {
+  const report = voiceReportOf(readJson(ctx, evalsSegments("voice", "voice-eval.json")), words);
+  if (report === null) {
     return {
       ...absent(
         replays === 0
@@ -1358,6 +1426,7 @@ export const voiceEvals: M3Handler = (ctx) => {
       target,
       report: null,
       replays,
+      withheld: null,
     };
   }
   return {
@@ -1366,6 +1435,7 @@ export const voiceEvals: M3Handler = (ctx) => {
     target,
     report,
     replays,
+    withheld: words.withheld(),
   };
 };
 
@@ -1428,9 +1498,12 @@ export const optimizerRun: M3Handler = (ctx) => {
 };
 
 /** `GET /api/h/:id/evals/optimize/:optRunId` — one optimizer run's artifact
- *  tree, containment-checked PER FILE and masked. */
+ *  tree, containment-checked PER FILE and masked. What was decided about each
+ *  proposal and how it scored is for everyone who may read the harness; the
+ *  proposals themselves, and why, are content. */
 export const optimizerArtifacts: M3Handler = (ctx) => {
   const optRunId = ctx.params["optRunId"] as string;
+  const words = wordsFor(readsContent(ctx));
   const runDir = safeContain(ctx, optimizeSegments(optRunId));
   const optimizeVerb = offersOf(ctx).optimize.verb;
   if (!isDirAt(runDir)) {
@@ -1440,7 +1513,9 @@ export const optimizerArtifacts: M3Handler = (ctx) => {
       files: [],
       decisions: null,
       patchedYaml: null,
+      patchedYamlTruncated: false,
       patch: null,
+      withheld: null,
     };
   }
   const files: Array<Record<string, unknown>> = [];
@@ -1468,14 +1543,21 @@ export const optimizerArtifacts: M3Handler = (ctx) => {
   };
   walk([], 0);
   const patched = readProse(ctx, optimizeSegments(optRunId, "advice", "patched.yaml"));
+  const decisions = adviceDecisionsOf(
+    readJson(ctx, optimizeSegments(optRunId, "advice", "decisions.json")),
+    words,
+  );
+  const patch = proposedPatchOf(readJson(ctx, optimizeSegments(optRunId, "patch.json")), words);
+  const patchedYaml = words.show(patched?.text ?? null, null);
   return {
     ...found(null, optimizeVerb),
     optRunId,
     files,
-    decisions: readJson(ctx, optimizeSegments(optRunId, "advice", "decisions.json")) ?? null,
-    patch: readJson(ctx, optimizeSegments(optRunId, "patch.json")) ?? null,
-    patchedYaml: patched?.text ?? null,
-    patchedYamlTruncated: patched?.truncated ?? false,
+    decisions,
+    patch,
+    patchedYaml,
+    patchedYamlTruncated: patchedYaml !== null && patched?.truncated === true,
+    withheld: words.withheld(),
   };
 };
 
@@ -1525,11 +1607,14 @@ export const flywheel: M3Handler = (ctx) => {
       launches,
     };
   }
+  const statePath = safeContain(ctx, [".crewhaus", "flywheel", "state.json"]);
+  const stateAt = isFileAt(statePath) ? mtimeIso(statePath) : null;
   return {
     ...found(precedence, offers.flywheel.verb),
     scaffolded,
     workflows,
-    state: readJson(ctx, [".crewhaus", "flywheel", "state.json"]) ?? null,
+    // When the loop's state was last written; nothing of the file itself is served.
+    state: stateAt === null ? null : { at: stateAt },
     lastRunAt: mtimeIso(stateDir),
     datasetPrecedence: shadow,
     launches,
@@ -1564,6 +1649,7 @@ const EXPERIMENT_BOUNDARY =
 /** `GET /api/h/:id/evals/experiments` — `experiment status`, folded here. */
 export const experiments: M3Handler = (ctx) => {
   const dir = safeContain(ctx, [".crewhaus", "experiments"]);
+  const words = wordsFor(readsContent(ctx));
   const names = [
     ...new Set(
       listNames(dir)
@@ -1577,12 +1663,12 @@ export const experiments: M3Handler = (ctx) => {
     const tallies = new Map<string, { n: number; successes: number; sources: Set<string> }>();
     for (const raw of lines) {
       const row = asObject(raw);
-      const version = str(row?.["version"]);
+      const version = nameOf(row?.["version"]);
       if (version === undefined) continue;
       const tally = tallies.get(version) ?? { n: 0, successes: 0, sources: new Set<string>() };
       tally.n += 1;
       if (row?.["outcome"] === "success" || row?.["outcome"] === "pass") tally.successes += 1;
-      const source = str(row?.["source"]);
+      const source = nameOf(row?.["source"]);
       if (source !== undefined) tally.sources.add(source);
       tallies.set(version, tally);
     }
@@ -1615,7 +1701,10 @@ export const experiments: M3Handler = (ctx) => {
       control: control?.[0] ?? null,
       variants,
       totalObservations: variants.reduce((acc, v) => acc + v.n, 0),
-      assignment: readJson(ctx, [".crewhaus", "experiments", `${name}.assignment.json`]) ?? null,
+      assignment: assignmentOf(
+        readJson(ctx, [".crewhaus", "experiments", `${name}.assignment.json`]),
+        words,
+      ),
     };
   });
   if (out.length === 0) {
@@ -1626,12 +1715,14 @@ export const experiments: M3Handler = (ctx) => {
       ),
       experiments: out,
       boundary: EXPERIMENT_BOUNDARY,
+      withheld: null,
     };
   }
   return {
     ...found(null, "crewhaus experiment status"),
     experiments: out,
     boundary: EXPERIMENT_BOUNDARY,
+    withheld: words.withheld(),
   };
 };
 
@@ -1859,6 +1950,7 @@ function joinResolution(joinable: boolean, transcriptPresent: boolean): JoinReso
  * and it never drops an annotation to make the number look better.
  */
 export const annotations: M3Handler = (ctx) => {
+  const words = wordsFor(readsContent(ctx));
   const rows: Array<Record<string, unknown>> = [];
   const reach = ctx.harnessDir === null ? undefined : reachableSessionRoot(ctx.harnessDir);
   for (const runId of listNames(safeContain(ctx, evalsSegments()))) {
@@ -1875,12 +1967,12 @@ export const annotations: M3Handler = (ctx) => {
         rows.push({
           runId,
           sampleId,
-          verdict: str(row["verdict"]) ?? null,
-          note: maskText(str(row["note"]) ?? ""),
-          correction: maskText(str(row["correction"]) ?? ""),
-          by: str(row["by"]) ?? null,
-          ts: str(row["ts"]) ?? null,
-          sessionId: sessionId ?? null,
+          verdict: row["verdict"] === "pass" || row["verdict"] === "fail" ? row["verdict"] : null,
+          note: words.show(maskText(str(row["note"]) ?? ""), ""),
+          correction: words.show(maskText(str(row["correction"]) ?? ""), ""),
+          by: nameOf(row["by"]) ?? null,
+          ts: isoInstantOf(row["ts"]) ?? null,
+          sessionId: joinable ? sessionId : null,
           join: joinResolution(joinable, transcriptHere),
         });
       }
@@ -1919,5 +2011,6 @@ export const annotations: M3Handler = (ctx) => {
         `.crewhaus/feedback/${ANNOTATION_SINK}.jsonl (FeedbackRecord, written when the sample records a session id)`,
       ],
     },
+    withheld: words.withheld(),
   };
 };

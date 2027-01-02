@@ -713,12 +713,19 @@ describe("optimizer run ids", () => {
   test("artifacts open for the id the CLI mints, and a run_ id no longer resolves", async () => {
     const t = boot();
     const dir = labHarness(t);
-    writeJson(dir, [".crewhaus", "optimize", OPT_ID, "patch.json"], { patches: [] });
+    const patch = {
+      target: "cli",
+      path: ["agent", "instructions"],
+      op: "replace",
+      value: "Answer briefly.",
+      rationale: "shorter answers scored higher",
+    };
+    writeJson(dir, [".crewhaus", "optimize", OPT_ID, "patch.json"], patch);
     const id = await register(t, dir);
     const ok = await t.api(`/api/h/${id}/evals/optimize/${OPT_ID}`);
     expect(ok.status).toBe(200);
     expect(ok.body["optRunId"]).toBe(OPT_ID);
-    expect(ok.body["patch"]).toEqual({ patches: [] });
+    expect(ok.body["patch"]).toEqual(patch);
     const legacy = await t.api(`/api/h/${id}/evals/optimize/run_00000000000000aa`);
     expect(legacy.status).toBe(400);
   });

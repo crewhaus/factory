@@ -256,8 +256,6 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
   // views/evals.js run drill-down
   evalRun: [
     ["runId", "string"],
-    ["summary", "object"],
-    ["summary.aggregates.passRate", "number"],
     ["sampleIds[]", "string"],
     ["stats.passRate", "number|null"],
     ["stats.meanScore", "number|null"],
@@ -275,6 +273,7 @@ const VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = {
     ["rows[].note", "string"],
     ["rows[].flaky", "boolean"],
     ["rows[].needsReview", "boolean"],
+    ["withheld", "object|null"],
   ],
   // views/evals.js sample drill-down
   evalSample: [
@@ -925,9 +924,9 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   // explain an empty screen (the classified crash, the join's reason, the
   // sessionKey caveat, the dataset-precedence shadow) are exactly the ones a
   // stub would have quietly dropped.
-  evalMatrix: m3Read(["cells", "array"], ["roots", "array"]),
-  evalMatrixCell: m3Read(["cell", "string"]),
-  evalSuites: m3Read(["suites", "array"]),
+  evalMatrix: m3Read(["cells", "array"], ["roots", "array"], ["withheld", "object|null"]),
+  evalMatrixCell: m3Read(["cell", "string"], ["withheld", "object|null"]),
+  evalSuites: m3Read(["suites", "array"], ["withheld", "object|null"]),
   evalTrends: m3Read(
     ["series", "array"],
     // Each series is cut where its instrument changed (one segment when
@@ -941,11 +940,15 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
   judgeCalibration: m3Read(["specs", "array"]),
   graderCards: m3Read(["graders", "array"], ["instrumentCount", "number"]),
   redteam: m3Read(["runs", "array"], ["dataset", "object|null"]),
-  evalCoverage: m3Read(["gaps", "array"], ["handoff", "string"]),
+  evalCoverage: m3Read(["gaps", "array"], ["handoff", "string"], ["withheld", "object|null"]),
   sentinel: m3Read(["baseline", "object|null"], ["attribution", "object|null"]),
-  voiceEvals: m3Read(["applicable", "boolean"], ["target", "string"]),
+  voiceEvals: m3Read(["applicable", "boolean"], ["target", "string"], ["withheld", "object|null"]),
   optimizer: m3Read(["runs", "array"], ["acceptance", "string"]),
-  optimizerArtifacts: m3Read(["optRunId", "string"], ["files", "array"]),
+  optimizerArtifacts: m3Read(
+    ["optRunId", "string"],
+    ["files", "array"],
+    ["withheld", "object|null"],
+  ),
   flywheel: m3Read(
     ["workflows", "array"],
     ["datasetPrecedence.shadowing", "boolean"],
@@ -958,7 +961,11 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["launches.flywheel.offered", "boolean"],
     ["launches.flywheel.note", "string|null"],
   ),
-  experiments: m3Read(["experiments", "array"], ["boundary", "string"]),
+  experiments: m3Read(
+    ["experiments", "array"],
+    ["boundary", "string"],
+    ["withheld", "object|null"],
+  ),
   // F-7 is reported, never faked: how many annotations exist, how many the
   // (sessionId, turnNumber) join can reach, and what would fix the rest.
   annotations: m3Read(
@@ -967,6 +974,7 @@ const M3_VIEW_READS: Record<string, ReadonlyArray<readonly [string, string]>> = 
     ["join.resolvable", "number"],
     ["join.reason", "string"],
     ["join.upstreamFix", "string"],
+    ["withheld", "object|null"],
   ),
   datasets: m3Read(["datasets", "array"], ["root", "string"]),
   dataset: m3Read(["name", "string"], ["versions", "array"], ["autoMaintained", "string|null"]),

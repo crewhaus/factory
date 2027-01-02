@@ -1,6 +1,6 @@
 /**
  * A row the server left words out of says why in their place: in the sessions list, beside a
- * rating and on a mined case. A conversation kept from the reader has no link to its page.
+ * rating, on a mined case and under a failed run. A conversation kept from the reader has no link to its page.
  * Rendered against just enough DOM (`createElement` + `textContent`), with `fetch` stubbed.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -200,5 +200,39 @@ describe("a row that something was left out of", () => {
     const rest = [CONTENT, "the tool said no"];
     expect(await why({})).toEqual([`tool-error · ${USED}`, ...rest]);
     expect(await why({ note: NOTE, unsure: true })).toEqual([`tool-error · ${MAY_HAVE}`, ...rest]);
+  });
+
+  test("in the process view, a failed run says what is left out, and never that nothing was captured", async () => {
+    // @ts-expect-error — hand-written browser JS, typed as text for the embed map
+    const { procCard } = await import("../assets/js/views/proc.js");
+    const shown = (forensics: Record<string, unknown>): string =>
+      (
+        procCard(
+          { state: "crashed", forensics: { runId: "run_1", exitCode: 1, tail: [], ...forensics } },
+          { id: HARNESS, dir: "/h" },
+          () => {},
+        ) as FakeNode
+      ).textContent;
+    for (const [kept, words] of [
+      [{ hidden: ["content"] }, CONTENT],
+      [PEOPLE, USED],
+    ] as const) {
+      expect(shown(kept)).toContain(words);
+      expect(shown(kept)).not.toContain("no captured tail");
+    }
+    expect(shown({})).toContain("no captured tail");
+    const printed = shown({ tail: ["it stopped"] });
+    expect(printed).toContain("it stopped");
+    expect(printed).not.toContain(CONTENT);
+    // One of the two is kept from the reader: the other stands, and the rest is said.
+    for (const [part, text] of [
+      [{ tail: ["it stopped"] }, "it stopped"],
+      [{ lastRunFailed: { error: "no more credit" } }, "no more credit"],
+    ] as const) {
+      const shownPart = shown({ ...part, ...PEOPLE });
+      expect(shownPart).toContain(text);
+      expect(shownPart).toContain(USED);
+      expect(shownPart).not.toContain("no captured tail");
+    }
   });
 });

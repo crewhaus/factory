@@ -34,21 +34,32 @@ const kindOf = (run: GroupRun): NotificationKind | undefined =>
 
 /** The open runs of one cause in one harness that a rule is about, by when they failed. */
 export type CauseRuns = {
-  /** The newest failure's time. */
+  /** The newest failure's time, however it is stamped. */
   readonly latest: number;
-  /** The oldest one's: when it is later than a failure that was told, that one is over. */
+  /**
+   * The oldest one's: when it is later than a failure that was told, that one is over. It is
+   * ahead of the clock only when they all are.
+   */
   readonly since: number;
   /** The newest that is not ahead of the clock, when there is one. */
   readonly newest?: number;
+  /** The oldest that is ahead of the clock, when there is one. */
+  readonly ahead?: number;
+  /** When a person set the cause aside in this harness, if it failed for it again since. */
+  readonly setAside?: number;
 };
 
 /** The runs of several causes in one harness, as those of one. */
 export function together(all: readonly CauseRuns[]): CauseRuns {
-  const newest = all.flatMap((runs) => (runs.newest === undefined ? [] : [runs.newest]));
+  const times = (of: "newest" | "ahead" | "setAside") =>
+    all.flatMap((runs) => (runs[of] === undefined ? [] : [runs[of]]));
+  const [newest, ahead, setAside] = [times("newest"), times("ahead"), times("setAside")];
   return {
     latest: Math.max(...all.map((runs) => runs.latest)),
     since: Math.min(...all.map((runs) => runs.since)),
     ...(newest.length > 0 ? { newest: Math.max(...newest) } : {}),
+    ...(ahead.length > 0 ? { ahead: Math.min(...ahead) } : {}),
+    ...(setAside.length > 0 ? { setAside: Math.max(...setAside) } : {}),
   };
 }
 
@@ -86,23 +97,17 @@ export function failedRunsOf(attention: readonly HarnessAttention[], now: number
       }
       if (group.clearedAt !== undefined) continue;
       const key = `${harness}|${group.cause.id}`;
-      const kinds = open.get(key)?.kinds ?? new Map<NotificationKind, number>();
-      let { latest, since, newest } = open.get(key) ?? {
-        latest: Number.NEGATIVE_INFINITY,
-        since: Number.POSITIVE_INFINITY,
-      };
+      const before = open.get(key);
+      const kinds = before?.kinds ?? new Map<NotificationKind, number>();
+      const found: CauseRuns[] = before === undefined ? [] : [before];
       for (const run of group.runs) {
         const kind = kindOf(run);
         if (kind === undefined) continue;
         const at = msOf(run.at) ?? 0;
         kinds.set(kind, Math.max(at, kinds.get(kind) ?? at));
-        latest = Math.max(latest, at);
-        since = Math.min(since, at);
-        if (at <= now) newest = Math.max(newest ?? at, at);
+        found.push({ latest: at, since: at, ...(at <= now ? { newest: at } : { ahead: at }) });
       }
-      if (kinds.size > 0) {
-        open.set(key, { latest, since, ...(newest !== undefined ? { newest } : {}), kinds });
-      }
+      if (found.length > 0) open.set(key, { ...together(found), kinds });
     }
   }
   const runsOf = (item: Pick<AttentionItem, "source" | "cause">, harness: string) =>

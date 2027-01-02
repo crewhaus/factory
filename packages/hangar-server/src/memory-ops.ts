@@ -98,6 +98,7 @@ import {
   liveStore,
   readHarnessSpec,
 } from "./store-layout";
+import { runEntryOf } from "./v1/quality-fields";
 
 export { isStoreName };
 
@@ -1343,19 +1344,18 @@ function latestExamRun(ctx: M3Context, dataset: string): ExamRun | null {
   const stem = basename(dataset).replace(/\.jsonl$/, "");
   let best: ExamRun | null = null;
   for (const obj of readJsonlCapped(path).objects) {
-    if (typeof obj !== "object" || obj === null) continue;
-    const row = obj as Record<string, unknown>;
-    const name = typeof row["datasetName"] === "string" ? row["datasetName"] : "";
+    const run = runEntryOf(obj);
+    if (run === undefined) continue;
+    const name = run.datasetName;
     // A regression-unioned run (`smoke+regressions@v3`) is still the exam.
     if (name !== stem && !name.startsWith(`${stem}+`)) continue;
-    const ts = typeof row["ts"] === "string" ? row["ts"] : "";
-    if (best !== null && ts <= best.ts) continue;
+    if (best !== null && run.ts <= best.ts) continue;
     best = {
-      runId: typeof row["runId"] === "string" ? row["runId"] : "",
-      ts,
-      passRate: typeof row["passRate"] === "number" ? row["passRate"] : null,
-      meanScore: typeof row["meanScore"] === "number" ? row["meanScore"] : null,
-      sampleCount: typeof row["sampleCount"] === "number" ? row["sampleCount"] : null,
+      runId: run.runId,
+      ts: run.ts,
+      passRate: run.passRate ?? null,
+      meanScore: run.meanScore ?? null,
+      sampleCount: run.sampleCount ?? null,
     };
   }
   return best;

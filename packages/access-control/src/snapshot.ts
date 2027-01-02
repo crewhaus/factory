@@ -6,6 +6,7 @@
  */
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
+import { LOCAL_ACTOR_RE } from "@crewhaus/control-contract";
 import { foldStates } from "@crewhaus/control-records";
 import { EMPTY_SUBJECTS, type Subjects, readRevision, readSubjects } from "./files";
 import { sameLocalUser } from "./local-actor";
@@ -210,9 +211,10 @@ const UNKNOWN_LINK: LocalLink = Object.freeze({ state: "unknown" });
 /**
  * {@link localPrincipalOf} for a caller that acts on nobody being linked. `none` only when
  * the records are whole enough to show it: they hold the home owner, the owner's row and
- * link rows, every active `local` link has its principal's row and its subject, and every
- * local subject has its link's row. Otherwise, and when the same OS user is linked under
- * another computer name, the answer is `unknown`.
+ * link rows, every active `local` link has its principal's row and, where that principal is
+ * active, a subject that names a local actor, and no subject names the same OS user without
+ * its link's row. Otherwise, and when the same OS user is linked under another computer name,
+ * the answer is `unknown`.
  */
 export function localLinkOf(snapshot: AccessSnapshot, localActor: string): LocalLink {
   const principal = localPrincipalOf(snapshot, localActor);
@@ -230,7 +232,8 @@ export function localLinkOf(snapshot: AccessSnapshot, localActor: string): Local
     if (holder === undefined) return UNKNOWN_LINK;
     if (holder.state !== "active") continue;
     const subject = snapshot.subjects.links[link.id];
-    if (subject === undefined || sameLocalUser(subject, localActor)) return UNKNOWN_LINK;
+    if (subject === undefined || !LOCAL_ACTOR_RE.test(subject)) return UNKNOWN_LINK;
+    if (sameLocalUser(subject, localActor)) return UNKNOWN_LINK;
   }
   for (const [id, subject] of Object.entries(snapshot.subjects.links)) {
     if (!rows.has(id) && sameLocalUser(subject, localActor)) return UNKNOWN_LINK;

@@ -87,6 +87,8 @@ function dataHarness(t: TestServer): string {
         ts: iso(NOW - DAY),
         outDir: "/gone",
       },
+      // No run: its time is none.
+      { runId: "run_000000000000cc03", specName: "data", datasetName: "core@v1", ts: "zz later" },
     ],
     evalRuns: [
       {
@@ -95,6 +97,8 @@ function dataHarness(t: TestServer): string {
           results: [
             { sampleId: "a", pass: true },
             { sampleId: "b", pass: false },
+            // Not the name of a case: a text of two lines.
+            { sampleId: "two\nlines", pass: true },
           ],
         },
       },
@@ -104,6 +108,7 @@ function dataHarness(t: TestServer): string {
           results: [
             { sampleId: "a", pass: true },
             { sampleId: "b", pass: true },
+            { sampleId: "two\nlines", pass: true },
           ],
         },
       },
@@ -121,7 +126,13 @@ function dataHarness(t: TestServer): string {
     sampleHashes: { train: ["deadbeefdeadbeef"], dev: ["deadbeefdeadbeef"], test: ["deadbeef"] },
     createdAt: iso(NOW - 30 * DAY),
     releases: [
-      { version: "v1", runId: "run_000000000000cc01", ts: iso(NOW - 5 * DAY), passRate: 0.9 },
+      {
+        version: "v1",
+        runId: "run_000000000000cc01",
+        ts: iso(NOW - 5 * DAY),
+        passRate: 0.9,
+        remark: "a field no release has",
+      },
     ],
   });
   writeJson(dir, [".crewhaus", "datasets", "data-ratings", "v1.json"], {
@@ -217,8 +228,15 @@ describe("the registry panel", () => {
     const id = await register(t, dataHarness(t));
     const { body } = await t.api(`/api/h/${id}/data/datasets/core`);
     expect(body["name"]).toBe("core");
-    const versions = body["versions"] as Array<{ version: string; burn: { count: number } }>;
+    const versions = body["versions"] as Array<{
+      version: string;
+      burn: { count: number; releases: unknown[] };
+    }>;
     expect(versions[0]?.burn.count).toBe(1);
+    // A release is its four fields, whatever else its entry holds.
+    expect(versions[0]?.burn.releases).toEqual([
+      { version: "v1", runId: "run_000000000000cc01", ts: iso(NOW - 5 * DAY), passRate: 0.9 },
+    ]);
     const lock = body["testSplit"] as { locked: boolean; verb: string };
     expect(lock.locked).toBe(true);
     expect(lock.verb).toContain("release");
@@ -291,12 +309,14 @@ describe("status + quarantine", () => {
       name: string;
       version: string;
       runCount: number;
+      lastRunTs: string | null;
       ageDays: number;
       saturation: { runsConsidered: number; alwaysPassing: string[] };
     }>;
     const core = rows.find((r) => r.name === "core") as (typeof rows)[number];
     // Both the exact run and the regression-unioned one join.
     expect(core.runCount).toBe(2);
+    expect(core.lastRunTs).toBe(iso(NOW - DAY));
     expect(core.ageDays).toBe(30);
     // `a` passed in both runs and no longer discriminates; `b` did not.
     expect(core.saturation.alwaysPassing).toEqual(["a"]);

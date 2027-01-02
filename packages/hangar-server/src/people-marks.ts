@@ -1474,7 +1474,11 @@ export function liveExecutionShown(
     snapshot: (each) =>
       each.sessionId === undefined && each.forensics === undefined
         ? each
-        : snapshotShown(each, peopleMarksOf(deps, access, harness, dir, holder)),
+        : snapshotShown(
+            each,
+            peopleMarksOf(deps, access, harness, dir, holder),
+            access?.canReadContent(harness) === true,
+          ),
   };
 }
 
@@ -1580,14 +1584,30 @@ export type ForensicsShown = RunForensics & { readonly hidden?: readonly string[
 /**
  * What a supervisor kept of a run that failed, as this caller may read it: the lines the
  * execution printed go by {@link ExecutionShown.prose} and its failure event by
- * {@link ExecutionShown.event}, as the detail of the same run does ({@link detailShown}). Its
- * id, exit code and signal stay.
+ * {@link ExecutionShown.event}, as the detail of the same run does ({@link detailShown}). Both
+ * are content: a caller without `content` (`h.read.content`) gets neither, and `hidden` says
+ * `["content"]`. Its id, exit code and signal stay.
  *
  * First consumers: Home's process view, and the state frames of its live run feed.
  */
-export function forensicsShown(forensics: RunForensics, marks: PeopleMarks): ForensicsShown {
-  const shown = marks.execution(forensics.runId);
+export function forensicsShown(
+  forensics: RunForensics,
+  marks: PeopleMarks,
+  content: boolean,
+): ForensicsShown {
   const { lastRunFailed, tail, ...rest } = forensics;
+  if (!content) {
+    const { runId, exitCode, signal } = rest;
+    const nothing = lastRunFailed === undefined && tail.length === 0;
+    return {
+      runId,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      tail: [],
+      ...(nothing ? {} : { hidden: HIDDEN_CONTENT }),
+    };
+  }
+  const shown = marks.execution(forensics.runId);
   const event = lastRunFailed === undefined || shown.event(lastRunFailed);
   if (shown.prose && event) return forensics;
   return {
@@ -1608,6 +1628,7 @@ export function forensicsShown(forensics: RunForensics, marks: PeopleMarks): For
 export function snapshotShown(
   snapshot: SupervisorSnapshot,
   marks: PeopleMarks,
+  content: boolean,
 ): SupervisorSnapshot {
   const { sessionId, forensics, ...rest } = snapshot;
   return {
@@ -1615,6 +1636,6 @@ export function snapshotShown(
     ...(sessionId !== undefined && namesConversation(marks, snapshot.runId, sessionId)
       ? { sessionId }
       : {}),
-    ...(forensics !== undefined ? { forensics: forensicsShown(forensics, marks) } : {}),
+    ...(forensics !== undefined ? { forensics: forensicsShown(forensics, marks, content) } : {}),
   };
 }

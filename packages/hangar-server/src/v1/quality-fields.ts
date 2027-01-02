@@ -16,7 +16,8 @@ import type { RunIndexEntry } from "@crewhaus/eval-report";
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const fieldsOf = (value: unknown): Fields | undefined =>
+/** A parsed value's fields when it is an object, never a list; else `undefined`. */
+export const fieldsOf = (value: unknown): Fields | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Fields)
     : undefined;
@@ -33,7 +34,8 @@ export function isoInstantOf(value: unknown): string | undefined {
     : undefined;
 }
 
-const countOf = (value: unknown): number | undefined =>
+/** A whole number from 0 up, or `undefined`. */
+export const countOf = (value: unknown): number | undefined =>
   Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined;
 
 const within = (value: unknown, low: number, high: number): number | undefined =>
@@ -86,6 +88,25 @@ const RUN_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Why a run graded recorded answers; a live run records none. */
 const RUN_PURPOSES: ReadonlyArray<NonNullable<RunIndexEntry["purpose"]>> = ["regrade", "preview"];
 
+/** The longest name served; a longer one is dropped, never cut. */
+const NAME_MAX_CHARS = 200;
+
+const hasControlCharacter = (text: string): boolean =>
+  [...text].some((char) => {
+    const code = char.codePointAt(0) as number;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+  });
+
+/** A name: text of at most {@link NAME_MAX_CHARS}, on one line; `undefined` for any other value. */
+export function nameOf(value: unknown): string | undefined {
+  return typeof value === "string" &&
+    value !== "" &&
+    value.length <= NAME_MAX_CHARS &&
+    !hasControlCharacter(value)
+    ? value
+    : undefined;
+}
+
 type Check = (value: unknown) => boolean;
 const isText: Check = (value) => typeof value === "string";
 const isCount: Check = (value) => countOf(value) !== undefined;
@@ -95,14 +116,14 @@ const isFigure: Check = (value) => typeof value === "number" && Number.isFinite(
 const isAverage: Check = (value) => value === null || isFigure(value);
 
 /** What every line of the eval index holds. */
-const RUN_NEEDS: ReadonlyArray<readonly [keyof RunIndexEntry, Check]> = [
+export const RUN_NEEDS: ReadonlyArray<readonly [keyof RunIndexEntry, Check]> = [
   ["runId", (value) => typeof value === "string" && RUN_SEGMENT_RE.test(value)],
   ["ts", (value) => isoInstantOf(value) !== undefined],
   ["specName", isText],
   ["datasetName", isText],
 ];
 /** What a line may hold: every other field a run line, a trend or its segments are drawn from. */
-const RUN_MAY_HOLD: ReadonlyArray<readonly [keyof RunIndexEntry, Check]> = [
+export const RUN_MAY_HOLD: ReadonlyArray<readonly [keyof RunIndexEntry, Check]> = [
   ["passRate", isAverage],
   ["meanScore", isAverage],
   ["p95LatencyMs", isAverage],
@@ -145,8 +166,37 @@ export function isRunEntry(line: RunIndexEntry): boolean {
   );
 }
 
+/**
+ * A parsed line of the eval index as a read may draw on it; `undefined` when it is no run.
+ * Beyond {@link isRunEntry}, each name in it is a name ({@link nameOf}): a line whose spec or
+ * dataset is none is no run, and any other text that is none is left off the line. Every
+ * read of the index starts here, so none has to check a name again.
+ *
+ * `specSource`, a path of this computer, stays as it is for what compares it, and is served
+ * by no read.
+ */
+export function runEntryOf(parsed: unknown): RunIndexEntry | undefined {
+  const line = fieldsOf(parsed) as RunIndexEntry | undefined;
+  if (line === undefined || !isRunEntry(line)) return undefined;
+  if (nameOf(line.specName) === undefined || nameOf(line.datasetName) === undefined) {
+    return undefined;
+  }
+  const unnamed = new Set<string>();
+  for (const [name] of RUN_MAY_HOLD) {
+    const value = line[name];
+    if (typeof value === "string" && name !== "specSource" && nameOf(value) === undefined) {
+      unnamed.add(name);
+    }
+  }
+  return unnamed.size === 0
+    ? line
+    : (Object.fromEntries(
+        Object.entries(line).filter(([name]) => !unnamed.has(name)),
+      ) as RunIndexEntry);
+}
+
 /** `{ [name]: value }`, or nothing when there is no value to serve. */
-function field<const K extends string, V>(name: K, value: V | undefined): { [P in K]?: V } {
+export function field<const K extends string, V>(name: K, value: V | undefined): { [P in K]?: V } {
   return value === undefined ? {} : ({ [name]: value } as { [P in K]: V });
 }
 

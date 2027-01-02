@@ -413,6 +413,15 @@ describe("the test-case confirmation", () => {
   });
 });
 
+test("a status that says nothing yet takes no room, and stays for a screen reader", () => {
+  const status = rule('.job-action > [role="status"]');
+  expect(status).toContain("margin: 0;");
+  expect(status).not.toContain("display");
+  const words = rule(".recorded-words");
+  expect(words).toContain("white-space: normal;");
+  expect(words).toContain("overflow-wrap: anywhere;");
+});
+
 describe("a work item's folded check log", () => {
   test("wraps at any width and scrolls in its own box, so a long line never widens the page", () => {
     const log = rule(".work-fold pre");

@@ -359,10 +359,13 @@ describe("eval routes", () => {
     const run = await t.api(`/api/h/${id}/evals/run_00000000000000ab`);
     expect(run.status).toBe(200);
     expect(run.body["sampleIds"]).toEqual(["s1"]);
-    const aggregates = (run.body["summary"] as Record<string, Record<string, unknown>>)[
-      "aggregates"
-    ];
-    expect(aggregates?.["passRate"]).toBe(0);
+    expect(Object.keys(run.body).sort()).toEqual([
+      "rows",
+      "runId",
+      "sampleIds",
+      "stats",
+      "withheld",
+    ]);
     expect(run.body["stats"]).toMatchObject({ passRate: 0, sampleCount: 1, measuredCount: 1 });
     expect(run.body["rows"]).toEqual([
       expect.objectContaining({ sampleId: "s1", dir: "s1", verdict: "fail" }),
