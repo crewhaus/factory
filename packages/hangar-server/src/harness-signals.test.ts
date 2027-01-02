@@ -93,6 +93,25 @@ describe("the signals of a harness", () => {
     }
   });
 
+  test("a dream of another spec that cannot be read is unknown too, and a stray file is none", () => {
+    const { one, read } = fixture();
+    const dreams = join(one.dir, ".crewhaus", "dream");
+    const other = join(dreams, "other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(dreams, "notes.txt"), "not a dream\n");
+    writeFileSync(join(other, "state.json"), '{"lastRunAt":"2026-11-10","lastOutcome":"ok"}\n');
+    expect(read()[0].unread).toBeUndefined();
+    for (const at of [other, join(other, "state.json")]) {
+      renameSync(at, join(one.dir, "kept"));
+      symlinkSync(join(one.dir, "nobody"), at);
+      expect([at, read()[0].unread]).toEqual([at, ["dream-overdue"]]);
+      // Moved, not removed: a link to a folder cannot be removed everywhere.
+      renameSync(at, join(one.dir, `put-${at.length}`));
+      renameSync(join(one.dir, "kept"), at);
+    }
+    expect(read()[0].unread).toBeUndefined();
+  });
+
   test("one read that breaks off is that kind's alone", () => {
     const { one, read, warnings } = fixture();
     const at = join(one.dir, ".crewhaus", "incidents");
@@ -130,6 +149,18 @@ describe("the signals of a harness", () => {
     // Marked away in the registry, it is until the registry has seen it again.
     const marked = entries.map((e, i) => (i === 0 ? { ...e, missingSince: "2026-11-10" } : e));
     expect([...(signals(marked)[0]?.unread ?? [])].sort()).toEqual(ALL);
+  });
+
+  test("are all unknown for a harness with a file in its folder's place, also one that can be run", () => {
+    const { one, read } = fixture();
+    for (const mode of [0o644, 0o755]) {
+      renameSync(one.dir, `${one.dir}.kept`);
+      writeFileSync(one.dir, "", { mode });
+      expect([mode, [...(read()[0].unread ?? [])].sort()]).toEqual([mode, ALL]);
+      rmSync(one.dir);
+      renameSync(`${one.dir}.kept`, one.dir);
+    }
+    expect(read()[0].unread).toBeUndefined();
   });
 
   test.if(modesHold)("are all unknown for a harness whose folder cannot be opened", () => {

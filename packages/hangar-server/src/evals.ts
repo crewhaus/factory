@@ -354,7 +354,12 @@ export function evalSampleView(
 
 export type EvalHealthState = "healthy" | "regressed" | "not_measured";
 
-export type EvalHealth = { readonly state: EvalHealthState; readonly note: string };
+export type EvalHealth = {
+  readonly state: EvalHealthState;
+  readonly note: string;
+  /** The history is there and could not be read, so what it said before still stands. */
+  readonly unreadable?: true;
+};
 
 const PROBLEM_NOTE: Readonly<Record<MeasurementProblem, string>> = {
   partial: "the latest run stopped at its budget",
@@ -367,15 +372,19 @@ const PROBLEM_NOTE: Readonly<Record<MeasurementProblem, string>> = {
  * pinned RUN (not a pass rate), so the baseline's own figure comes from the run
  * index. Both are read with resumed runs collapsed, so a resumed baseline's
  * newest figure is the one that counts. No runs, no baseline or an unreadable
- * history is `not_measured`: nothing says the harness is healthy.
+ * history is `not_measured`: nothing says the harness is healthy. An unreadable one says so.
  */
 export function evalHealth(evalsDir: string, specName: string): EvalHealth {
   const notMeasured = (note: string): EvalHealth => ({ state: "not_measured", note });
+  const notRead = (file: string): EvalHealth => ({
+    ...notMeasured(unreadableNote(file)),
+    unreadable: true,
+  });
   let rows: RunIndexEntry[];
   try {
     rows = readEvalIndexLatest(evalsDir);
   } catch {
-    return notMeasured(unreadableNote(INDEX_FILENAME));
+    return notRead(INDEX_FILENAME);
   }
   if (rows.length === 0) return notMeasured("no eval runs recorded");
   let latest = rows[0] as RunIndexEntry;
@@ -393,7 +402,7 @@ export function evalHealth(evalsDir: string, specName: string): EvalHealth {
       specName,
     }).entry;
   } catch {
-    return notMeasured(unreadableNote(BASELINES_FILENAME));
+    return notRead(BASELINES_FILENAME);
   }
   if (base === undefined) return notMeasured("no baseline pinned");
   const baseRunId = base.runId;

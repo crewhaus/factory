@@ -50,7 +50,7 @@ import {
 } from "../__test__/notify";
 import { addMessage } from "../act/threads";
 import { CAUSES_PER_HARNESS } from "./failed-runs";
-import { type HarnessSignal, STATE_KEYED_KINDS } from "./legacy";
+import { type HarnessSignal, SPEC_KINDS, STATE_KEYED_KINDS } from "./legacy";
 import { RUNS_UNREAD_TOLD_MS } from "./plan";
 import { type MemberRecord, closedSlug, notificationsLedger } from "./records";
 import { type NotificationSenders, type SendAnswer, sendOutgoingMail } from "./sinks";
@@ -744,6 +744,8 @@ describe("runs that fail for one cause", () => {
     let executions = 0;
     let unread: string | undefined;
     let how: "missing" | "stale" = "missing";
+    let specless: string | undefined;
+    let quiet = false;
     let answer: SendAnswer = { ok: true };
     const people = { list: [person(PRN.owner, "owner")] };
     const warnings: string[] = [];
@@ -755,6 +757,9 @@ describe("runs that fail for one cause", () => {
           home: home({
             rules: ruleOn("exit-30", ["in-app", "webhook"], allOff),
             webhookUrl: HOOK,
+            ...(quiet
+              ? { quietHours: { enabled: true, startHour: 0, endHour: 23, utcOffsetMinutes: 0 } }
+              : {}),
           }),
           recipients: people.list,
           attention: foldAll(dirs, now).flatMap((a, i) => {
@@ -765,7 +770,11 @@ describe("runs that fail for one cause", () => {
           }),
           harnesses: harnessesOf(dirs.length),
           signals: dirs.map((dir, i) =>
-            signal({ harnessId: H[i] as string, recentExits: exits.get(dir) ?? [] }),
+            signal({
+              harnessId: H[i] as string,
+              recentExits: exits.get(dir) ?? [],
+              ...(dir === specless ? { unread: SPEC_KINDS } : {}),
+            }),
           ),
           webhook: { url: HOOK },
         }),
@@ -789,11 +798,26 @@ describe("runs that fail for one cause", () => {
         unread = dir;
         how = as;
       },
+      /** The spec of a harness emptied, which its signal says, or as it was. */
+      spec: (dir: string, readable: boolean) => {
+        const at = join(dir, "crewhaus.yaml");
+        if (readable) renameSync(`${at}.kept`, at);
+        else {
+          renameSync(at, `${at}.kept`);
+          writeFileSync(at, "");
+        }
+        specless = readable ? undefined : dir;
+      },
+      quietly: (now: boolean) => {
+        quiet = now;
+      },
       failNext: (failing: boolean) => {
         answer = failing ? { ok: false, error: "the receiver said no" } : { ok: true };
       },
       posts: () => recorded.webhook.map((r) => r.headers["webhook-id"] as string),
       kinds: () => recorded.webhook.map((r) => JSON.parse(r.body).kind as string),
+      /** The words of each post. */
+      words: () => recorded.webhook.map((r) => JSON.parse(r.body).label as string),
       refs: () => deliveredTo(hangar, PRN.owner).lines.map((l) => l.ref),
       /** Why each entry of a person's list is there, oldest first. */
       reasons: (id: string) =>
@@ -992,6 +1016,37 @@ describe("runs that fail for one cause", () => {
       expect(kinds()).toEqual(["exit-30", "runs-unreadable"]);
     });
 
+    test("nor did one that goes on failing while its spec cannot be read for a tick", async () => {
+      const { dirs, ports, fail, spec, posts, refs, warnings } = failing(["a"], "none");
+      const [a] = dirs as [string];
+      const state = createTickState();
+      for (let n = 1; n <= 8; n++) {
+        fail(a, NOW + n * MIN);
+        if (n === 4) spec(a, false);
+        await runNotificationsTick(ports, state, NOW + n * MIN + 1000);
+        if (n === 4) spec(a, true);
+        expect([n, posts().length, refs().length]).toEqual([n, 1, 1]);
+      }
+      // Its run records were read: nothing says that they were not.
+      expect(warnings).toEqual([]);
+    });
+
+    test("one whose spec stays unreadable is told of once, and its outage once it is read", async () => {
+      const { dirs, ports, fail, spec, posts, kinds } = failing(["a"], "none");
+      const [a] = dirs as [string];
+      const state = createTickState();
+      spec(a, false);
+      for (const n of [0, 5, 10, 11]) {
+        fail(a, NOW + n * MIN - 1000);
+        await runNotificationsTick(ports, state, NOW + n * MIN);
+      }
+      expect(kinds()).toEqual(["runs-unreadable"]);
+      spec(a, true);
+      for (const n of [12, 13]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(kinds()).toEqual(["runs-unreadable", "exit-30"]);
+      expect(new Set(posts()).size).toBe(2);
+    });
+
     test("its new failure waits, and is told with its group once it is read", async () => {
       const { dirs, ports, fail, unreadable, posts, refs } = failing(["a"]);
       const [a] = dirs as [string];
@@ -1066,6 +1121,53 @@ describe("runs that fail for one cause", () => {
       expect([posts().length, new Set(posts()).size]).toEqual([2, 2]);
     });
 
+    test("a failure stamped a year ahead is told once and hides none after it", async () => {
+      for (const restart of [false, true]) {
+        const { dirs, ports, fail, posts } = failing(["a"]);
+        const [a] = dirs as [string];
+        let state = createTickState();
+        const tick = async (at: number) => {
+          if (restart) state = createTickState();
+          await runNotificationsTick(ports, state, at);
+        };
+        fail(a, NOW + 365 * DAY);
+        await tick(NOW);
+        await tick(NOW + MIN);
+        // Nor does one more of them, stamped before it.
+        fail(a, NOW + 300 * DAY);
+        await tick(NOW + 2 * MIN);
+        expect(posts()).toHaveLength(1);
+        for (const outage of [1, 2, 3]) {
+          const then = NOW + outage * HOUR;
+          run(a, { at: then, state: "succeeded" });
+          await tick(then + MIN);
+          expect([outage, posts().length]).toEqual([outage, outage]);
+          for (const n of [2, 4]) {
+            fail(a, then + n * MIN);
+            await tick(then + (n + 1) * MIN);
+          }
+          expect([outage, posts().length]).toEqual([outage, outage + 1]);
+        }
+        expect(new Set(posts()).size).toBe(4);
+      }
+    });
+
+    test("one told before its time is not told again when the clock gets there", async () => {
+      const { dirs, ports, fail, posts } = failing(["a"]);
+      const [a] = dirs as [string];
+      const state = createTickState();
+      fail(a, NOW + 30 * MIN);
+      for (const n of [0, 1, 31, 32]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      // Nor does one more failure in the same outage tell it.
+      fail(a, NOW + 33 * MIN);
+      await runNotificationsTick(ports, state, NOW + 34 * MIN);
+      expect(posts()).toHaveLength(1);
+      run(a, { at: NOW + 35 * MIN, state: "succeeded" });
+      fail(a, NOW + 36 * MIN);
+      await runNotificationsTick(ports, state, NOW + 37 * MIN);
+      expect(posts()).toHaveLength(2);
+    });
+
     test("is one where what was told cannot be written down any more", async () => {
       const { hangar, dirs, ports, fail, posts } = failing(["a"]);
       const [a] = dirs as [string];
@@ -1080,6 +1182,133 @@ describe("runs that fail for one cause", () => {
       fail(a, NOW + 2 * MIN);
       for (const n of [3, 4, 5]) await runNotificationsTick(ports, state, NOW + n * MIN);
       expect(posts()).toHaveLength(2);
+    });
+  });
+
+  describe("set aside by a person", () => {
+    /** Set aside the open credential item, in each of these harnesses. */
+    const setAside = async (
+      dirs: readonly string[],
+      at: number,
+      event: "acknowledged" | "dismissed",
+    ) => {
+      const how = event === "dismissed" ? event : "acted";
+      const item = itemsOf(dirs, at).find((i) => i.kind === "credential" && i.state === "open");
+      if (item === undefined) throw new Error("no open credential item");
+      for (const dir of dirs) {
+        await act(dir, item, { state: "resolved", event, how, at: iso(at), by: PRN.owner });
+      }
+      const after = itemsOf(dirs, at).find((i) => i.kind === "credential");
+      expect(after?.state).toBe("resolved");
+    };
+
+    for (const how of ["acknowledged", "dismissed"] as const) {
+      for (const between of [true, false]) {
+        test(`${how}, it is told when it happens again, ${between ? "a" : "no"} tick in between`, async () => {
+          const { dirs, ports, fail, posts, refs } = failing(["a"]);
+          const [a] = dirs as [string];
+          const state = createTickState();
+          const tick = (n: number) => runNotificationsTick(ports, state, NOW + n * MIN);
+          fail(a, NOW - MIN);
+          await tick(0);
+          // One more of the same outage, which the person saw too.
+          fail(a, NOW + MIN);
+          await tick(2);
+          await setAside(dirs, NOW + 3 * MIN, how);
+          if (between) await tick(4);
+          expect(posts()).toHaveLength(1);
+          fail(a, NOW + 5 * MIN);
+          await tick(6);
+          expect([posts().length, new Set(posts()).size, refs().length]).toEqual([2, 2, 2]);
+          // What fails after that is the same outage.
+          fail(a, NOW + 7 * MIN);
+          for (const n of [8, 9]) await tick(n);
+          expect([posts().length, refs().length]).toEqual([2, 2]);
+        });
+      }
+    }
+
+    test("it is told of again only where it failed since", async () => {
+      const { dirs, ports, fail, people, posts, reasons } = failing(["a", "b"], "shared");
+      const [, b] = dirs as [string, string];
+      people.list = [
+        person(PRN.owner, "owner"),
+        person(PRN.viewer, "viewer", { harnesses: [H[0]] }),
+      ];
+      const state = createTickState();
+      for (const dir of dirs) fail(dir, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      await setAside(dirs, NOW + MIN, "acknowledged");
+      fail(b, NOW + 2 * MIN);
+      for (const n of [3, 4]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect([posts().length, reasons(PRN.owner).length, reasons(PRN.viewer).length]).toEqual([
+        2, 2, 1,
+      ]);
+    });
+  });
+
+  describe("a notice held while one harness of its cause recovers", () => {
+    for (const held of ["quiet hours", "a failed send"] as const) {
+      for (const recovers of [true, false]) {
+        const then = recovers ? "nothing goes for it" : "it goes when that one still fails";
+        test(`by ${held}: ${then}`, async () => {
+          const { dirs, ports, fail, posts, words, quietly, failNext } = failing(
+            ["a", "b"],
+            "shared",
+          );
+          const [a, b] = dirs as [string, string];
+          const hold = held === "quiet hours" ? quietly : failNext;
+          const state = createTickState();
+          fail(a, NOW - MIN);
+          await runNotificationsTick(ports, state, NOW);
+          expect(posts()).toHaveLength(1);
+          hold(true);
+          fail(b, NOW + 5 * MIN);
+          await runNotificationsTick(ports, state, NOW + 6 * MIN);
+          const before = posts().length;
+          if (recovers) run(b, { at: NOW + 7 * MIN, state: "succeeded" });
+          hold(false);
+          for (const n of [8, 9, 10]) await runNotificationsTick(ports, state, NOW + n * MIN);
+          const named = words().slice(before);
+          expect(named).toEqual(recovers ? [] : [expect.stringContaining("and 1 more")]);
+        });
+      }
+    }
+
+    test("the newer one that went stands for the older one that did not", async () => {
+      const { dirs, ports, fail, posts, quietly } = failing(["a", "b"], "shared");
+      const [a, b] = dirs as [string, string];
+      const state = createTickState();
+      quietly(true);
+      fail(a, NOW - MIN);
+      await runNotificationsTick(ports, state, NOW);
+      fail(b, NOW + MIN);
+      await runNotificationsTick(ports, state, NOW + 2 * MIN);
+      expect(posts()).toEqual([]);
+      quietly(false);
+      await runNotificationsTick(ports, state, NOW + 3 * MIN);
+      expect(posts()).toHaveLength(1);
+      run(b, { at: NOW + 4 * MIN, state: "succeeded" });
+      for (const n of [5, 6]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(posts()).toHaveLength(1);
+    });
+
+    test("whoever was assigned the cause while both failed is not told of it again", async () => {
+      const { dirs, ports, fail, people, reasons } = failing(["a", "b"], "shared");
+      const [, b] = dirs as [string, string];
+      people.list = [person(PRN.owner, "owner"), person(PRN.operator, "operator")];
+      const state = createTickState();
+      for (const [n, dir] of dirs.entries()) {
+        fail(dir, NOW + n * MIN);
+        await runNotificationsTick(ports, state, NOW + n * MIN + 1000);
+      }
+      await assign(dirs, NOW + 2 * MIN, PRN.operator);
+      await runNotificationsTick(ports, state, NOW + 3 * MIN);
+      const told = reasons(PRN.operator);
+      expect(told.at(-1)).toBe("assigned");
+      run(b, { at: NOW + 4 * MIN, state: "succeeded" });
+      for (const n of [5, 6]) await runNotificationsTick(ports, state, NOW + n * MIN);
+      expect(reasons(PRN.operator)).toEqual(told);
     });
   });
 

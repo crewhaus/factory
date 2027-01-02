@@ -661,7 +661,7 @@ describe("a run ledger longer than one read", () => {
     const labels = () =>
       svc.inApp(owner, { canRead: () => true, seesPeople: () => true }).entries.map((d) => d.label);
     expect(labels()).toEqual([
-      "shut: its run records cannot be read, so failed runs there are not told",
+      "shut: its run records or its spec cannot be read, so failed runs there are not told",
     ]);
     rules = rules.map((r) => (r.kind === "exit-31" ? { ...r, mutedGroups: ["g"] } : r));
     expect(labels()).toEqual([]);

@@ -60,11 +60,17 @@ function readEvalFile(
 
 /**
  * The index's rows, newest lines kept when it is larger than a read takes. `[]` when
- * there is no index; one that cannot be read throws {@link ReportError}.
+ * there is no index; one that cannot be read, or whose text holds no row at all, throws
+ * {@link ReportError}.
  */
 export function readEvalIndex(evalsDir: string): RunIndexEntry[] {
   const read = readEvalFile(evalsDir, INDEX_FILENAME, EVAL_INDEX_TAIL_BYTES, "tail");
-  return read === undefined ? [] : parseRunIndex(read.text);
+  if (read === undefined) return [];
+  const rows = parseRunIndex(read.text);
+  if (rows.length === 0 && read.text.trim() !== "") {
+    throw new ReportError(`${INDEX_FILENAME} holds no run`);
+  }
+  return rows;
 }
 
 /** {@link readEvalIndex} with each run's newest row only. */
@@ -81,7 +87,6 @@ export function readPinnedBaselines(evalsDir: string): BaselinesFile {
   const read = readEvalFile(evalsDir, BASELINES_FILENAME, BASELINES_MAX_BYTES, "head");
   if (read === undefined) return {};
   if (read.truncated) throw new ReportError(`${BASELINES_FILENAME} is larger than Home reads`);
-  if (read.text === "") return {};
   const parsed = parseBaselines(read.text);
   if (parsed === undefined) throw new ReportError(`${BASELINES_FILENAME} is not a JSON object`);
   return parsed;

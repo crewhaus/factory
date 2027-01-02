@@ -56,13 +56,24 @@ export const CAUSE_LABELS: Readonly<Partial<Record<NotificationKind, string>>> =
 };
 
 /**
- * What a notice says of a harness whose run ledger has stayed unreadable: its failed runs
- * cannot be told, so this is. It is no rule kind of its own: it goes under the rules of
+ * What a notice says of a harness whose run ledger or spec has stayed unreadable: its failed
+ * runs cannot be told, or not by their cause, so this is. It is no rule kind of its own: it goes under the rules of
  * failed runs, and names no run and no cause.
  */
 export const RUNS_UNREADABLE = "runs-unreadable";
 export const RUNS_UNREADABLE_LABEL =
-  "its run records cannot be read, so failed runs there are not told";
+  "its run records or its spec cannot be read, so failed runs there are not told";
+
+/**
+ * The kinds only a harness's spec can answer: which evals, which cadence, which budget, which
+ * variables. A signal that names them all in `unread` is of a harness whose spec was not read.
+ */
+export const SPEC_KINDS: readonly NotificationKind[] = [
+  "eval-gate-failed",
+  "dream-overdue",
+  "budget-80",
+  "credential-probe-failed",
+];
 
 /** The rule kinds a failed run can fall under. */
 export const FAILED_RUN_KINDS: readonly NotificationKind[] = ["exit-30", "exit-31", "exit-33"];

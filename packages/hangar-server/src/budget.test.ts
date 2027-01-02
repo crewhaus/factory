@@ -4,10 +4,10 @@
  * answers `{present, note, verb}` and writes nothing.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { openBudgetLedger } from "@crewhaus/control-records/budget";
+import { budgetPaths, openBudgetLedger, periodOf } from "@crewhaus/control-records/budget";
 import {
   BUDGET_SIGNAL_TTL_MS,
   budgetPeriodOf,
@@ -51,6 +51,20 @@ describe("the harness signal", () => {
   test("null without a declared period, however much a run spent", () => {
     expect(budgetUsedRatio(harness(), NO_PERIOD_SPEC, NOW)).toBeNull();
     expect(declaredBudgetPeriod(NO_PERIOD_SPEC)).toBeUndefined();
+  });
+
+  test("a period that cannot be used, and a ledger not read whole, are not little spent", () => {
+    const dir = harness();
+    const text = "budget:\n  period: {every: fortnight, usd: 10}\n";
+    expect(() => budgetUsedRatio(dir, text, NOW)).toThrow("cannot be read");
+    const def = declaredBudgetPeriod(PERIOD_SPEC) as NonNullable<
+      ReturnType<typeof declaredBudgetPeriod>
+    >;
+    const period = join(dir, budgetPaths(dir).budgetDir, periodOf(def, NOW).periodId);
+    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW)).toBe(0);
+    mkdirSync(join(period, "000001.jsonl"), { recursive: true });
+    const later = NOW + BUDGET_SIGNAL_TTL_MS;
+    expect(() => budgetUsedRatio(dir, PERIOD_SPEC, later)).toThrow("not read whole");
   });
 
   test("(spent + reserved) / (cap + extensions) with a period, from a fold reused within its window", async () => {

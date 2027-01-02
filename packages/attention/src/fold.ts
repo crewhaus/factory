@@ -10,7 +10,7 @@
  *
  * Reads never mutate: nothing here writes, creates or compacts a file.
  */
-import { constants, accessSync } from "node:fs";
+import { constants, accessSync, statSync } from "node:fs";
 import {
   ATTENTION_BANDS,
   type AttentionFreshness,
@@ -199,7 +199,8 @@ export function harnessAttention(
 export function folderReadable(harnessDir: string): boolean {
   try {
     accessSync(harnessDir, constants.R_OK | constants.X_OK);
-    return true;
+    // A file in its place can look as if it could be entered.
+    return statSync(harnessDir).isDirectory();
   } catch {
     return false;
   }

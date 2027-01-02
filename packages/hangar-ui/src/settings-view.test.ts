@@ -673,7 +673,9 @@ describe("Settings › Notifications, rendered", () => {
     expect(held?.textContent).toContain(`held until ${time}, then sent`);
     expect(held?.textContent).toContain("your daily summary — held until quiet hours end");
     expect(held?.textContent).toContain("an item that needs you — held until quiet hours end");
-    expect(held?.textContent).toContain("a harness's run records cannot be read — held until");
+    expect(held?.textContent).toContain(
+      "a harness's run records or spec cannot be read — held until",
+    );
     for (const slug of ["digest", "run-failures", "runs-unreadable"])
       expect(held?.textContent).not.toContain(slug);
     const unsent = yours.all().find((n) => n.className === "notif-suppressed");

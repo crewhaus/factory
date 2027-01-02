@@ -625,9 +625,9 @@ const waitsForAnother = (
 ): boolean => planned.after?.some((notice) => !isDone(ports, state, notice)) === true;
 
 /**
- * Remember since when a harness's run ledger could not be read to its end, for as long as that
- * lasts, and say it once: what failed there meanwhile is told once it is read. One that was
- * not read at all has its own warning.
+ * Remember since when a harness's run ledger could not be read to its end, or its spec not at
+ * all, for as long as that lasts, and say the first once: what failed there meanwhile is told
+ * once it is read. One that was not read at all, and a spec, have a warning of their own.
  */
 function noteUnread(
   ports: NotificationPorts,
@@ -640,11 +640,13 @@ function noteUnread(
   const here = new Set(input.harnesses.map((h) => h.id));
   const still = new Set(unread.filter((h) => here.has(h)));
   for (const harness of state.unread.keys()) if (!still.has(harness)) state.unread.delete(harness);
-  const read = new Set(input.attention.map((a) => a.harness));
+  const behind = new Set(
+    input.attention.filter((a) => a.runsBehind === true).map((a) => a.harness),
+  );
   for (const harness of still) {
     if (state.unread.has(harness)) continue;
     state.unread.set(harness, now);
-    if (!read.has(harness)) continue;
+    if (!behind.has(harness)) continue;
     ports.onWarn?.(
       `notifications: the run records of ${harness} could not be read whole, so what failed there waits`,
     );

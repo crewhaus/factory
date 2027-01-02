@@ -76,19 +76,23 @@ export function budgetSignalFolds(): number {
 
 /**
  * The share of the current period used, `(spent + reserved) / (cap + extensions)`, or
- * `null` when the spec declares no period. A harness's fold is reused for
- * {@link BUDGET_SIGNAL_TTL_MS}, so a fleet-wide poll never re-reads every ledger.
+ * `null` when the spec declares no period. Throws when it declares one that cannot be used,
+ * or when the period's ledger is there and was not read whole: what was used is not known
+ * then, which is not "little". A harness's fold is reused for {@link BUDGET_SIGNAL_TTL_MS},
+ * so a fleet-wide poll never re-reads every ledger.
  */
 export function budgetUsedRatio(
   harnessDir: string,
   yamlText: string,
   nowMs: number,
 ): number | null {
-  const def = declaredBudgetPeriod(yamlText);
-  if (def === undefined) {
+  const declared = budgetPeriodOf(yamlText);
+  if (declared.kind !== "period") {
     signalCache.delete(harnessDir);
-    return null;
+    if (declared.kind === "none") return null;
+    throw new Error("its spec declares a budget period that cannot be read");
   }
+  const { def } = declared;
   const key = JSON.stringify(def);
   const cached = signalCache.get(harnessDir);
   if (cached !== undefined && cached.key === key && nowMs - cached.at < BUDGET_SIGNAL_TTL_MS) {
@@ -96,6 +100,7 @@ export function budgetUsedRatio(
   }
   signalFolds += 1;
   const fold = foldBudget(harnessDir, def, nowMs);
+  if (fold.truncated) throw new Error("its budget records were not read whole");
   const cap = fold.capUsdMicros + fold.extensionsUsdMicros;
   const ratio = cap > 0 ? (fold.spentUsdMicros + fold.reservedUsdMicros) / cap : 1;
   signalCache.set(harnessDir, { at: nowMs, key, ratio });

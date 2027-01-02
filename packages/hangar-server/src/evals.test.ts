@@ -4,7 +4,7 @@
  * an empty one.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type RunIndexEntry, appendRunIndex, pinRun, readBaselines } from "@crewhaus/eval-report";
@@ -132,16 +132,33 @@ describe("evalHealth", () => {
       "Couldn't read the eval history: .crewhaus/evals/index.jsonl is not readable.",
     );
     expect(health.note).not.toContain(dir);
+    expect(health.unreadable).toBe(true);
+  });
+
+  test("an index whose text holds no run was not read; one torn line beside a run is passed over", () => {
+    const dir = evalsDirOf(harness());
+    appendRunIndex(row("run_a", 0.5, NEXT), dir);
+    const index = join(dir, "index.jsonl");
+    const whole = readFileSync(index, "utf8");
+    writeFileSync(index, `${whole}{"runId":"ru`);
+    expect(evalHealth(dir, SPEC)).toEqual({ state: "not_measured", note: "no baseline pinned" });
+    writeFileSync(index, whole.slice(0, whole.length / 2));
+    expect(evalHealth(dir, SPEC)).toMatchObject({ state: "not_measured", unreadable: true });
+    writeFileSync(index, "");
+    expect(evalHealth(dir, SPEC)).toEqual({ state: "not_measured", note: "no eval runs recorded" });
   });
 
   test("an unreadable pin file names itself, with no parser text", () => {
     const dir = evalsDirOf(harness());
     appendRunIndex(row("run_a", 0.5, NEXT), dir);
-    writeFileSync(join(dir, "baselines.json"), "{ not json");
-    expect(evalHealth(dir, SPEC)).toEqual({
-      state: "not_measured",
-      note: "Couldn't read the eval history: .crewhaus/evals/baselines.json is not readable.",
-    });
+    for (const text of ["{ not json", ""]) {
+      writeFileSync(join(dir, "baselines.json"), text);
+      expect(evalHealth(dir, SPEC)).toEqual({
+        state: "not_measured",
+        note: "Couldn't read the eval history: .crewhaus/evals/baselines.json is not readable.",
+        unreadable: true,
+      });
+    }
   });
 });
 
