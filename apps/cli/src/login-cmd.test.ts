@@ -9,6 +9,7 @@ import { loadAccessSnapshot, openDeviceRequests } from "@crewhaus/access-control
 import { PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { signInFromBootLink } from "../../../packages/hangar-server/src/__test__/browser";
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
+import { type Passing, cutProxy } from "./__test__/cut-proxy";
 import { runApiCommand } from "./api-cmd";
 import { runLoginCommand } from "./login-cmd";
 import { runLogoutCommand } from "./logout-cmd";
@@ -42,6 +43,11 @@ beforeAll(async () => {
 afterAll(async () => {
   await t?.stop();
 });
+
+/** Home lets few sign-ins wait at once: past ten minutes, the ones left waiting are over. */
+const endWaiting = () => {
+  offset += 11 * 60_000;
+};
 
 /** Sign in to the running Home with a code that its owner allows, and read what was kept. */
 async function signIn(secrets: SecretsStore) {
@@ -142,7 +148,13 @@ describe("crewhaus login", () => {
       "http://127.1:4200",
     ]) {
       const { out, seen, origin } = await tried(server);
-      expect(out.lines.join("\n")).toContain("did not answer as a Home");
+      // What something else answers with 503 is no answer of Home's.
+      expect(out).toEqual({
+        lines: [
+          `login: Home at ${new URL(server).origin} did not answer, or its answer broke off.`,
+        ],
+        exitCode: 52,
+      });
       expect(seen.length).toBeGreaterThan(0);
       expect(origin).toEqual({ origin: new URL(server).origin });
     }
@@ -230,7 +242,143 @@ describe("an answer that is not Home's", () => {
     }
   });
 
+  test("an answer that does not come, or breaks off, deletes the sign-in and says it may stand", async () => {
+    const secrets = memorySecrets();
+    const { kept } = await signIn(secrets);
+    if (kept === undefined) throw new Error("no token was kept");
+    const store = remoteStore(t.hangarRoot, secrets);
+    for (const how of ["nothing", "half"] as const) {
+      const proxy = await cutProxy(new URL(t.server.url).origin, () => how);
+      try {
+        await store.write({ ...kept, origin: proxy.origin });
+        const out = await runLogoutCommand(["--server", proxy.origin], { env, secrets });
+        expect([how, out]).toEqual([how, { lines: [SAYS.neither(proxy.origin)], exitCode: 0 }]);
+        expect(await store.read(proxy.origin)).toBeUndefined();
+        expect(proxy.seen).toHaveLength(1);
+      } finally {
+        await proxy.stop();
+      }
+    }
+    for (const [code, says] of [
+      ["ConnectionRefused", " Home could not be reached, so it stays valid until"],
+      [undefined, " It stays valid until"],
+    ] as const) {
+      await store.write({ origin: FAR, token, credentialRef: "crd_1" });
+      const out = await runLogoutCommand(["--server", FAR], {
+        env,
+        secrets,
+        fetch: (async () => {
+          throw Object.assign(new Error("no"), code !== undefined ? { code } : {});
+        }) as unknown as typeof fetch,
+      });
+      expect(out.exitCode).toBe(0);
+      expect(out.lines).toEqual([
+        `Deleted the token for ${FAR} from this computer.${says} it is revoked in Home or it expires.`,
+      ]);
+      expect(await store.read(FAR)).toBeUndefined();
+    }
+  }, 20_000);
+
+  test("login whose answer does not come, or breaks off, says so and keeps nothing", async () => {
+    const home = new URL(t.server.url).origin;
+    const START = "/api/v1/auth/device";
+    const MADE =
+      "  If it was allowed just now, Home made a token that is not kept here: revoke it there, then run crewhaus login again.";
+    for (const [path, more] of [
+      ["/api/v1", []],
+      [START, []],
+      [`${START}/poll`, [MADE]],
+    ] as const) {
+      for (const how of ["nothing", "half"] as const satisfies readonly Passing[]) {
+        endWaiting();
+        const proxy = await cutProxy(home, (at) => (at === path ? how : "all"));
+        try {
+          const secrets = memorySecrets();
+          const out = await runLoginCommand(["--server", proxy.origin], {
+            env,
+            secrets,
+            stdout: () => undefined,
+            sleep: async () => undefined,
+          });
+          expect([path, how, out]).toEqual([
+            path,
+            how,
+            {
+              lines: [
+                `login: Home at ${proxy.origin} did not answer, or its answer broke off.`,
+                ...more,
+              ],
+              exitCode: 52,
+            },
+          ]);
+          expect(proxy.seen.at(-1)?.path).toBe(path);
+          expect(await remoteStore(t.hangarRoot, secrets).read(proxy.origin)).toBeUndefined();
+        } finally {
+          await proxy.stop();
+        }
+      }
+    }
+    // A poll that was not sent made no token.
+    const out = await runLoginCommand(["--server", home], {
+      env,
+      secrets: memorySecrets(),
+      stdout: () => undefined,
+      sleep: async () => undefined,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).endsWith("/poll")) {
+          throw Object.assign(new Error("no"), { code: "ConnectionRefused" });
+        }
+        return fetch(input, init);
+      }) as unknown as typeof fetch,
+    });
+    expect(out).toEqual({ lines: [`login: Home at ${home} could not be reached.`], exitCode: 52 });
+  }, 20_000);
+
+  test("what a Home elsewhere answers is printed with its display controls escaped", async () => {
+    endWaiting();
+    const ESC = "\u001b[2K";
+    const origin = new URL(t.server.url).origin;
+    let shown = "";
+    /** Sign in, with Home's answer to the start of it changed by `start`. */
+    const at = (start: (answer: Response) => Promise<Response>) =>
+      runLoginCommand(["--server", origin], {
+        env,
+        secrets: memorySecrets(),
+        stdout: (text) => {
+          shown += text;
+        },
+        sleep: async () => undefined,
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const { pathname } = new URL(String(input));
+          if (pathname.endsWith("/poll")) return json({ state: "denied" }, HOME);
+          const answer = await fetch(input, init);
+          return pathname === "/api/v1/auth/device" ? start(answer) : answer;
+        }) as unknown as typeof fetch,
+      });
+    const refused = await at(async () =>
+      json({ error: { code: "forbidden", message: `no${ESC}\nSigned in` } }, HOME, 403),
+    );
+    expect(refused).toEqual({ lines: ["login: no\\u001b[2K\\u000aSigned in"], exitCode: 51 });
+    expect(shown).toBe("");
+    // The address and the code, which are shown while it waits.
+    await at(async (answer) =>
+      json(
+        {
+          ...((await answer.json()) as object),
+          userCode: `AAAA-BBBB${ESC}`,
+          verificationUrl: `${origin}/#/device${ESC}`,
+        },
+        HOME,
+      ),
+    );
+    expect(shown.split("\n").slice(0, 2)).toEqual([
+      `To sign in, open ${origin}/#/device\\u001b[2K in a browser signed in to that Home,`,
+      "and enter this code: AAAA-BBBB\\u001b[2K",
+    ]);
+  });
+
   test("a token that never reached Home is not said to have ended", async () => {
+    endWaiting();
     const secrets = memorySecrets();
     const { origin, kept } = await signIn(secrets);
     if (kept?.credentialRef === undefined) throw new Error("no token was kept");
@@ -279,6 +427,7 @@ describe("an answer that is not Home's", () => {
   }, 20_000);
 
   test("login goes by no answer but Home's, and keeps nothing", async () => {
+    endWaiting();
     const origin = new URL(t.server.url).origin;
     const page = () => new Response("<html>Sign in</html>");
     for (const path of ["/api/v1/auth/device", "/api/v1/auth/device/poll"]) {

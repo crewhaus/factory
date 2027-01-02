@@ -11,7 +11,14 @@
  * no route map. It prints the answer as Home sent it (a masked field stays masked), with
  * every display control escaped (`./printable`), and exits 0 on success, with the receipt's
  * own exit when Home did not carry the command out, 54 when what answered is not a Home
- * (`./home-answer`), or with the control band's code for the error Home named.
+ * (`./home-answer`), or with the control band's code for the error Home named. When no whole
+ * answer came it exits 52, and for an operation that writes it says that this may have been
+ * done, where to look, and how to send it again without doing it twice. When Home answers as it
+ * does to a request without a sign-in, the sign-in was lost on the way: nothing more is sent,
+ * and the exit is 50.
+ *
+ * An operation that takes an `Idempotency-Key` is always sent with one, the one given with
+ * `--idempotency-key` or a fresh one; any other is sent without, and refused when one is given.
  *
  * An operation that writes (any method but GET) is refused before anything is sent, on
  * either way to Home, when an agent's tool started the command (`CREWHAUS_AGENT_TOOL`) or
@@ -23,18 +30,23 @@ import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import {
   EXIT_FOR_ERROR,
+  IDEMPOTENCY_VALUE_RE,
   OPERATIONS,
   type OperationRow,
   PROTOCOL_ID,
+  mintUlid,
 } from "@crewhaus/control-contract";
 import { type CallAnswer, createClient } from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
 import {
-  type NotHomesAnswer,
+  type Again,
   isReceiptState,
+  mayBeDone,
   notAHome,
   notHomesAnswer,
   receiptExit,
+  serverWords,
+  unansweredWords,
 } from "./home-answer";
 import { exitLines, jsonOut, jsonSafe, printable } from "./printable";
 import {
@@ -66,13 +78,17 @@ export const CLI_FAMILY = {
         query: "values",
         server: "value",
         "allow-http": "boolean",
+        "idempotency-key": "value",
         json: "boolean",
       },
     },
   },
 } as const satisfies CliFamily;
 
-/** The folder's dotenv files choose neither Home, nor its directories, nor the way there. */
+/**
+ * The folder's dotenv files choose neither Home, nor its directories, nor the way there over
+ * plain http; over https a proxy they name is used, and sees no token.
+ */
 export type ApiDeps = CommandFolder & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof fetch;
@@ -88,6 +104,8 @@ export type ApiDeps = CommandFolder & {
   readonly bootTimeMs?: () => number;
   /** Where the line naming a Home taken from `CREWHAUS_SERVER` goes (default: stderr). */
   readonly note?: (line: string) => void;
+  /** A fresh idempotency key's unique part (default: a ULID). */
+  readonly mintKey?: () => string;
 };
 
 /** What to print, and the exit: lines go to stdout on success and stderr otherwise. */
@@ -95,10 +113,11 @@ export type ApiResult = { readonly lines: readonly string[]; readonly exitCode: 
 
 const USAGE = [
   "usage: crewhaus api <operation> [--param k=v]... [--body-file <file>|-] [--query k=v]...",
-  "                    [--server <url>] [--allow-http] [--json]",
+  "                    [--server <url>] [--allow-http] [--idempotency-key <key>] [--json]",
   "  Calls one operation of Home's API by its id, e.g. `crewhaus api harnesses.list`.",
   "  On this computer it uses Home's own key; --server (or CREWHAUS_SERVER) uses the token",
   "  `crewhaus login` kept. --allow-http allows plain http to another computer.",
+  "  --idempotency-key sends a change again without doing it twice: give it the key it had.",
 ];
 
 type Parsed = {
@@ -108,6 +127,7 @@ type Parsed = {
   readonly bodyFile?: string;
   readonly server?: string;
   readonly allowHttp: boolean;
+  readonly idempotencyKey?: string;
   readonly json: boolean;
 };
 
@@ -128,6 +148,7 @@ function parse(argv: readonly string[]): Parsed {
   if (rest.length > 1) throw new Error(`api: unexpected argument "${rest[1]}"`);
   const bodyFile = args.values.get("body-file")?.[0];
   const server = args.values.get("server")?.[0];
+  const idempotencyKey = args.values.get("idempotency-key")?.[0];
   return {
     ...(rest[0] !== undefined ? { operation: rest[0] } : {}),
     params: pairs(args.values.get("param") ?? [], "param"),
@@ -135,6 +156,7 @@ function parse(argv: readonly string[]): Parsed {
     ...(bodyFile !== undefined ? { bodyFile } : {}),
     ...(server !== undefined ? { server } : {}),
     allowHttp: args.booleans.has("allow-http"),
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
     json: args.booleans.has("json"),
   };
 }
@@ -195,6 +217,18 @@ export async function runApiCommand(
       ],
       exitCode: EXIT_FOR_ERROR.invalid,
     };
+  }
+  const given = parsed.idempotencyKey;
+  if (given !== undefined) {
+    const problem =
+      op.idempotency === "none"
+        ? `${op.id} takes no --idempotency-key`
+        : IDEMPOTENCY_VALUE_RE.test(given)
+          ? undefined
+          : "--idempotency-key takes 1 to 128 letters, digits, dots, colons, dashes or underscores";
+    if (problem !== undefined) {
+      return { lines: [`api: ${problem}`], exitCode: EXIT_FOR_ERROR.invalid };
+    }
   }
   let body: unknown;
   let file: { readonly name: string; readonly bytes: Uint8Array } | undefined;
@@ -303,7 +337,10 @@ export async function runApiCommand(
     ...(transport.token !== undefined ? { token: transport.token } : {}),
     fetch: transport.fetch,
   });
-  const notHomes = (refusal: NotHomesAnswer): ApiResult => ({
+  const refuse = (refusal: {
+    readonly code: "unsupported_protocol" | "unauthenticated";
+    readonly message: string;
+  }): ApiResult => ({
     lines: parsed.json
       ? [jsonSafe(JSON.stringify({ error: refusal }))]
       : exitLines([refusal.message], false),
@@ -311,13 +348,23 @@ export async function runApiCommand(
   });
   // The table is read first. What answers it without Home's protocol gets no request.
   const table = await client.discover();
-  if (table.ok && table.protocol !== PROTOCOL_ID) return notHomes(notAHome(origin));
+  if (table.ok && table.protocol !== PROTOCOL_ID) return refuse(notAHome(origin));
+  // Home lists its operations to whoever is signed in, and none to a request without a sign-in.
+  if (table.ok && table.operations.length === 0) {
+    return refuse({
+      code: "unauthenticated",
+      message: `${origin === undefined ? "Home on this computer" : `Home at ${origin}`} did not get the sign-in: something between may have redirected the request or dropped it. Check the address.`,
+    });
+  }
+  const key =
+    op.idempotency === "none" ? undefined : (given ?? `cli:${(deps.mintKey ?? mintUlid)()}`);
   const answer: CallAnswer = table.ok
     ? await client.call(op.id, {
         params: parsed.params,
         query: parsed.query,
         ...(body !== undefined ? { body } : {}),
         ...(file !== undefined ? { file } : {}),
+        ...(key !== undefined ? { idempotencyKey: key } : {}),
       })
     : table;
   // What Home sent is printed with its display controls escaped: as indented JSON, or one
@@ -328,7 +375,7 @@ export async function runApiCommand(
       params: parsed.params,
       query: parsed.query,
     });
-    if (refusal !== undefined) return notHomes(refusal);
+    if (refusal !== undefined) return refuse(refusal);
     const receipt = (answer.body as { readonly receipt?: unknown }).receipt;
     return {
       lines: [parsed.json ? jsonSafe(JSON.stringify(answer.body)) : jsonOut(answer.body)],
@@ -336,6 +383,37 @@ export async function runApiCommand(
     };
   }
   const error = answer.error;
+  if (answer.unanswered !== undefined) {
+    // Without the table the operation was not sent: only the table was asked for.
+    const asked = table.ok ? op : undefined;
+    // What the words as they were typed left to the environment or to this command.
+    const at =
+      origin !== undefined && parsed.server === undefined ? [serverWords(origin, false)] : [];
+    const keyed = `--idempotency-key ${key}`;
+    const again: Again = {
+      words: ["crewhaus", "api", ...argv],
+      add: [...at, ...(given === undefined ? [keyed] : [])],
+      addToTyped: [...at, keyed],
+      stdin: parsed.bodyFile === "-",
+    };
+    const words = unansweredWords(answer.unanswered, {
+      ...(asked !== undefined ? { op: asked } : {}),
+      ...(key !== undefined ? { again } : {}),
+      ...(origin !== undefined ? { origin } : {}),
+      allowHttp: parsed.allowHttp,
+      params: parsed.params,
+      query: parsed.query,
+    });
+    const unsure = key !== undefined && mayBeDone(answer.unanswered, asked);
+    const said = {
+      error: { ...error, message: words.message },
+      ...(unsure ? { idempotencyKey: key } : {}),
+    };
+    return {
+      lines: parsed.json ? [jsonSafe(JSON.stringify(said))] : exitLines(words.lines, false),
+      exitCode: words.exitCode,
+    };
+  }
   return {
     lines: parsed.json
       ? [jsonSafe(JSON.stringify({ error }))]

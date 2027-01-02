@@ -247,6 +247,10 @@
               "takesValue": false
             },
             {
+              "name": "idempotency-key",
+              "takesValue": true
+            },
+            {
               "name": "json",
               "takesValue": false
             }

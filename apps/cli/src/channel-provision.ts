@@ -529,6 +529,7 @@ export async function performTelegramSetWebhook(
   try {
     res = await fetchImpl(request.endpoint, {
       method: "POST",
+      verbose: false,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request.payload),
     });
@@ -679,6 +680,7 @@ export async function performDiscordProvision(
   try {
     getRes = await fetchImpl(request.endpoint, {
       method: "GET",
+      verbose: false,
       headers: { Authorization: request.authorization },
     });
   } catch (err) {
@@ -708,6 +710,7 @@ export async function performDiscordProvision(
   try {
     res = await fetchImpl(request.endpoint, {
       method: "PATCH",
+      verbose: false,
       headers: {
         "Content-Type": "application/json",
         Authorization: request.authorization,
@@ -845,6 +848,7 @@ export async function verifySlackChannel(
   try {
     res = await fetchImpl(`${apiBase}/auth.test`, {
       method: "POST",
+      verbose: false,
       headers: { Authorization: `Bearer ${botToken}` },
     });
   } catch (err) {
@@ -927,7 +931,10 @@ export async function verifyTelegramChannel(
   const redactedEndpoint = `${apiBase}/bot${describeSecretRef(cfg.botToken)}/getWebhookInfo`;
   let res: Response;
   try {
-    res = await fetchImpl(`${apiBase}/bot${botToken}/getWebhookInfo`, { method: "GET" });
+    res = await fetchImpl(`${apiBase}/bot${botToken}/getWebhookInfo`, {
+      method: "GET",
+      verbose: false,
+    });
   } catch (err) {
     checks.push({
       label: "Telegram getWebhookInfo",
@@ -1058,6 +1065,7 @@ export async function verifyDiscordChannel(
   try {
     res = await fetchImpl(`${apiBase}/applications/@me`, {
       method: "GET",
+      verbose: false,
       headers: { Authorization: `Bot ${botToken}` },
     });
   } catch (err) {

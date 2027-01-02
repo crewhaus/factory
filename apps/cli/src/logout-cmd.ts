@@ -3,10 +3,12 @@
  * The token is revoked in Home, as its own (a token may always end itself), then deleted
  * here. It is said to be revoked only when Home's receipt says so (`./home-answer`), and not
  * to work there only when Home was shown it and did not take it. In every other case, offline
- * included, it is deleted here and said to stay valid until it is revoked in Home or ends.
+ * and an answer that did not come or broke off included, it is deleted here and said to stay
+ * valid until it is revoked in Home or ends.
  * The sign-in is gone from this computer either way, and the exit is 0.
  * The dotenv files of the folder it starts in choose neither which kept sign-ins it reads
- * nor the way a token takes: it stops with what to change, and nothing is sent or deleted.
+ * nor the way a token takes over plain http: it stops with what to change, and nothing is
+ * sent or deleted. Over https a proxy they name is used, and sees no token.
  */
 import {
   type CommandReceipt,
@@ -136,7 +138,7 @@ export async function runLogoutCommand(
       body: {},
     });
     said = saidByHome(answer, origin);
-    offline = !answer.ok && answer.status === 0;
+    offline = !answer.ok && answer.unanswered?.sent === "no";
   }
   await store.remove(origin);
   return {

@@ -11,7 +11,8 @@ import {
   PROTOCOL_ID,
 } from "@crewhaus/control-contract";
 import { SCHEMAS } from "@crewhaus/control-contract/schemas";
-import { RECEIPT_MAY_BE_ABSENT, notHomesAnswer, receiptExit } from "./home-answer";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
+import { RECEIPT_MAY_BE_ABSENT, notHomesAnswer, receiptExit, unansweredWords } from "./home-answer";
 
 const HRN = "hrn_0123456789abcdef";
 const ORIGIN = "https://home.example";
@@ -174,6 +175,130 @@ describe("notHomesAnswer", () => {
     expect(said("controls.stop", { params: { h: HRN } })).toBe(
       "Home on this computer did not answer as a Home. This may not have been done.",
     );
+  });
+});
+
+describe("unansweredWords", () => {
+  type Asked = Parameters<typeof unansweredWords>[1];
+  const words = (sent: "no" | "unknown", asked: Asked, cause?: string) => {
+    const said = unansweredWords({ sent, ...(cause !== undefined ? { cause } : {}) }, asked);
+    expect(said.exitCode).toBe(52);
+    // --json says the same, as one text.
+    expect(said.message.split("\n")).toEqual([...said.lines]);
+    return said.lines;
+  };
+  const again = {
+    words: ["crewhaus", "daemon", "stop", "x"],
+    add: ["--idempotency-key k"],
+    addToTyped: ["--server y", "--idempotency-key k"],
+  };
+  const stop = { op: rowOf("controls.stop"), params: { h: HRN }, again };
+
+  test("what was not sent, or only reads, is never said to be done", () => {
+    for (const [asked, home] of [
+      [{ origin: ORIGIN }, `Home at ${ORIGIN}`],
+      [{}, "Home on this computer"],
+    ] as const) {
+      for (const op of [stop, { op: rowOf("runs.list"), params: { h: HRN }, again }, {}]) {
+        expect(words("no", { ...asked, ...op })).toEqual([`${home} could not be reached.`]);
+      }
+      for (const op of [{ op: rowOf("runs.list"), params: { h: HRN }, again }, {}]) {
+        expect(words("unknown", { ...asked, ...op })).toEqual([
+          `${home} did not answer, or its answer broke off.`,
+        ]);
+      }
+    }
+  });
+
+  test("a write that may have been done: where to look, and what is safe to repeat", () => {
+    const undone = `Home at ${ORIGIN} did not answer, or its answer broke off, so this may have been done.`;
+    const look = `  Look with crewhaus commands list --harness ${HRN}`;
+    const repeat =
+      "  To send it again without doing it twice: crewhaus daemon stop x --idempotency-key k";
+    const far = { origin: ORIGIN };
+    expect(words("unknown", { ...far, ...stop })).toEqual([
+      undone,
+      `${look} --server ${ORIGIN}`,
+      repeat,
+    ]);
+    expect(words("unknown", { ...far, ...stop, allowHttp: true })[1]).toBe(
+      `${look} --server ${ORIGIN} --allow-http`,
+    );
+    // An address a shell would read as a pattern is quoted.
+    if (process.platform !== "win32") {
+      expect(words("unknown", { ...stop, origin: "http://[::1]:4200" })[1]).toBe(
+        `${look} --server 'http://[::1]:4200'`,
+      );
+    }
+    // Kept in Home's own history, which a harness's list does not show.
+    const bind = { op: rowOf("connections.bind"), params: { h: HRN }, again };
+    expect(words("unknown", { ...far, ...bind })).toEqual([undone, repeat]);
+    // A word that is no harness id is not repeated.
+    expect(words("unknown", { ...far, ...stop, params: { h: `${HRN}; rm` } })).toEqual([
+      undone,
+      repeat,
+    ]);
+    // Sent without a key: nothing says how to repeat it.
+    expect(words("unknown", { ...far, op: rowOf("auth.signOut") })).toEqual([undone]);
+    expect(words("unknown", stop)).toEqual([
+      "Home on this computer did not answer, or its answer broke off, so this may have been done.",
+      look,
+      repeat,
+    ]);
+  });
+
+  test("a command that cannot be printed as it was typed is not printed: what to add to it is", () => {
+    const said = (words_: readonly string[], more: { stdin?: boolean } = {}) =>
+      words("unknown", {
+        origin: ORIGIN,
+        op: rowOf("connections.bind"),
+        again: { ...again, words: words_, ...more },
+      }).slice(1);
+    const repeat = "  To send it again without doing it twice:";
+    const same = `${repeat} run the same command with --server y --idempotency-key k`;
+    const joined = ["\u{1f469}", "\u{1f4bb}"].join("\u200d");
+    for (const word of [joined, "a\nb", "a\tb", "a\u200fb", "a\u001bb"]) {
+      expect([word, said(["crewhaus", "x", word])]).toEqual([word, [same]]);
+    }
+    for (const word of ["two words", "\u{1f469}", "\u00e9"]) {
+      expect([word, said(["crewhaus", word])]).toEqual([
+        word,
+        [`${repeat} crewhaus ${shellWord(word)} --idempotency-key k`],
+      ]);
+    }
+    // Its body came from stdin, which no command line holds.
+    const body = "  Give it the same body on stdin.";
+    expect(said(["crewhaus"], { stdin: true })).toEqual([
+      `${repeat} crewhaus --idempotency-key k`,
+      body,
+    ]);
+    expect(said(["crewhaus", joined], { stdin: true })).toEqual([same, body]);
+  });
+
+  test("a certificate that was not accepted is said, with what to do", () => {
+    const line = (cause: string, sent: "no" | "unknown" = "no") =>
+      words(sent, { origin: ORIGIN }, cause).slice(1);
+    for (const cause of [
+      "DEPTH_ZERO_SELF_SIGNED_CERT",
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    ]) {
+      expect(line(cause)).toEqual([
+        "  Its certificate was not accepted: this computer does not know who signed it. If it is yours, run export NODE_EXTRA_CA_CERTS=<file> in your shell first.",
+      ]);
+    }
+    expect(line("ERR_TLS_CERT_ALTNAME_INVALID")).toEqual([
+      "  Its certificate was not accepted: it is for another name. Check the address.",
+    ]);
+    // The server hung up before it showed one: no word about a certificate.
+    for (const cause of [
+      "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR",
+      "ConnectionRefused",
+      "toString",
+    ]) {
+      expect(line(cause)).toEqual([]);
+    }
+    expect(line("DEPTH_ZERO_SELF_SIGNED_CERT", "unknown")).toEqual([]);
   });
 });
 

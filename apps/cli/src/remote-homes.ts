@@ -11,7 +11,8 @@
  * The dotenv files of the folder a command starts in decide nothing about a sign-in, since
  * Bun has loaded them by then: not which Home a command goes to ({@link remoteOriginOf}),
  * not where its token is kept ({@link signInRootOf}), not the way it takes over plain http,
- * and not whether a certificate is checked ({@link remoteFetch}).
+ * not whether a certificate is checked, and not whether Bun writes a request's headers to
+ * the terminal ({@link remoteFetch}). Over https a proxy they name is used, and sees no token.
  */
 import { createHash } from "node:crypto";
 import {
@@ -344,13 +345,15 @@ export function plainHttpRefusalOf(
 /**
  * The `fetch` every request to a Home elsewhere goes through: the server's certificate is
  * always checked, whatever the environment says about that. A Home with a certificate of its
- * own authority is trusted through `NODE_EXTRA_CA_CERTS`, set in the shell.
+ * own authority is trusted through `NODE_EXTRA_CA_CERTS`, set in the shell. Nor does Bun log
+ * the request, which holds the token, whatever the environment asks for.
  */
 export function remoteFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
   return ((input: string | URL | Request, init?: RequestInit) =>
     fetchImpl(input, {
       ...init,
       tls: { rejectUnauthorized: true },
+      verbose: false,
     } as RequestInit)) as typeof fetch;
 }
 
@@ -475,7 +478,7 @@ function loopbackLiteralBase(url: string): string | undefined {
  * user; otherwise nothing is sent. On Windows, where Home has no socket, the key goes over
  * loopback only to a lock whose process start Windows reports as no later than the lock,
  * at an address that is a loopback IP: the address Home binds first, and holds for as long
- * as it runs.
+ * as it runs. On either way Bun does not log the request.
  */
 export function localTransport(
   hangarRoot: string,
@@ -520,7 +523,8 @@ export function localTransport(
     return {
       baseUrl: "http://localhost",
       token,
-      fetch: (input, init) => fetchImpl(input, { ...init, unix: sock } as RequestInit),
+      fetch: (input, init) =>
+        fetchImpl(input, { ...init, unix: sock, verbose: false } as RequestInit),
     };
   }
   const baseUrl = loopbackLiteralBase(lock.url);
@@ -533,5 +537,9 @@ export function localTransport(
   }
   const proxied = plainHttpRefusalOf(baseUrl, opts);
   if (proxied !== undefined) return { reason: proxied.line, code: "invalid" };
-  return { baseUrl, token, fetch: (input, init) => fetchImpl(input, init) };
+  return {
+    baseUrl,
+    token,
+    fetch: (input, init) => fetchImpl(input, { ...init, verbose: false } as RequestInit),
+  };
 }

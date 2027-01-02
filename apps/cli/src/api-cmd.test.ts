@@ -13,13 +13,16 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { type AddressInfo, type Socket, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_FILENAME, openAccess, openDeviceRequests } from "@crewhaus/access-control";
 import { OPERATIONS, PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
+import { shellWord } from "@crewhaus/tool-codehost/credentials";
 import { signInFromBootLink } from "../../../packages/hangar-server/src/__test__/browser";
 import { makeFixtureHarness } from "../../../packages/hangar-server/src/fixture";
 import { type TestServer, bootTestServer } from "../../../packages/hangar-server/src/testkit";
+import { cutProxy } from "./__test__/cut-proxy";
 import { closestOperations, runApiCommand } from "./api-cmd";
 import { type HangarLock, writeHangarLock } from "./hangar-cmd";
 import { type SecretsStore, localTransport, remoteStore } from "./remote-homes";
@@ -696,6 +699,292 @@ describe("crewhaus api prints what Home answered, and exits by it", () => {
       expect(logins).toBe(4);
     } finally {
       await server.stop(true);
+    }
+  });
+
+  test("a sign-in lost on the way exits 50 after one request, and no operation is said to be missing", async () => {
+    const home = new URL(t.server.url).origin;
+    const seen: { path: string; authorization: string | null }[] = [];
+    /** Home behind something that keeps the credential to itself. */
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        const { pathname } = new URL(req.url);
+        const headers = new Headers(req.headers);
+        for (const name of ["authorization", "host"]) headers.delete(name);
+        seen.push({ path: pathname, authorization: req.headers.get("authorization") });
+        return fetch(`${home}${pathname}`, { method: req.method, headers });
+      },
+    });
+    /** Another origin: what is sent on after a redirect there carries no credential. */
+    const redirecting = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        const { pathname } = new URL(req.url);
+        seen.push({ path: pathname, authorization: req.headers.get("authorization") });
+        return Response.redirect(`${home}${pathname}`, 307);
+      },
+    });
+    try {
+      for (const server of [proxy, redirecting]) {
+        const origin = `http://127.0.0.1:${server.port}`;
+        const deps = await signedIn(origin);
+        const message = `Home at ${origin} did not get the sign-in: something between may have redirected the request or dropped it. Check the address.`;
+        for (const argv of [STOP, READ]) {
+          seen.length = 0;
+          const text = await runApiCommand([...argv, "--server", origin], deps);
+          expect(text).toEqual({ lines: [message], exitCode: 50 });
+          expect(seen).toEqual([{ path: "/api/v1", authorization: `Bearer ${token}` }]);
+          const said = await runApiCommand([...argv, "--server", origin, "--json"], deps);
+          expect(said).toEqual({
+            lines: [JSON.stringify({ error: { code: "unauthenticated", message } })],
+            exitCode: 50,
+          });
+        }
+      }
+    } finally {
+      await proxy.stop(true);
+      await redirecting.stop(true);
+    }
+  });
+
+  test("a write whose table read is cut was not sent, and is not said to be done", async () => {
+    const home = new URL(t.server.url).origin;
+    for (const how of ["nothing", "half"] as const) {
+      const proxy = await cutProxy(home, () => how);
+      try {
+        const deps = await signedIn(proxy.origin);
+        const message = `Home at ${proxy.origin} did not answer, or its answer broke off.`;
+        const text = await runApiCommand([...STOP, "--server", proxy.origin], deps);
+        expect([how, text]).toEqual([how, { lines: [message], exitCode: 52 }]);
+        const said = await runApiCommand([...STOP, "--server", proxy.origin, "--json"], deps);
+        expect(JSON.parse(said.lines.join("\n"))).toEqual({
+          error: { code: "unavailable", message, retryable: true },
+        });
+        expect(proxy.seen.map((request) => request.path)).toEqual(["/api/v1", "/api/v1"]);
+      } finally {
+        await proxy.stop();
+      }
+    }
+  });
+
+  test("an answer that does not come: a write may have been done, a read and what was not sent was not", async () => {
+    const failing = async (code?: string) => {
+      const stub = async (input: string | URL | Request) => {
+        if (String(input) === `${LAN}/api/v1`) return discovery();
+        throw Object.assign(new Error("see `verbose`"), code !== undefined ? { code } : {});
+      };
+      return { ...(await signedIn(LAN)), fetch: stub as unknown as typeof fetch };
+    };
+    const at = ["--server", LAN, "--allow-http"];
+    const unsure = await failing("ECONNRESET");
+    const stopped = await runApiCommand([...STOP, ...at], unsure);
+    expect(stopped.exitCode).toBe(52);
+    expect(stopped.lines.slice(0, 2)).toEqual([
+      `Home at ${LAN} did not answer, or its answer broke off, so this may have been done.`,
+      `  Look with crewhaus commands list --harness ${HRN} --server ${LAN} --allow-http`,
+    ]);
+    expect(await runApiCommand([...READ, ...at], unsure)).toEqual({
+      lines: [`Home at ${LAN} did not answer, or its answer broke off.`],
+      exitCode: 52,
+    });
+    const gone = await failing("ConnectionRefused");
+    for (const argv of [STOP, READ]) {
+      const message = `Home at ${LAN} could not be reached.`;
+      expect(await runApiCommand([...argv, ...at], gone)).toEqual({
+        lines: [message],
+        exitCode: 52,
+      });
+      const said = await runApiCommand([...argv, ...at, "--json"], gone);
+      expect(JSON.parse(said.lines.join("\n"))).toEqual({
+        error: { code: "unavailable", message, retryable: true },
+      });
+    }
+  });
+
+  test("a key goes with every operation that takes one, and with no other", async () => {
+    const sent: (string | null)[] = [];
+    const deps = {
+      ...(await signedIn(FAR)),
+      mintKey: () => "fresh",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input) === `${FAR}/api/v1`) {
+          expect(new Headers(init?.headers).has("idempotency-key")).toBe(false);
+          return discovery();
+        }
+        sent.push(new Headers(init?.headers).get("idempotency-key"));
+        return homeJson({ receipt: { id: CMD, state: "succeeded" } });
+      }) as unknown as typeof fetch,
+    };
+    const at = ["--param", `h=${HRN}`, "--server", FAR];
+    const key = (value: string) => ["--idempotency-key", value];
+    const modeOf = (id: string) => OPERATIONS.find((op) => op.id === id)?.idempotency;
+    for (const [id, mode] of [
+      ["controls.pause", "accepted"],
+      ["github.leases.refresh", "required"],
+      ["work.create", "required-for-services"],
+    ] as const) {
+      expect([id, modeOf(id)]).toEqual([id, mode]);
+      sent.length = 0;
+      expect((await runApiCommand([id, ...at], deps)).exitCode).toBe(0);
+      expect((await runApiCommand([id, ...at, ...key("retry:1")], deps)).exitCode).toBe(0);
+      expect([id, sent]).toEqual([id, ["cli:fresh", "retry:1"]]);
+      // One that is no key is refused, and nothing is sent.
+      for (const wrong of ["a b", "", "k".repeat(129)]) {
+        expect(await runApiCommand([id, ...at, ...key(wrong)], deps)).toEqual({
+          lines: [
+            "api: --idempotency-key takes 1 to 128 letters, digits, dots, colons, dashes or underscores",
+          ],
+          exitCode: 55,
+        });
+      }
+      expect(sent).toHaveLength(2);
+    }
+    for (const id of ["runs.list", "auth.signOut"]) {
+      expect([id, modeOf(id)]).toEqual([id, "none"]);
+      sent.length = 0;
+      await runApiCommand([id, ...at], deps);
+      expect([id, sent]).toEqual([id, [null]]);
+      expect(await runApiCommand([id, ...at, ...key("retry:1")], deps)).toEqual({
+        lines: [`api: ${id} takes no --idempotency-key`],
+        exitCode: 55,
+      });
+      expect(sent).toHaveLength(1);
+    }
+  });
+
+  test("a change that may have been done names the line that repeats it, as it was typed", async () => {
+    const sentWith = async (origin: string) => ({
+      ...(await signedIn(origin)),
+      mintKey: () => "fresh",
+      note: () => undefined,
+      fetch: (async (input: string | URL | Request) => {
+        if (String(input) === `${origin}/api/v1`) return discovery();
+        throw Object.assign(new Error("gone"), { code: "ECONNRESET" });
+      }) as unknown as typeof fetch,
+    });
+    const again = "  To send it again without doing it twice: crewhaus api";
+    const typed = `controls.stop --param h=${HRN}`;
+    const spaced = ["--query", "note=two words"];
+    const far = await sentWith(FAR);
+    const inShell = { ...far, env: { ...far.env, CREWHAUS_SERVER: FAR } };
+    for (const [argv, deps, line] of [
+      [
+        [...STOP, "--server", FAR],
+        far,
+        `${again} ${typed} --server ${FAR} --idempotency-key cli:fresh`,
+      ],
+      [STOP, inShell, `${again} ${typed} --server ${FAR} --idempotency-key cli:fresh`],
+      [
+        ["call", ...STOP, "--idempotency-key", "retry:1", "--server", FAR, ...spaced],
+        far,
+        `${again} call ${typed} --idempotency-key retry:1 --server ${FAR} --query ${shellWord("note=two words")}`,
+      ],
+      [
+        [...STOP, "--server", LAN, "--allow-http"],
+        await sentWith(LAN),
+        `${again} ${typed} --server ${LAN} --allow-http --idempotency-key cli:fresh`,
+      ],
+    ] as const) {
+      const out = await runApiCommand(argv, deps);
+      expect([out.exitCode, out.lines.length, out.lines.at(-1)]).toEqual([52, 3, line]);
+      const json = await runApiCommand([...argv, "--json"], deps);
+      const said = JSON.parse(json.lines.join("\n"));
+      expect(said.error).toMatchObject({ code: "unavailable", retryable: false });
+      expect(said.error.message).toStartWith(out.lines.slice(0, 2).join("\n"));
+      expect(said.idempotencyKey).toBe(argv.includes("retry:1" as never) ? "retry:1" : "cli:fresh");
+    }
+    // A value a printed line cannot hold as it is: what to add to the same command, which
+    // has the address when it was typed.
+    const same = "  To send it again without doing it twice: run the same command with";
+    const KEY = "--idempotency-key cli:fresh";
+    const twoLines = ["--query", "note=one\ntwo"];
+    for (const [argv, deps, line] of [
+      [[...STOP, ...twoLines, "--server", FAR], far, `${same} ${KEY}`],
+      [[...STOP, ...twoLines], inShell, `${same} --server ${FAR} ${KEY}`],
+      [
+        [...STOP, ...twoLines, "--server", FAR, "--idempotency-key", "retry:1"],
+        far,
+        `${same} --idempotency-key retry:1`,
+      ],
+    ] as const) {
+      expect((await runApiCommand(argv, deps)).lines.slice(2)).toEqual([line]);
+      const json = await runApiCommand([...argv, "--json"], deps);
+      expect(JSON.parse(json.lines.join("\n")).error.message).toEndWith(`\n${line}`);
+    }
+    // On this computer no line names an address.
+    const here = await runApiCommand(["controls.pause", "--param", `h=${harness}`], {
+      env,
+      mintKey: () => "fresh",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (init?.method !== "POST") return fetch(input, init);
+        throw Object.assign(new Error("gone"), { code: "ECONNRESET" });
+      }) as unknown as typeof fetch,
+    });
+    expect(here).toEqual({
+      lines: [
+        "Home on this computer did not answer, or its answer broke off, so this may have been done.",
+        `  Look with crewhaus commands list --harness ${harness}`,
+        `${again} controls.pause --param h=${harness} --idempotency-key cli:fresh`,
+      ],
+      exitCode: 52,
+    });
+    // No key was sent with a sign-out, so nothing says how to repeat it.
+    const out = await runApiCommand(["auth.signOut", "--server", FAR], far);
+    expect(out.lines).toEqual([
+      `Home at ${FAR} did not answer, or its answer broke off, so this may have been done.`,
+    ]);
+  });
+
+  test("a PUT or a DELETE a Home received before it went away may have been done", async () => {
+    const table = JSON.stringify(await discovery().json());
+    for (const [id, method, params] of [
+      ["connections.remove", "DELETE", ["--param", "con=con_1"]],
+      ["notifications.settings.put", "PUT", []],
+      ["connections.bind", "POST", ["--param", "con=con_1", "--param", `h=${HRN}`]],
+    ] as const) {
+      const row = OPERATIONS.find((op) => op.id === id);
+      expect([id, row?.method]).toEqual([id, method]);
+      const received: string[] = [];
+      const open = new Set<Socket>();
+      // It keeps the table's connection open, takes the change, and is gone.
+      const server = createServer((socket) => {
+        open.add(socket);
+        socket.on("error", () => undefined);
+        socket.on("data", (data) => {
+          const [asked = ""] = data.toString("latin1").split(" ", 1);
+          if (asked === "GET") {
+            socket.write(
+              `HTTP/1.1 200 OK\r\n${PROTOCOL_HEADER}: ${PROTOCOL_ID}\r\nconnection: keep-alive\r\ncontent-length: ${Buffer.byteLength(table)}\r\n\r\n${table}`,
+            );
+            return;
+          }
+          received.push(asked);
+          server.close();
+          for (const one of open) one.destroy();
+        });
+      });
+      await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+      try {
+        const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const deps = { ...(await signedIn(origin)), mintKey: () => "fresh" };
+        const argv = [id, ...params, "--server", origin];
+        const out = await runApiCommand([...argv, "--json"], deps);
+        expect([id, received]).toEqual([id, [method]]);
+        const said = JSON.parse(out.lines.join("\n"));
+        const undone = `Home at ${origin} did not answer, or its answer broke off, so this may have been done.`;
+        expect([id, out.exitCode, said.error.message.split("\n")[0]]).toEqual([id, 52, undone]);
+        expect([id, said.error.retryable]).toEqual([id, false]);
+        expect([id, said.idempotencyKey]).toEqual([
+          id,
+          row?.idempotency === "none" ? undefined : "cli:fresh",
+        ]);
+      } finally {
+        for (const one of open) one.destroy();
+        server.close();
+      }
     }
   });
 

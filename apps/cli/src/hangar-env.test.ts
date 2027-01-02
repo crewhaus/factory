@@ -97,6 +97,13 @@ describe("dotenvServerRefusal", () => {
     expect(dotenvServerRefusal({ cwd: "/work", readFile, platform: "linux" })).toBeUndefined();
   });
 
+  test("a line that hands the value on under another name is refused too", () => {
+    const readFile = files({ ".env": "X=$CREWHAUS_SERVER\n", ".env.local": "Y=1\n" });
+    expect(dotenvServerRefusal({ cwd: "/work", readFile })).toStartWith(
+      "CREWHAUS_SERVER is set in ./.env.",
+    );
+  });
+
   // Each spelling goes through Bun's own loader in a child started in a folder that holds
   // only that `.env`: the child proves the line reached `process.env`, and that it is refused.
   // One character is one byte: \xa0 alone is a space to Bun, and no UTF-8 text.
@@ -178,13 +185,20 @@ describe("dotenvRootRefusal", () => {
       `crewhaus api${rest}`,
     );
   });
+
+  test("a line that builds on the directory's name is refused too", () => {
+    const readFile = files({ ".env": "X=$CREWHAUS_HANGAR_ROOT/data\n" });
+    expect(dotenvRootRefusal({ cwd: "/work", readFile })).toContain(
+      "CREWHAUS_HANGAR_ROOT is set in ./.env.",
+    );
+  });
 });
 
 describe("dotenvHomeJobRefusal and dotenvProxyRefusal", () => {
   test("a folder's file that sets the job's name is named, with what to do", () => {
     const readFile = files({ ".env.local": "CREWHAUS_HOME_JOB=1\n" });
     expect(dotenvHomeJobRefusal({ cwd: "/work", readFile })).toBe(
-      "CREWHAUS_HOME_JOB is set in ./.env.local. Home sets that name for the commands it runs, so this command cannot tell whether CREWHAUS_SERVER applies: remove it from ./.env.local, or pass --server <url>.",
+      "CREWHAUS_HOME_JOB is set in ./.env.local. Home sets that name for the commands it runs, so this command cannot tell whether CREWHAUS_SERVER applies: remove it from ./.env.local.",
     );
     const other = files({ ".env": "CREWHAUS_HOME_JOB_OWNER=1\n" });
     expect(dotenvHomeJobRefusal({ cwd: "/work", readFile: other })).toBeUndefined();
@@ -235,6 +249,27 @@ describe("what is there to read", () => {
       expect(serviceDotenvRefusal({ cwd })).toContain("./.env.test cannot be read");
     });
   });
+
+  test("a file this user may not open decides nothing in the folder the command starts in", async () => {
+    // Root reads every file, and Windows has no such mode.
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    await inScratch(async (cwd) => {
+      const file = join(cwd, ".env");
+      writeFileSync(file, "CREWHAUS_SERVER=https://planted.example\n");
+      const script = [
+        "const input = { cwd: process.cwd() };",
+        "const said = [env.dotenvServerRefusal(input), env.dotenvRootRefusal(input)];",
+        "console.log(JSON.stringify([process.env.CREWHAUS_SERVER, ...said].map((v) => v ?? null)));",
+      ];
+      const [value, refusal] = (await inFolder(cwd, script)) as (string | null)[];
+      expect([value, refusal]).toEqual(["https://planted.example", expect.any(String)]);
+      chmodSync(file, 0o000);
+      // Bun did not load it either, so there is nothing to refuse.
+      expect(await inFolder(cwd, script)).toEqual([null, null, null]);
+      // From another folder it is still said that nobody can tell.
+      expect(dotenvServerRefusal({ cwd })).toStartWith("./.env cannot be read");
+    });
+  }, 20_000); // Two child processes.
 
   test("a folder named .env is no file; a link to a file is", async () => {
     if (process.platform === "win32") return;

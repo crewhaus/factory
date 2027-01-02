@@ -6,13 +6,22 @@
  * in the keychain (or a `0600` file under the Hangar root where there is none). No flag
  * takes a token. Plain `http://` to another computer needs `--allow-http`: the token would
  * cross the network unencrypted, and TLS is the proxy's job, not CrewHaus's. The dotenv files
- * of the folder it starts in choose neither where the token is kept nor the way it takes.
+ * of the folder it starts in choose neither where the token is kept nor the way it takes over
+ * plain http; over https a proxy they name is used, and sees no token. What that Home sends is
+ * printed with its display controls escaped (`./printable`).
  */
 import { hostname } from "node:os";
 import { EXIT_FOR_ERROR, OPERATIONS, PROTOCOL_ID } from "@crewhaus/control-contract";
-import { type CallOptions, createClient, makeSeal } from "@crewhaus/control-contract/http";
+import {
+  type CallAnswer,
+  type CallOptions,
+  type NoAnswer,
+  createClient,
+  makeSeal,
+} from "@crewhaus/control-contract/http";
 import { parseFamilyArgs as parseArgs } from "./family-args";
-import { notHomesAnswer } from "./home-answer";
+import { notHomesAnswer, unansweredWords } from "./home-answer";
+import { exitLines } from "./printable";
 import {
   type CommandFolder,
   type SecretsStore,
@@ -74,10 +83,17 @@ function clientName(): string {
   return host === "" ? "crewhaus CLI" : `crewhaus CLI on ${host}`;
 }
 
+type LoginResult = { readonly lines: readonly string[]; readonly exitCode: number };
+
 export async function runLoginCommand(
   argv: readonly string[],
   deps: LoginDeps = {},
-): Promise<{ readonly lines: readonly string[]; readonly exitCode: number }> {
+): Promise<LoginResult> {
+  const { lines, exitCode } = await login(argv, deps);
+  return { lines: exitLines(lines, false), exitCode };
+}
+
+async function login(argv: readonly string[], deps: LoginDeps): Promise<LoginResult> {
   if (argv.includes("--help") || argv.includes("-h")) return { lines: USAGE, exitCode: 0 };
   const out = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const fail = (line: string, exitCode: number) => ({ lines: [`login: ${line}`], exitCode });
@@ -102,8 +118,15 @@ export async function runLoginCommand(
   const fetchImpl = remoteFetch(deps.fetch);
   const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
   const client = createClient({ baseUrl: origin, fetch: fetchImpl, operations: OPERATIONS });
+  /** No whole answer came: login changed nothing here, whatever it had asked for. */
+  const gone = (unanswered: NoAnswer, ...more: readonly string[]): LoginResult => {
+    const { lines, exitCode } = unansweredWords(unanswered, { origin });
+    const [first = "", ...rest] = lines;
+    return { lines: [`login: ${first}`, ...rest, ...more], exitCode };
+  };
   const found = await client.discover();
   if (!found.ok) {
+    if (found.unanswered !== undefined) return gone(found.unanswered);
     return fail(
       `${origin} did not answer as a Home: ${found.error.message}`,
       EXIT_FOR_ERROR[found.error.code] ?? EXIT_FOR_ERROR.unavailable,
@@ -116,14 +139,17 @@ export async function runLoginCommand(
     );
   }
   /** One call, whose success is Home's or an error that says it is not. */
-  const ask = async (id: "auth.device.start" | "auth.device.poll", options: CallOptions) => {
+  const ask = async (
+    id: "auth.device.start" | "auth.device.poll",
+    options: CallOptions,
+  ): Promise<CallAnswer> => {
     const answer = await client.call(id, options);
     const row = OPERATIONS.find((op) => op.id === id);
     if (!answer.ok || row === undefined) return answer;
     const refusal = notHomesAnswer(row, answer, { origin });
     return refusal === undefined
       ? answer
-      : { ok: false as const, status: answer.status, error: { ...refusal, retryable: false } };
+      : { ok: false, status: answer.status, error: { ...refusal, retryable: false } };
   };
   const startSeal = await makeSeal();
   const started = await ask("auth.device.start", {
@@ -133,6 +159,7 @@ export async function runLoginCommand(
       ...(flags.readOnly ? { readOnly: true } : {}),
     },
   });
+  if (!started.ok && started.unanswered !== undefined) return gone(started.unanswered);
   if (!started.ok) return fail(started.error.message, EXIT_FOR_ERROR[started.error.code] ?? 1);
   const answer = started.body as {
     issued: unknown;
@@ -143,12 +170,15 @@ export async function runLoginCommand(
   };
   const pollRef = await startSeal.open(answer.issued, "auth.device.start");
   out(
-    [
-      `To sign in, open ${answer.verificationUrl} in a browser signed in to that Home,`,
-      `and enter this code: ${answer.userCode}`,
-      "Waiting for it to be allowed…",
-      "",
-    ].join("\n"),
+    exitLines(
+      [
+        `To sign in, open ${answer.verificationUrl} in a browser signed in to that Home,`,
+        `and enter this code: ${answer.userCode}`,
+        "Waiting for it to be allowed…",
+        "",
+      ],
+      false,
+    ).join("\n"),
   );
   let interval = Math.max(1000, answer.intervalMs);
   let waited = 0;
@@ -164,6 +194,14 @@ export async function runLoginCommand(
     const seal = await makeSeal();
     const polled = await ask("auth.device.poll", { body: { pollRef, seal: seal.seal } });
     if (!polled.ok) {
+      if (polled.unanswered !== undefined) {
+        return polled.unanswered.sent === "no"
+          ? gone(polled.unanswered)
+          : gone(
+              polled.unanswered,
+              "  If it was allowed just now, Home made a token that is not kept here: revoke it there, then run crewhaus login again.",
+            );
+      }
       if (polled.error.code === "rate_limited") {
         interval = Math.max(interval, polled.error.retryAfterMs ?? interval + 5_000);
         continue;

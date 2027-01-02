@@ -3,13 +3,14 @@
  * elsewhere: nothing. The commands that keep, read, send or delete one (`login`, `logout`,
  * `crewhaus api` and the verbs that run on that Home) stop with exit 55 when such a file
  * names the directory it is kept in or a proxy that would read it, and every request checks
- * the server's certificate. An explicit `--server` lifts none of it.
+ * the server's certificate. An explicit `--server` lifts none of it. Nor does such a file make
+ * Bun log a request that holds a sign-in's token.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TOKEN_FILENAME } from "@crewhaus/access-control";
+import { TOKEN_FILENAME, socketsSupported } from "@crewhaus/access-control";
 import { OPERATIONS, PROTOCOL_HEADER, PROTOCOL_ID } from "@crewhaus/control-contract";
 import { HOME_JOB_ENV } from "@crewhaus/harness-supervisor/job-kinds";
 import { makeFixtureCertSet } from "../../../packages/federation-protocol/src/test-helpers";
@@ -173,7 +174,7 @@ test("a server nothing vouches for gets no token, whatever the folder's .env say
       `const plain = await fetch(${JSON.stringify(server)}).then((r) => r.status, () => 0);`,
       `const secrets = fileSecrets(${JSON.stringify(root)});`,
       `const out = await runRemoteTwin(["daemon", "pause", "${HRN}", "--server", ${JSON.stringify(server)}], { secrets });`,
-      "console.log(JSON.stringify([plain, out.exitCode, out.lines[0]]));",
+      "console.log(JSON.stringify([plain, out.exitCode, ...out.lines]));",
     ].join("\n");
     const child = Bun.spawn([process.execPath, "-e", script], {
       cwd,
@@ -187,11 +188,76 @@ test("a server nothing vouches for gets no token, whatever the folder's .env say
       new Response(child.stderr).text(),
     ]);
     if ((await child.exited) !== 0) throw new Error(stderr);
-    expect(JSON.parse(stdout)).toEqual([200, 52, `Home at ${server} could not be reached.`]);
+    expect(JSON.parse(stdout)).toEqual([
+      200,
+      52,
+      `Home at ${server} could not be reached.`,
+      "  Its certificate was not accepted: this computer does not know who signed it. If it is yours, run export NODE_EXTRA_CA_CERTS=<file> in your shell first.",
+      `  On Home's computer: crewhaus daemon pause ${HRN}`,
+    ]);
     expect(requests).toBe(1);
   } finally {
     await listener.stop(true);
   }
+  // A child that loads the command line's modules; CI starts one far slower than a laptop.
+}, 30_000);
+
+test("a request log the folder's .env asks for shows no token, on any way to a Home", async () => {
+  const cwd = newDir("sign-in-log");
+  writeFileSync(join(cwd, ".env"), "BUN_CONFIG_VERBOSE_FETCH=curl\n");
+  // A socket's path has to be short, so this directory has a short name.
+  const root = newDir("log");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, TOKEN_FILENAME), `${TOKEN}\n`, { mode: 0o600 });
+  const from = (file: string) => JSON.stringify(join(import.meta.dir, file));
+  // Made up, and sent by a plain request: it shows that the log is on and what it holds.
+  const CONTROL = ["control", "value"].join("-");
+  const script = [
+    `import { HOME_SOCKET } from ${JSON.stringify(Bun.resolveSync("@crewhaus/access-control", import.meta.dir))};`,
+    `import { writeHangarLock } from ${from("hangar-cmd.ts")};`,
+    `import { localTransport, remoteFetch } from ${from("remote-homes.ts")};`,
+    `const root = ${JSON.stringify(root)};`,
+    "const seen = [];",
+    "const answer = (req) => { seen.push(req.headers.get('authorization')); return new Response('ok'); };",
+    "const tcp = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: answer });",
+    "const url = `http://127.0.0.1:${tcp.port}`;",
+    "const startedAt = new Date().toISOString();",
+    "writeHangarLock(root, { pid: process.pid, startedAt, port: tcp.port, url });",
+    "const probes = { isPidAlive: () => true, bootTimeMs: () => 0, processStartMs: () => 0 };",
+    "const ways = ['win32'];",
+    `if (${socketsSupported(process.platform)}) {`,
+    "  Bun.serve({ unix: `${root}/${HOME_SOCKET}`, fetch: answer });",
+    "  ways.push(process.platform);",
+    "}",
+    "for (const platform of ways) {",
+    "  const way = localTransport(root, fetch, { ...probes, platform });",
+    "  if ('reason' in way) throw new Error(way.reason);",
+    "  await way.fetch(way.baseUrl, { headers: { authorization: `Bearer ${way.token}` } }).then((r) => r.text());",
+    "}",
+    "const { readFileSync } = await import('node:fs');",
+    `const token = readFileSync(root + "/${TOKEN_FILENAME}", "utf8").trim();`,
+    "await remoteFetch()(url, { headers: { authorization: `Bearer ${token}` } }).then((r) => r.text());",
+    `await fetch(url, { headers: { authorization: "Bearer ${CONTROL}" } }).then((r) => r.text());`,
+    "console.log(JSON.stringify(seen.map((one) => one === `Bearer ${token}`)));",
+    "process.exit(0);",
+  ].join("\n");
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    cwd,
+    env: { PATH: process.env["PATH"] ?? "", HOME: cwd, CREWHAUS_HANGAR_ROOT: root },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if ((await child.exited) !== 0) throw new Error(stderr.replaceAll(TOKEN, "[token]"));
+  // Each way sent the token, and then the plain request its own value.
+  const sent = socketsSupported(process.platform) ? [true, true, true, false] : [true, true, false];
+  expect(JSON.parse(stdout.trim().split("\n").at(-1) ?? "")).toEqual(sent);
+  expect(`${stdout}${stderr}`.includes(TOKEN)).toBe(false);
+  expect(stderr).toContain(CONTROL);
   // A child that loads the command line's modules; CI starts one far slower than a laptop.
 }, 30_000);
 
