@@ -850,6 +850,38 @@ export function runtimeStateRoots(
   return [...roots];
 }
 
+/** The state directories the file tools of a conversation that used profile notes keep out of. */
+export type StateDirectories = {
+  /** Each one's absolute path, for the tools that check their own targets on the bridge. */
+  readonly dirs: readonly string[];
+  /** Every way a path can spell one, for the engine (`EvaluateOptions.notesKeptOut`). */
+  readonly spellings: readonly string[];
+};
+
+/**
+ * The state directories (`.crewhaus`) of a run: in its working directory, in the harness
+ * directory that holds its records, and in its spec's directory ({@link runSpecDirScope}, which
+ * every loop that is given one enters). One that holds the working directory, by its name or by
+ * where a link leads, is left out: every write would lie in it.
+ */
+export function stateDirectoriesOf(
+  harnessDir: string,
+  cwd: string = process.cwd(),
+): StateDirectories {
+  const spec = runSpecDirScope.getStore();
+  const realCwd = followed(cwd) ?? cwd;
+  const dirs = new Set<string>();
+  const spellings = new Set<string>();
+  for (const dir of [cwd, harnessDir, ...(spec !== undefined && spec !== "" ? [spec] : [])]) {
+    const state = resolve(cwd, dir, ".crewhaus");
+    const real = followed(state) ?? state;
+    if (within(cwd, state) || within(realCwd, real)) continue;
+    dirs.add(state);
+    addSpellings(spellings, state, cwd);
+  }
+  return { dirs: [...dirs], spellings: [...spellings] };
+}
+
 /**
  * A store's own files as floor entries, each spelled as {@link runtimeStateRoots}
  * spells a root. They are protected FILES (`EvaluateOptions.protectedFiles`):

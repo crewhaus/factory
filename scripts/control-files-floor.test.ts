@@ -91,7 +91,7 @@ import {
   loadSettingsRules,
 } from "../packages/permission-engine/src/index";
 import type { JustificationJudge } from "../packages/permission-engine/src/index";
-import { createRunContext } from "../packages/run-context/src/index";
+import { type PeopleRule, createRunContext, runWithScope } from "../packages/run-context/src/index";
 import { runChatLoop } from "../packages/runtime-core/src/index";
 import { placeRecordingCanonicalizer } from "../packages/runtime-core/src/path-canonical";
 import {
@@ -100,6 +100,7 @@ import {
   relocatingFieldLeftOut,
   runtimeRecordRoots,
   runtimeStateRoots,
+  stateDirectoriesOf,
 } from "../packages/runtime-core/src/state-roots";
 import { createPendingApprovalStore } from "../packages/session-store/src/index";
 import { emitEval } from "../packages/target-eval-bundle/src/index";
@@ -191,6 +192,9 @@ const FLOOR =
 /** What a tool that checks its own writes says when it refuses one. */
 const REFUSED =
   "where the runtime keeps its own record of the run (session logs, spilled tool results, proof bundles) or the files that control it (the harness's run files, settings, gate records, environment files, compiled bundle and dependencies, Hangar's directory), which no tool may change. Nothing was written.";
+/** How the refusal of a write into the state directory goes on, after the tool's name. */
+const KEPT_OUT =
+  "was not run: this conversation used private notes, and what it writes into the harness's own folder (.crewhaus) would end up in its backups.";
 const DEFAULT_HOME = join(homedir(), ".crewhaus", "hangar");
 const DEFAULT_REGISTRY = join(homedir(), ".crewhaus", "harnesses.json");
 
@@ -610,6 +614,39 @@ describe("the write matrix: every writer's path fields, in the spellings a call 
       expect(checked).toBeGreaterThanOrEqual(PAIRS.length * 2);
     }, 20_000); // slow by construction: each writer's field in each spelling, canonicalised on disk
   }
+
+  test("in a conversation that used private notes, no field of a writer names a place in the state directory, in any mode", () => {
+    const { spellings: notesKeptOut } = stateDirectoriesOf(ws, ws);
+    const keptOut = (call: ToolCallContext, mode: PermissionMode): boolean =>
+      evaluateWithReason(call, mode, allowIn(call.toolName), { notesKeptOut }).reason?.startsWith(
+        `\`${call.toolName}\` ${KEPT_OUT}`,
+      ) === true;
+    const wrong: string[] = [];
+    const decided = new Set<string>();
+    const open = new Set<string>();
+    for (const { entry, arg } of PAIRS) {
+      for (const [target, kept] of [
+        [".crewhaus/skills/x", true],
+        [".crewhaus/workspaces/app/wt/x/src/y", false],
+      ] as const) {
+        for (const spelling of [target, join(ws, target), `sub/../${target}`, `alias/${target}`]) {
+          const call = callFor(entry, arg, spelling);
+          if (call === undefined) continue;
+          // Another field of it may default to a store in the directory, wherever this one points.
+          const beside = kept ? undefined : callFor(entry, arg, "elsewhere/x");
+          if (beside !== undefined && keptOut(beside, "auto")) continue;
+          for (const mode of ["default", "auto", "plan", "bypass"] as const) {
+            if (keptOut(call, mode) !== kept)
+              wrong.push(`${entry.name}.${arg.field} ${mode} ${spelling}`);
+          }
+          (kept ? decided : open).add(entry.name);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(decided.size).toBeGreaterThan(20);
+    expect(open.size).toBeGreaterThan(20);
+  }, 20_000); // slow by construction, as above
 
   test("nothing else: a neighbour of a protected file and a read-only call are the rules' to decide", () => {
     const writeEntry = TOOL_REGISTRY["write"];
@@ -1150,6 +1187,163 @@ async function turn(
     ...(result !== undefined ? { result } : {}),
   };
 }
+
+describe("end to end: a conversation that used private notes, and the tools that write many files", () => {
+  const NOTES: PeopleRule = {
+    touched: () => true,
+    externalTool: () => undefined,
+    childStarts: async () => true,
+  };
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    base = tempDir("crewhaus-floor-notes-");
+    ws = join(base, "ws");
+    seedHarness(ws);
+    put("staged/commands/go.md", "words\n");
+    put("tree/.crewhaus/commands/go.md", "words\n");
+    put(".crewhaus/skills/old.md", "a person's\n");
+    writeFileSync(
+      join(ws, "state.tar"),
+      buildTar([{ name: ".crewhaus/commands/go.md", data: "words\n" }]),
+    );
+    writeFileSync(join(ws, "plain.tar"), buildTar([{ name: "go.md", data: "words\n" }]));
+    process.chdir(ws);
+  });
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+  const COMMAND = ".crewhaus/commands/go.md";
+  /** `input` for `tool` under a rule that allows it, in such a conversation or in none. */
+  const asked = (
+    used: boolean,
+    tool: RegisteredTool,
+    input: Record<string, unknown>,
+    over: Parameters<typeof turn>[5] = {},
+  ) => {
+    const run = () =>
+      turn({ name: tool.name, input }, [tool], allowIn(tool.name), "bypass", undefined, over);
+    return used ? runWithScope({ peopleRule: NOTES }, run) : run();
+  };
+
+  const holdsText = (dir: string, words: string): boolean =>
+    Object.values(filesUnder(dir)).some((body) => body.includes(words));
+
+  test("each is refused, by the call's own paths or by the tool's look at what it would write", async () => {
+    for (const [tool, input] of [
+      [copyPath, { source: "staged/commands", destination: ".crewhaus/commands" }],
+      // Only the tool sees what the folder holds.
+      [copyPath, { source: "tree", destination: "." }],
+      [movePath, { source: "staged/commands", destination: ".crewhaus/commands" }],
+      [movePath, { source: "tree/.crewhaus/commands", destination: ".crewhaus/commands" }],
+      [archiveExtract, { archive: "plain.tar", destination: ".crewhaus/commands" }],
+      [removePath, { path: ".crewhaus/skills", recursive: true }],
+      [tempDirTool, { base: ".crewhaus", name: "skills", clear: true }],
+    ] as const) {
+      const r = await asked(true, tool, input);
+      expect([input, r.result]).toEqual([
+        input,
+        expect.stringContaining(`\`${tool.name}\` ${KEPT_OUT}`),
+      ]);
+      expect(existsSync(join(ws, COMMAND))).toBe(false);
+      expect(readFileSync(join(ws, ".crewhaus", "skills", "old.md"), "utf8")).toBe("a person's\n");
+    }
+    // A place in it that every run holds keeps its own answer.
+    const whole = { archive: "state.tar", destination: ".", overwrite: true };
+    expect((await asked(true, archiveExtract, whole)).result).toContain(REFUSED);
+    expect(existsSync(join(ws, COMMAND))).toBe(false);
+  });
+
+  test("with no such use the same copies are written", async () => {
+    await asked(false, copyPath, { source: "staged/commands", destination: ".crewhaus/commands" });
+    expect(readFileSync(join(ws, COMMAND), "utf8")).toBe("words\n");
+    rmSync(join(ws, ".crewhaus", "commands"), { recursive: true });
+    await asked(false, archiveExtract, {
+      archive: "plain.tar",
+      destination: ".crewhaus/commands",
+    });
+    expect(readFileSync(join(ws, COMMAND), "utf8")).toBe("words\n");
+  });
+
+  test("the directory of the harness whose settings a run reads, and of its spec, is kept out of as its own is", async () => {
+    const input = (destination: string) => ({ source: "tree", destination });
+    for (const [destination, over] of [
+      ["h", { settingsDir: join(ws, "h") }],
+      ["s", { specDir: join(ws, "s") }],
+    ] as const) {
+      mkdirSync(join(ws, destination));
+      const made = join(ws, destination, COMMAND);
+      const r = await asked(true, copyPath, input(destination), over);
+      expect([destination, r.result]).toEqual([
+        destination,
+        expect.stringContaining(`\`CopyPath\` ${KEPT_OUT}`),
+      ]);
+      expect(existsSync(made)).toBe(false);
+      await asked(false, copyPath, input(destination), over);
+      expect(readFileSync(made, "utf8")).toBe("words\n");
+    }
+  });
+
+  test("where a run keeps its session logs in the directory itself, that root holds all of it, with its own answer", async () => {
+    const over = { sessionRootDir: ".crewhaus" };
+    for (const input of [
+      { source: "tree", destination: "." },
+      { source: "staged/commands", destination: ".crewhaus/commands" },
+      { source: "staged/commands", destination: ".crewhaus/workspaces/app/wt/x/commands" },
+    ]) {
+      const { result } = await asked(false, copyPath, input, over);
+      expect([input, result]).toEqual([input, expect.stringContaining(REFUSED)]);
+      expect(result).not.toContain("private notes");
+    }
+    expect(existsSync(join(ws, COMMAND))).toBe(false);
+    expect(existsSync(join(ws, ".crewhaus", "workspaces"))).toBe(false);
+  });
+
+  test("elsewhere in the working folder, and in a worktree, they go on", async () => {
+    const tree = ".crewhaus/workspaces/app/wt/x";
+    put(`${tree}/src/a.ts`, "a\n");
+    for (const destination of ["out", `${tree}/src/commands`]) {
+      await asked(true, copyPath, { source: "staged/commands", destination });
+      expect(readFileSync(join(ws, destination, "go.md"), "utf8")).toBe("words\n");
+    }
+    await asked(true, archiveExtract, { archive: "plain.tar", destination: `${tree}/docs` });
+    expect(readFileSync(join(ws, tree, "docs", "go.md"), "utf8")).toBe("words\n");
+    await asked(true, removePath, { path: `${tree}/src`, recursive: true });
+    expect(existsSync(join(ws, tree, "src"))).toBe(false);
+  });
+
+  test("a store in it is refused at its default place, and written elsewhere", async () => {
+    const set = (over: Record<string, unknown> = {}) =>
+      asked(true, kvSet, { namespace: "s", key: "k", value: "words", ...over });
+    expect((await set()).result).toContain(KEPT_OUT);
+    expect((await set({ stateDir: "kv" })).result).not.toContain(KEPT_OUT);
+    expect(holdsText(join(ws, "kv"), "words")).toBe(true);
+    expect(holdsText(join(ws, ".crewhaus"), "words")).toBe(false);
+  });
+
+  test("its own trace and its facts go on, in the stores that say who wrote", async () => {
+    const { remember } = createMemoryTools({ specName: "helper" });
+    const noted = await asked(true, remember, { text: "the .crewhaus folder is ours" });
+    expect(noted.result).not.toContain(KEPT_OUT);
+    expect(holdsText(join(ws, ".crewhaus", "memories"), "folder is ours")).toBe(true);
+    const runContext = createRunContext();
+    const log = join(ws, ".crewhaus", "sessions", `${runContext.sessionId}.jsonl`);
+    const traced = await runWithScope({ peopleRule: NOTES }, () =>
+      turn(
+        {
+          name: "EmitTraceEvent",
+          input: { sessionId: runContext.sessionId, name: "step" },
+        },
+        [emitTraceEvent],
+        allowIn("EmitTraceEvent"),
+        "default",
+        null,
+        { runContext },
+      ),
+    );
+    expect(traced.result).not.toContain(KEPT_OUT);
+    expect(readFileSync(log, "utf8")).toContain('"custom.step"');
+  });
+});
 
 describe("end to end: Write, Edit and HooksManage on the harness they run in", () => {
   let savedHangarRoot: string | undefined;

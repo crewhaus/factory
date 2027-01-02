@@ -76,8 +76,9 @@ export const COPY_FILTERED_PLACES: readonly string[] = [
 
 /**
  * The places that are kept whole, but for what a filter takes out by the line, by the folder
- * they are in: a person, a verb, Home or the harness itself writes there. Each with what is in
- * it.
+ * they are in. Each with what is in it and who writes it: a person, a verb, Home or the harness
+ * itself. No file tool of a conversation that used a profile does: permission-engine keeps those
+ * out of the whole state directory but for its worktrees (`notesKeptOut`).
  */
 const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
   state: {
@@ -94,20 +95,20 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
     "identity.json": "the harness's own id",
     "harness.json": "the harness's own id",
     "meta.json": "version numbers",
-    // A tool of such a conversation pins no spec (`callerLeftOut`), nor does it write below
-    // `routing` and `experiments`.
+    // That floor keeps a tool of such a conversation from pinning a spec here, and
+    // `callerLeftOut` from pinning one in a registry kept elsewhere.
     specs: "specs a person or a verb registered",
     prompts: "prompts a person or a verb wrote",
-    graders: "graders",
-    skills: "skills",
-    commands: "commands",
-    "sub-agents": "sub-agent definitions",
-    plugins: "plugins",
-    "plugin-registry.json": "plugins",
-    "plugin-trust": "plugins",
-    mcp: "settings of servers",
-    secrets: "keys and tokens",
-    pricing: "prices",
+    graders: "graders a person wrote",
+    skills: "skills a person or a verb wrote",
+    commands: "commands a person wrote",
+    "sub-agents": "sub-agent definitions a person wrote",
+    plugins: "plugins a person or a verb installed",
+    "plugin-registry.json": "which plugins a verb installed",
+    "plugin-trust": "which plugins a person trusts",
+    mcp: "settings of servers, which a person or a verb wrote",
+    secrets: "keys and tokens a person or a verb saved",
+    pricing: "prices a person or a verb wrote",
     slo: "limits and a gate",
     "scope-audit": "tool scopes",
     "security-corpus": "work of a learning verb",
@@ -201,6 +202,13 @@ const WORDLESS: Readonly<Record<Level, Readonly<Record<string, string>>>> = {
 };
 
 /**
+ * The places of the state directory itself that are kept whole.
+ *
+ * First consumer: the test that no file tool of a conversation that used a profile writes one.
+ */
+export const COPY_WORDLESS_PLACES: readonly string[] = Object.keys(WORDLESS.state);
+
+/**
  * What a filter opens and reads in a folder: files and folders by name. Any other entry, a
  * link among them, is out of its reach, whoever put it there.
  */
@@ -289,7 +297,7 @@ function isWordless(level: Level, name: string): boolean {
   const known = WORDLESS[level];
   return (
     Object.hasOwn(known, name) ||
-    // What a verb set aside before it wrote the file again.
+    // What a verb set aside before it wrote the file again: the same writers, and the same words.
     (name.endsWith(".json.bak") && Object.hasOwn(known, name.slice(0, -".bak".length))) ||
     (level === "work" && SEGMENT.test(name))
   );
