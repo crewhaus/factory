@@ -78,7 +78,8 @@ import {
 } from "@crewhaus/wiki-store";
 import { pinSession } from "../actions";
 import { THREDZ_WIKI_NOTE, UNKNOWN_WIKI_NOTE } from "../knowledge-backends";
-import { countMaskMarks } from "../mask";
+import { versionedAnswer } from "../mask";
+import { addedMark } from "../masked-values";
 import { resolveInside } from "../safety";
 import { mayPutBack } from "../search-gate";
 import { liveSpecName, wikiAuthorityOf } from "../store-layout";
@@ -239,12 +240,17 @@ function requireOffer(ctx: V1Context, at: KnowledgeAt, found: ReadItem, op: stri
   throw conflict("not_offered", offer?.reason ?? "This can't be changed here.");
 }
 
-/** Refuse text that holds marks the stored text does not: a masked view, not the text. */
-export function refuseMasked(next: string, stored: string, what: string): void {
-  if (countMaskMarks(next) <= countMaskMarks(stored)) return;
+/** What Home shows of an item's texts, as one text: every mark a reader of it can have. */
+export const shownOf = (ctx: V1Context, at: KnowledgeAt, texts: readonly string[]): string =>
+  texts.map((text) => versionedAnswer(text, ctx.deps.harnessScrub(at.dir))).join("\n");
+
+/** Refuse text that holds a mark the stored text does not: a masked view, not the text. */
+function refuseMasked(next: string, stored: string, shown: string, what: string): void {
+  const mark = addedMark(next, stored, shown);
+  if (mark === undefined) return;
   throw invalid(
     "masked_text",
-    `This ${what} has a hidden part (***) that what is stored does not. Saving it would lose what was hidden.`,
+    `This ${what} has a hidden part (${mark}) that what is stored does not. Saving it would lose what was hidden.`,
   );
 }
 
@@ -317,8 +323,10 @@ const correct: V1Handler = async (ctx) => {
       const { text: given, tags, reason } = bodyOf<KnowledgeCorrectRequest>(ctx);
       const text = given.trim();
       if (text === "") throw invalid("empty_text", "Say what the fact should be.");
-      refuseMasked(text, place.entry.text, "text");
-      if (tags !== undefined) refuseMasked(tags.join(" "), place.entry.tags.join(" "), "tag");
+      const held = place.entry.tags.join(" ");
+      const shown = shownOf(ctx, at, [place.entry.text, held]);
+      refuseMasked(text, place.entry.text, shown, "text");
+      if (tags !== undefined) refuseMasked(tags.join(" "), held, shown, "tag");
       // A fact captured with a person's profile stays with that conversation's data.
       const session = place.personal ? place.entry.provenance?.sessionId : undefined;
       return (receipt) =>
@@ -493,12 +501,16 @@ function requireSources(at: KnowledgeAt, body: string): void {
 
 /** Refuse a new version that is a masked view of the stored one. */
 export function refuseMaskedArticle(
+  ctx: V1Context,
+  at: KnowledgeAt,
   next: KnowledgeReviseRequest,
   stored: { readonly title: string; readonly body: string; readonly tags: readonly string[] },
 ): void {
-  refuseMasked(next.body, stored.body, "article");
-  if (next.title !== undefined) refuseMasked(next.title, stored.title, "title");
-  if (next.tags !== undefined) refuseMasked(next.tags.join(" "), stored.tags.join(" "), "tag");
+  const tags = stored.tags.join(" ");
+  const shown = shownOf(ctx, at, [stored.title, stored.body, tags]);
+  refuseMasked(next.body, stored.body, shown, "article");
+  if (next.title !== undefined) refuseMasked(next.title, stored.title, shown, "title");
+  if (next.tags !== undefined) refuseMasked(next.tags.join(" "), tags, shown, "tag");
 }
 
 const revise: V1Handler = async (ctx) => {
@@ -512,7 +524,7 @@ const revise: V1Handler = async (ctx) => {
       if (title === "" || body.body.trim() === "") {
         throw invalid("empty_text", "An article needs a title and a text.");
       }
-      refuseMaskedArticle(body, current);
+      refuseMaskedArticle(ctx, at, body, current);
       requireSources(at, body.body);
       return (receipt) =>
         atVersion(async () => {

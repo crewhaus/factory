@@ -30,7 +30,8 @@ import {
 import { ensureDigestKey } from "@crewhaus/control-records";
 import { INDEX_PENDING, articlePlace } from "@crewhaus/knowledge-index";
 import { createWikiStore } from "@crewhaus/wiki-store";
-import { countMaskMarks, versionedAnswer } from "../mask";
+import { versionedAnswer } from "../mask";
+import { addedMark } from "../masked-values";
 import { wikiAuthorityOf } from "../store-layout";
 import {
   DELETED_AT_FIELD,
@@ -323,6 +324,7 @@ const articleChange =
       ctx: V1Context,
       place: ThredzPlace,
       current: ThredzArticle,
+      at: KnowledgeAt,
     ) => Promise<(receipt: CommandReceipt) => Parameters<typeof write>[3]>,
   ): V1Handler =>
   async (ctx) => {
@@ -334,18 +336,18 @@ const articleChange =
       plan: async () => {
         const place = thereOf(ctx, at, "wiki", "an article");
         const current = await articleAtVersion(place, Number(ctx.body["expectVersion"]));
-        const call = await plan(ctx, place, current);
+        const call = await plan(ctx, place, current, at);
         return (receipt) => write(ctx, at, place, call(receipt), () => item);
       },
     });
   };
 
-const revise = articleChange(async (ctx, _place, current) => {
+const revise = articleChange(async (ctx, _place, current, at) => {
   const { title, body, tags } = bodyOf<KnowledgeReviseRequest>(ctx);
   if (title?.trim() === "" || body.trim() === "") {
     throw refusal(400, "invalid", "empty_text", "An article needs a title and a text.");
   }
-  refuseMaskedArticle(bodyOf<KnowledgeReviseRequest>(ctx), current);
+  refuseMaskedArticle(ctx, at, bodyOf<KnowledgeReviseRequest>(ctx), current);
   return (receipt) => ({
     method: "PATCH",
     body: {
@@ -601,14 +603,19 @@ const reviseRecord: V1Handler = async (ctx) => {
         typeof held === "object" && held !== null && !Array.isArray(held)
           ? (held as Record<string, unknown>)
           : {};
+      // As Home shows it, names and all: a field can be hidden for its name alone.
+      const shown = canonicalJson(
+        versionedAnswer({ ...custom, ...record }, ctx.deps.harnessScrub(at.dir)),
+      );
       for (const [name, value] of named) {
         const before = OWN_FIELDS.has(name) ? record[name] : own(custom, name);
-        if (countMaskMarks(String(value ?? "")) > countMaskMarks(textOf(before))) {
+        const mark = addedMark(String(value ?? ""), textOf(before), shown);
+        if (mark !== undefined) {
           throw refusal(
             400,
             "invalid",
             "masked_text",
-            "A field has a hidden part (***) that what is stored does not. Saving it would lose what was hidden.",
+            `A field has a hidden part (${mark}) that what is stored does not. Saving it would lose what was hidden.`,
           );
         }
       }

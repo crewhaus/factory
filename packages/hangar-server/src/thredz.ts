@@ -105,7 +105,9 @@ import { type DirIdentity, openForReadSync } from "@crewhaus/tool-safety/fs";
 import { currentCommand } from "./command-context";
 import { parseEnvText } from "./env-file";
 import type { M3Context, M3Handler } from "./m3";
-import { MASK_MARK, countMaskMarks, maskText } from "./mask";
+import { maskText, olderAnswer } from "./mask";
+import { addedMark } from "./masked-values";
+import { safeSpawnEnvScrubber } from "./runs";
 import { resolveInside } from "./safety";
 import { hasIndentedKey, keyValueParts, keyedScalar } from "./spec-lines";
 import { SPEC_FILE_MAX_BYTES, readSpecFile } from "./spec-read";
@@ -1631,29 +1633,33 @@ export const thredzWikiWrite: M3Handler = async (ctx) => {
       );
     }
     // `maskArticle` masks the title as well as the body, so both round-trip
-    // through a console editor and both are checked. A field carrying more
-    // mask marks than the stored one is that masked VIEW coming back:
-    // writing it replaces a real span with `***`, which the manager cannot
-    // un-mask. With no stored text to compare against the guard fails
-    // CLOSED — a mask mark it cannot account for is refused, not written.
+    // through a console editor and both are checked. A field carrying a mark
+    // the stored one does not is that masked VIEW coming back: writing it
+    // replaces a real span with the mark, which the manager cannot un-mask.
+    // With no stored text to compare against the guard fails CLOSED — a
+    // mark it cannot account for is refused, not written.
     const storedBody = typeof current["body"] === "string" ? current["body"] : null;
     const storedTitle = typeof current["title"] === "string" ? current["title"] : null;
-    const maskedField =
-      countMaskMarks(bodyText) > countMaskMarks(storedBody ?? "")
-        ? "body"
-        : explicitTitle !== null &&
-            countMaskMarks(explicitTitle) > countMaskMarks(storedTitle ?? "")
-          ? "title"
-          : null;
-    if (maskedField !== null) {
+    const scrub =
+      ctx.harnessDir === null ? undefined : safeSpawnEnvScrubber(ctx.harnessDir, ctx.env);
+    const shown =
+      storedBody === null || storedTitle === null
+        ? undefined
+        : [storedTitle, storedBody].map((text) => olderAnswer(maskText(text), scrub)).join("\n");
+    const bodyMark = addedMark(bodyText, storedBody ?? "", shown);
+    const mark =
+      bodyMark ??
+      (explicitTitle === null ? undefined : addedMark(explicitTitle, storedTitle ?? "", shown));
+    if (mark !== undefined) {
+      const maskedField = bodyMark !== undefined ? "body" : "title";
       const blind = maskedField === "body" ? storedBody === null : storedTitle === null;
       return envelope(
         ctx,
         {
           present: false,
           note: blind
-            ? `this ${maskedField} carries a masked credential-shaped span ("${MASK_MARK}") and the workspace returned no stored text to compare it against — saving it could persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`
-            : `this ${maskedField} carries a masked credential-shaped span ("${MASK_MARK}") that the stored article does not — saving it would persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`,
+            ? `this ${maskedField} carries a masked span ("${mark}") and the workspace returned no stored text to compare it against — saving it could persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`
+            : `this ${maskedField} carries a masked span ("${mark}") that the stored article does not — saving it would persist the mask over whatever it hid; edit "${slug}" in the Thredz workspace instead`,
           verb: null,
           ok: false,
           resolution: r,

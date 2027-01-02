@@ -1498,6 +1498,25 @@ describe("wiki writes", () => {
     expect(workspace.calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
+  test("a value hidden for its name is guarded like one hidden for its shape", async () => {
+    const redacted = ["[redac", "ted]"].join("");
+    const workspace = stub({
+      "GET /wiki/articles/runbook": {
+        status: 200,
+        body: { slug: "runbook", version: 3, title: "Runbook", body: '{"password": "plain one"}' },
+      },
+      "PATCH /wiki/articles/runbook": { status: 200, body: { version: 4 } },
+    });
+    const t = boot();
+    const id = await register(t, wiredHarness(workspace.base, { key: TEST_KEY }));
+    const wrote = await send(t, "PUT", `/api/h/${id}/thredz/wiki/runbook`, {
+      body: `{"password": "${redacted}"} and a word`,
+      expectedVersion: 3,
+    });
+    expect([wrote["maskedWrite"], wrote["maskedField"]]).toEqual([true, "body"]);
+    expect(workspace.calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
   test("the TITLE is guarded too — `maskArticle` masks it, so it round-trips as well", async () => {
     const workspace = stub({
       "GET /wiki/articles/rotate": {

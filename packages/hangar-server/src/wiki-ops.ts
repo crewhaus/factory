@@ -80,7 +80,8 @@ import { readTextCapped } from "./jsonl";
 import { headingText } from "./line-parts";
 import type { M3Context, M3Handler } from "./m3";
 import { requireBoolean, requireString } from "./m3";
-import { maskText } from "./mask";
+import { maskText, olderAnswer } from "./mask";
+import { addedMark } from "./masked-values";
 import {
   containedPath,
   describeFailure,
@@ -96,6 +97,7 @@ import {
   specBlock,
   specScalar,
 } from "./memory-ops";
+import { safeSpawnEnvScrubber } from "./runs";
 import {
   WIKI_STORE_PROBE,
   type WikiAuthority,
@@ -478,6 +480,26 @@ export const wikiWrite: M3Handler = async (ctx) => {
     typeof rawConfidence === "number" && rawConfidence >= 0 && rawConfidence <= 1
       ? rawConfidence
       : undefined;
+
+  // Where Home hides a part of the stored article, the editor was given a view of it: a mark
+  // the stored one does not hold stands for that part, and is never saved over it.
+  const held = [currentRaw?.title ?? "", currentRaw?.body ?? ""] as const;
+  const scrub = safeSpawnEnvScrubber(harnessDirOf(ctx), ctx.env);
+  const shown = held.map((text) => olderAnswer(maskText(text), scrub)).join("\n");
+  const mark =
+    shown === held.join("\n")
+      ? undefined
+      : (addedMark(body, held[1], shown) ?? addedMark(title, held[0], shown));
+  if (mark !== undefined) {
+    return {
+      ok: false,
+      code: "masked_text",
+      slug,
+      backend: "local",
+      current,
+      note: `this article has a hidden part (${mark}) that what is stored does not, so nothing was written: saving it would lose what was hidden`,
+    };
+  }
 
   const required = wikiSourcesRequired(harnessDirOf(ctx));
   const hasSources = /^##\s+Sources\s*$/m.test(body);

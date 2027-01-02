@@ -17,6 +17,9 @@ import { IDENTITIES_MAX } from "../thredz";
 import { _resetKnowledgePassesForTest, knowledgePass } from "./knowledge-index-sweep";
 import { PROBES_AT_ONCE, PROBE_MAX_BYTES } from "./knowledge-thredz";
 
+/** A mark as Home leaves it for a value under a credential's name. */
+const REDACTED = ["[redac", "ted]"].join("");
+
 type Schema = { safeParse(value: unknown): { success: boolean; error?: unknown } };
 type Answer = { status: number; body: Record<string, unknown>; headers: Headers };
 type Harness = { id: string; dir: string };
@@ -211,7 +214,12 @@ describe("an article kept in Thredz", () => {
   test("a masked view is refused, and so is an empty text", async () => {
     const from = fake.calls().length;
     const now = fake.article("hours", "desk")?.version as number;
-    for (const body of [{ body: "Open at ***." }, { body: "x", title: "***" }, { body: "  " }]) {
+    for (const body of [
+      { body: "Open at ***." },
+      { body: `Open at ${REDACTED}.` },
+      { body: "x", title: "***" },
+      { body: "  " },
+    ]) {
       const res = await send(item(h, A, "revise"), { ...body, expectVersion: now });
       expect(res.status).toBe(400);
     }
@@ -406,7 +414,7 @@ describe("a record", () => {
             id: RECORD,
             title: "Acme",
             status: "open",
-            customFields: { stage: "open", owner: "sam", hidden: "a *** b" },
+            customFields: { stage: "open", owner: "sam", hidden: "a *** b", api_key: "plain" },
           },
         ],
       },
@@ -424,7 +432,7 @@ describe("a record", () => {
     expect(fake.record(RECORD)).toMatchObject({
       title: "Acme",
       status: "done",
-      customFields: { stage: "won", owner: "sam", hidden: "a *** b" },
+      customFields: { stage: "won", owner: "sam", hidden: "a *** b", api_key: "plain" },
     });
     expect(res.body["stamp"]).toBe(stamp());
   });
@@ -439,6 +447,9 @@ describe("a record", () => {
     for (const fields of [
       { stage: "***" },
       { hidden: "*** ***" },
+      { stage: REDACTED },
+      // Hidden for its name alone: what Home shows of it, and a word.
+      { api_key: `${REDACTED} now` },
       { status: "deleted" },
       { hangarRestoreStatus: "x" },
       { title: null },

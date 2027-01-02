@@ -34,6 +34,29 @@ const MARK_RE = /\[redacted\]|\*\*\*|«[^«»\s]+»/;
 /** The first mark a text holds. */
 export const markIn = (text: string): string | undefined => MARK_RE.exec(text)?.[0];
 
+const EVERY_MARK_RE = new RegExp(MARK_RE, "g");
+
+/**
+ * The first mark `next` holds more often than `stored` does: such a text can be a view of what
+ * is stored, and is not saved over it. For a text with no settings to place a value in: an
+ * article's, a fact's, one field of a record. Undefined when each mark in it was there.
+ *
+ * `[redacted]` and `***` count wherever they stand. A word in guillemets is also how people
+ * quote, so with `shown`, what Home shows of the item, one counts when it stands there.
+ */
+export function addedMark(next: string, stored: string, shown?: string): string | undefined {
+  const there = new Map<string, number>();
+  for (const mark of stored.match(EVERY_MARK_RE) ?? []) {
+    there.set(mark, (there.get(mark) ?? 0) + 1);
+  }
+  for (const mark of next.match(EVERY_MARK_RE) ?? []) {
+    const left = there.get(mark) ?? 0;
+    if (left > 0) there.set(mark, left - 1);
+    else if (!mark.startsWith("«") || shown === undefined || shown.includes(mark)) return mark;
+  }
+  return undefined;
+}
+
 /**
  * A `«NAME»` token in any shape the harness scrubber can write it: a name between
  * guillemets in the alphabet of an env variable's name or a spec credential key

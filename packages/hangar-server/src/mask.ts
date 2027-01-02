@@ -59,13 +59,6 @@ export type TextScrubber = (text: string) => string;
  */
 export const MASK_MARK = "***";
 
-/** How many mask marks a document carries. Comparing the incoming count with
- *  the stored one is what separates "the operator wrote three asterisks" from
- *  "the masked view is being written back". */
-export function countMaskMarks(text: string): number {
-  return text.split(MASK_MARK).length - 1;
-}
-
 /**
  * Mask a JSON tree: values under credential-naming keys are replaced
  * wholesale; every other string, a key too, is scrubbed (when a scrubber is

@@ -287,6 +287,27 @@ describe("the editor round trip", () => {
     expect(String(read.body["body"])).toContain("***");
   });
 
+  test("what was served of a hidden part is never saved over it, and an author's own marks are", async () => {
+    const t = boot();
+    const dir = makeFixtureHarness(join(t.harnessesRoot, "kept"), { specName: "kept" });
+    const secret = `sk-${"z".repeat(24)}`;
+    const store = wikiStore(dir, "kept");
+    await store.write({ slug: "leak", title: "Leak", body: `key ${secret}` });
+    await store.write({ slug: "plain", title: "Plain", body: "one" });
+    const id = await register(t, dir);
+    const save = (slug: string, body: string) =>
+      t.api(`/api/h/${id}/memory/wiki/${slug}`, {
+        method: "PUT",
+        body: JSON.stringify({ body, expectedVersion: 1 }),
+      });
+    const read = await t.api(`/api/h/${id}/memory/wiki/leak`);
+    const refused = await save("leak", `${String(read.body["body"])} and a word`);
+    expect([refused.body["ok"], refused.body["code"]]).toEqual([false, "masked_text"]);
+    expect((await store.get("leak"))?.body).toBe(`key ${secret}`);
+    const kept = await save("plain", "one\n\n***\n\ntwo «Fram»");
+    expect(kept.body["ok"]).toBe(true);
+  });
+
   // The value has no credential shape, so only the env scrubber touches it. The
   // editor's gate is run on what the route served, so the scrubber's form and
   // the gate's pattern cannot drift apart.

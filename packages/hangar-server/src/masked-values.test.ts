@@ -20,6 +20,7 @@ import { UNBOUNDED_CHECKS, newlyMaskedSpan } from "./builders";
 import { type TextScrubber, maskSpecYaml, olderAnswer, versionedAnswer } from "./mask";
 import {
   type PlacedString,
+  addedMark,
   commentsOf,
   markIn,
   marksOverHidden,
@@ -49,6 +50,34 @@ function yamlOf(value: unknown, pad = ""): string {
   }
   return `${pad}${JSON.stringify(value)}\n`;
 }
+
+describe("a mark that was added to a text", () => {
+  const redacted = ["[redac", "ted]"].join("");
+
+  test("is any of the three, where the stored text holds it less often", () => {
+    for (const mark of ["***", redacted, "«BOT_TOKEN»"]) {
+      expect(addedMark(`a ${mark} b`, "a b")).toBe(mark);
+      expect(addedMark(`a ${mark} b ${mark}`, `a ${mark} b`)).toBe(mark);
+      expect(addedMark(`${mark} moved, and a word`, `a ${mark} b`)).toBeUndefined();
+      expect(addedMark("a b", `a ${mark} b`)).toBeUndefined();
+    }
+  });
+
+  test("one kind does not stand for another", () => {
+    expect(addedMark(`a ${redacted}`, "a ***")).toBe(redacted);
+  });
+
+  test("a word in guillemets is a quotation, unless Home shows that one of the item", () => {
+    const shown = "deploy to «ACME_HOST»";
+    expect(addedMark("le «Fram»", "le bateau", shown)).toBeUndefined();
+    expect(addedMark("deploy to «ACME_HOST» now", "deploy to acme.internal", shown)).toBe(
+      "«ACME_HOST»",
+    );
+    // The other two have one meaning wherever they stand.
+    expect(addedMark(`a ${redacted}`, "a", shown)).toBe(redacted);
+    expect(addedMark("a ***", "a", shown)).toBe("***");
+  });
+});
 
 /** Every string of `incoming` as the walk places it over `stored`. */
 function placed(stored: string, incoming: string): PlacedString[] {
