@@ -377,7 +377,8 @@ describe("opening the address", () => {
   });
 
   test("a connector token that is more than a token never becomes a command", async () => {
-    for (const bad of ["abc; rm -x", "abc def", "$(abc)", "abc\ndef"]) {
+    // No id the answer prints holds a u, an i or an o.
+    for (const bad of ["uio; rm -x", "uio def", "$(uio)", "uio\ndef"]) {
       const fetchImpl = (async (url: string, init?: RequestInit) =>
         url.endsWith("/token")
           ? Response.json({ success: true, errors: [], messages: [], result: bad })
@@ -387,7 +388,7 @@ describe("opening the address", () => {
       expect(terminal).toEqual([]);
       const said = out.lines.join("\n");
       expect(said).toContain("Cloudflare's answer is no token.");
-      expect(said).not.toContain("abc");
+      expect(said).not.toContain("uio");
     }
   });
 
