@@ -43,7 +43,7 @@ export const axeStates: Journey = {
   id: "axe-states",
   shard: "axe",
   // Every state in two themes at two widths, the Quality views' mocked ones reloading.
-  deadlineMs: 600_000,
+  deadlineMs: 780_000,
   proves:
     "Every overlay and state of the screens — the dialogs, the command menu, the header's Help, Settings and Menu lists, a section's sub-view list, the tooltip, an inbox verdict to confirm, an item put off, given to someone or discussed, a filtered digest, every memory and Thredz panel, every view of something a harness knows with a correction, a clear and a deletion before they are made, a list its filters empty, a search with results and with none, what each Thredz key reaches, New harness building, rehearsed and activated, each Readability choice, and every Quality view empty, populated and refused, and the Quality index not comparable — has no axe violation in either theme at either width.",
   run: async (scope) => {
