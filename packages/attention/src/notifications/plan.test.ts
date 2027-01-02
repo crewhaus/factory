@@ -24,6 +24,7 @@ import {
   itemsOf,
   parkRequest,
   person,
+  readWhole,
   record,
   ruleOn,
 } from "../__test__/notify";
@@ -628,6 +629,12 @@ describe("what a notice names a run and a harness by", () => {
   const exits = (...ids: string[]): HarnessSignal =>
     signal({ recentExits: ids.map((runId) => ({ runId, exitCode: 30, endedAt: null })) });
 
+  /** A harness whose records were read and hold none of these runs. */
+  const alone = (signals: readonly HarnessSignal[]) => {
+    const input = inputOf([], NOW, [owner], { home: exitRule, signals });
+    return planNotices({ ...input, harnesses: harnessesOf(1), attention: readWhole(1) });
+  };
+
   test("a run id of each bounded form is the notice's ref", () => {
     const ids = [
       mintRunId({ now: NOW }),
@@ -638,7 +645,7 @@ describe("what a notice names a run and a harness by", () => {
       "wf_01234567-89ab-4cde-8f01-23456789abcd",
       "grun_0123456789abcdef",
     ];
-    const p = plan([], NOW, [owner], { home: exitRule, signals: [exits(...ids)] });
+    const p = alone([exits(...ids)]);
     expect(p.notices.map((n) => n.ref)).toEqual(ids);
   });
 
@@ -648,7 +655,7 @@ describe("what a notice names a run and a harness by", () => {
       ["the first run", "the second run"],
       [long, `${long}z`],
     ] as const) {
-      const p = plan([], NOW, [owner], { home: exitRule, signals: [exits(one, two)] });
+      const p = alone([exits(one, two)]);
       expect(p.notices.map((n) => n.ref)).toEqual([H[0], H[0]]);
       expect(new Set(p.notices.map((n) => n.notice)).size).toBe(2);
       for (const n of p.notices) expect(n.key).toMatch(/^exit-30:hrn_[0-9a-f]{16}:[0-9a-f]{16}$/);
@@ -1117,6 +1124,21 @@ describe("failed runs that share a cause", () => {
       ...inputOf([dir], NOW, [owner], { home: ruled(["exit-30"]), remembered }),
     });
     expect(whole.notices.map((n) => n.kind)).toEqual(["exit-30"]);
+  });
+
+  test("a harness that only its signal names was not read: no run of it goes by itself", () => {
+    const ended = (i: number) => ({
+      runId: execution(),
+      exitCode: 30,
+      endedAt: iso(NOW - (i + 5) * MIN),
+    });
+    const signals = signalsOf([[0, 1, 2].map(ended)]);
+    const input = inputOf([], NOW, [owner], { home: ruled(["exit-30"]), signals });
+    const unlisted = planNotices(input);
+    expect([unlisted.notices, unlisted.unread]).toEqual([[], [H[0]]]);
+    // The same row of a harness that was read.
+    const read = planNotices({ ...input, attention: readWhole(1) });
+    expect([rows(read, PRN.owner).length, read.unread]).toEqual([3, []]);
   });
 
   test("a time in an exit that is none is no time, whatever stands there", () => {

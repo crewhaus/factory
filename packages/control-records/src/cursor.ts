@@ -83,6 +83,8 @@ export type ResumeAnswer = {
    * every line there was when its files were opened is among `items`.
    */
   readonly stopped: boolean;
+  /** The sources that `stopped` is about. */
+  readonly stoppedIn: readonly CursorSource[];
 };
 
 /**
@@ -359,8 +361,8 @@ export function resume(
   const items: ResumeItem[] = [];
   const next: Partial<Record<CursorSource, readonly CursorPosition[]>> = {};
   const torn: TornEnd[] = [];
+  const stoppedIn: CursorSource[] = [];
   let waiting = false;
-  let stopped = false;
   for (const name of Object.keys(sources) as CursorSource[]) {
     const source = sources[name];
     if (source === undefined) continue;
@@ -369,14 +371,14 @@ export function resume(
     for (const each of answer.torn) torn.push(each);
     next[name] = answer.next;
     waiting ||= answer.waiting;
-    stopped ||= answer.stopped;
+    if (answer.stopped) stoppedIn.push(name);
   }
   for (const name of Object.keys(given ?? {})) {
     if (sources[name as CursorSource] === undefined) {
       items.push({ kind: "reset", source: name as CursorSource, reason: "diverged" });
     }
   }
-  return { items, next, waiting, torn, stopped };
+  return { items, next, waiting, torn, stopped: stoppedIn.length > 0, stoppedIn };
 }
 
 /**
@@ -441,15 +443,13 @@ export function positionsAtEnd(sources: ResumeSources, vector: CursorSources): b
 
 /**
  * The sources whose read a resume ended before their end: at a cap, or at a file or folder
- * that could not be opened. Every other source was read whole.
+ * that could not be opened. Every other source was read whole, one that ends in a line with no
+ * newline too. A cap that was reached with the last line cut nothing off.
  *
  * First consumer: the read models, whose readers may need one source only.
  */
 export function sourcesBehind(sources: ResumeSources, answer: ResumeAnswer): CursorSource[] {
-  if (!answer.stopped) return [];
-  return (Object.keys(sources) as CursorSource[]).filter(
-    (name) => !positionsAtEnd({ [name]: sources[name] }, answer.next),
-  );
+  return answer.stoppedIn.filter((name) => !positionsAtEnd({ [name]: sources[name] }, answer.next));
 }
 
 /**

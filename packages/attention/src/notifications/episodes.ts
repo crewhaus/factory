@@ -16,8 +16,11 @@
  *   rise is measured from. Of a cause: `{id: <episode>, rise, harnesses}`, where a harness that
  *   starts to fail for it takes the next rise, and one that recovers keeps its own until it
  *   fails again. One whose open failures are all newer than those that were told has recovered
- *   in between, whether a tick saw it or not. The newest `n` holds and the older ones are
- *   removed.
+ *   in between, whether a tick saw it or not, and one a person set aside that failed since has
+ *   happened again. A failure stamped ahead of the clock is kept as told at the time it was
+ *   told (`at`), beside its own stamp (`ahead`), so it hides nothing that fails before the
+ *   clock gets there and is not told once more then. The newest `n` holds and the older ones
+ *   are removed.
  * - `told/<harness>-<n>`, what a harness's failures were told as: `{id: <harness>, told}`, for
  *   each kind of cause the time of the newest failure a notice stood for and that notice's
  *   key. A cause gets another id when a person repairs what it names, with the same failures
@@ -128,10 +131,10 @@ function harnessesIn(raw: unknown): ReadonlyMap<string, HarnessTold> | undefined
   const out = new Map<string, HarnessTold>();
   for (const [harness, told] of Object.entries(raw)) {
     if (!HARNESS_ID_RE.test(harness) || !isObject(told)) return undefined;
-    const { open, rise, key, at } = told;
+    const { open, rise, key, at, ahead } = told;
     if (typeof open !== "boolean" || !isCount(rise) || typeof key !== "string") return undefined;
     if (!isCount(at)) return undefined;
-    out.set(harness, { open, rise, key, at });
+    out.set(harness, { open, rise, key, at, ...(isCount(ahead) ? { ahead } : {}) });
   }
   return out;
 }
@@ -141,46 +144,56 @@ function harnessesIn(raw: unknown): ReadonlyMap<string, HarnessTold> | undefined
  * to fail takes the next rise, all that start in one tick the same, unless its failures were
  * told before (`before`): it then keeps the key they were told under, until it fails again.
  * It starts again once none of the failures that were told is open any more, also when it was
- * never seen to recover: Home was closed, or could not read it. One that recovered stays as it
- * was told. One of `unread` keeps what is known of it. Pure.
+ * never seen to recover: Home was closed, or could not read it. So it does when a person set
+ * the cause aside after what was told, and it failed since. While all its failures are stamped
+ * ahead of the clock, none of them starts it again. One that recovered stays as it was told.
+ * One of `unread` keeps what is known of it. What was told at a time the clock has not reached,
+ * because it was set back since, was told by now, of a failure stamped ahead. Pure.
  */
 function joined(
   episode: Pick<Episode, "id" | "rise" | "harnesses">,
   cause: OpenCause,
   before: (harness: string) => Told | undefined,
   unread: ReadonlySet<string>,
+  now: number,
 ): Required<Pick<Episode, "rise" | "harnesses">> & { readonly changed: boolean } {
   const known = episode.harnesses ?? new Map<string, HarnessTold>();
-  const failing = new Set(cause.harnesses.map(({ harness }) => harness));
+  const failing = new Map(cause.harnesses.map((runs) => [runs.harness, runs]));
   const next = new Map<string, HarnessTold>();
   let changed = false;
   for (const [harness, told] of known) {
     const open = told.open && (failing.has(harness) || unread.has(harness));
-    if (open !== told.open) changed = true;
-    next.set(harness, { ...told, open });
+    const back = told.at > now;
+    if (open !== told.open || back) changed = true;
+    const times = { at: now, ahead: failing.get(harness)?.ahead ?? told.at };
+    next.set(harness, { ...told, open, ...(back ? times : {}) });
   }
   let rise = episode.rise;
-  const starting = new Map<string, number>();
-  for (const { harness, latest, since } of cause.harnesses) {
+  const starting = new Map<string, Pick<HarnessTold, "at" | "ahead">>();
+  for (const { harness, latest, since, newest, ahead, setAside } of cause.harnesses) {
     const was = next.get(harness);
     const told = before(harness);
-    const fresh = told === undefined || latest > told.at;
+    const fresh = told === undefined || (newest ?? latest) > told.at;
+    let again = false;
     if (was?.open === true) {
       const own = was.key.startsWith(`${cause.key}|${episode.id}|`);
-      const same = own ? since <= Math.max(was.at, told?.at ?? was.at) : !fresh;
-      if (same) continue;
+      const same = own
+        ? since <= Math.max(was.at, told?.at ?? was.at) || since === was.ahead
+        : !fresh;
+      again = setAside !== undefined && setAside > was.at;
+      if (newest === undefined || (same && !again)) continue;
     }
     changed = true;
-    if (fresh) {
-      starting.set(harness, latest);
+    if (fresh || again) {
+      starting.set(harness, { at: newest ?? now, ...(ahead !== undefined ? { ahead } : {}) });
       continue;
     }
     next.set(harness, { open: true, rise: told.rise, key: told.key, at: told.at });
     rise = Math.max(rise, told.rise);
   }
   if (starting.size > 0) rise += 1;
-  for (const [harness, at] of starting) {
-    next.set(harness, { open: true, rise, key: `${cause.key}|${episode.id}|${rise}`, at });
+  for (const [harness, times] of starting) {
+    next.set(harness, { open: true, rise, key: `${cause.key}|${episode.id}|${rise}`, ...times });
   }
   return { rise, harnesses: next, changed };
 }
@@ -339,13 +352,14 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     count: number | undefined,
     cause: OpenCause | undefined,
     unread: ReadonlySet<string>,
+    now: number,
   ): Episode | string => {
     const claim = stateClaimOf(key);
     const id = randomBytes(8).toString("hex");
     const { changed: _new, ...first } =
       cause === undefined
         ? { rise: 1, changed: true, ...(count !== undefined ? { count } : {}) }
-        : joined({ id, rise: 0 }, cause, (h) => toldOf(h, cause), unread);
+        : joined({ id, rise: 0 }, cause, (h) => toldOf(h, cause), unread, now);
     const record =
       cause === undefined ? { ...(count !== undefined ? { count } : {}) } : contentOf(first);
     const published = publishClaim(ledger, claim, { id, key, ...record });
@@ -372,6 +386,33 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     return winner === undefined ? unreadable(claim) : { ...episode, ...winner, level };
   };
 
+  /** Write down what a harness's failures were told as, the newest first. */
+  const toldNow = (harness: string, all: ReadonlyMap<string, Told>): string | undefined => {
+    const kept = new Map([...all].sort(([, a], [, b]) => b.at - a.at).slice(0, TOLD_KEPT));
+    const n = (told.get(harness)?.n ?? 0) + 1;
+    const claim = toldClaimOf(harness, n);
+    const record = { id: harness, told: Object.fromEntries(kept) };
+    const published = publishClaim(ledger, claim, record);
+    if (!published.ok && published.code !== "exists") return published.reason;
+    toldClaims.push({ claim, harness, n });
+    told.set(harness, { n, told: published.ok ? kept : toldIn(claim) });
+    return undefined;
+  };
+
+  /** What was told at a time the clock was set back from was told by `now`: see {@link joined}. */
+  const setBack = (now: number): string | undefined => {
+    let problem: string | undefined;
+    for (const [harness, { told: all }] of [...told]) {
+      if (![...all.values()].some(({ at }) => at > now)) continue;
+      const moved = [...all].map(
+        ([scope, one]) => [scope, { ...one, at: Math.min(one.at, now) }] as const,
+      );
+      const failed = toldNow(harness, new Map(moved));
+      problem ??= failed;
+    }
+    return problem;
+  };
+
   /** Keep what each harness's failures were told as, once what is told of them moved. */
   const keepTold = (causes: readonly OpenCause[]): string | undefined => {
     const moves = new Map<string, Map<string, Told>>();
@@ -390,17 +431,8 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
     }
     let problem: string | undefined;
     for (const [harness, move] of moves) {
-      const kept = new Map([...move].sort(([, a], [, b]) => b.at - a.at).slice(0, TOLD_KEPT));
-      const n = (told.get(harness)?.n ?? 0) + 1;
-      const claim = toldClaimOf(harness, n);
-      const record = { id: harness, told: Object.fromEntries(kept) };
-      const published = publishClaim(ledger, claim, record);
-      if (!published.ok && published.code !== "exists") {
-        problem ??= published.reason;
-        continue;
-      }
-      toldClaims.push({ claim, harness, n });
-      told.set(harness, { n, told: published.ok ? kept : toldIn(claim) });
+      const failed = toldNow(harness, move);
+      problem ??= failed;
     }
     return problem;
   };
@@ -425,11 +457,11 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
 
     advance: async (plan, carried) => {
       await mend();
-      const counts = new Map(plan.conditions.map(({ key, count }) => [key, count]));
+      const conditions = new Map(plan.conditions.map((condition) => [condition.key, condition]));
       const causes = new Map(plan.causes.map((cause) => [cause.key, cause]));
       const unread = new Set(plan.unread);
       let changed = false;
-      let problem: string | undefined;
+      let problem = setBack(plan.now);
       const starting = new Set<string>();
       for (const planned of plan.notices) {
         const { stateKey } = planned;
@@ -437,7 +469,7 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
         if (carried(planned)) starting.add(stateKey);
       }
       for (const key of starting) {
-        const begun = begin(key, counts.get(key), causes.get(key), unread);
+        const begun = begin(key, conditions.get(key)?.count, causes.get(key), unread, plan.now);
         if (typeof begun === "string") {
           problem ??= begun;
           continue;
@@ -445,9 +477,11 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
         open.set(key, begun);
         changed = true;
       }
-      for (const [key, count] of counts) {
+      for (const [key, { count, partial }] of conditions) {
         const episode = open.get(key);
         if (episode === undefined || count === undefined || episode.count === count) continue;
+        // What was not read whole is no fall: the rest of it is as it was.
+        if (partial === true && episode.count !== undefined && count < episode.count) continue;
         const rises = episode.count !== undefined && count > episode.count;
         const now = moved(episode, (level) => ({ count, rise: rises ? level : episode.rise }));
         if (typeof now === "string") {
@@ -460,7 +494,8 @@ export function openMemory(ledger: Ledger, warn: (message: string) => void): Mem
       for (const cause of causes.values()) {
         const episode = open.get(cause.key);
         if (episode === undefined) continue;
-        const { changed: moves, ...next } = joined(episode, cause, (h) => toldOf(h, cause), unread);
+        const before = (h: string) => toldOf(h, cause);
+        const { changed: moves, ...next } = joined(episode, cause, before, unread, plan.now);
         if (!moves) continue;
         const now = moved(episode, () => next);
         if (typeof now === "string") {
