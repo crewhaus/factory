@@ -63,6 +63,20 @@ describe("suggestScanRoots", () => {
     for (const s of suggestions) expect(s.why.length).toBeGreaterThan(0);
   });
 
+  test("the root of the file system is no folder to scan, though Home was started or pointed there", () => {
+    const home = resolve(sep, "home", "op");
+    const root = resolve(sep);
+    for (const named of [root, `${root}.`, `${root}srv${sep}..`]) {
+      const suggestions = suggestScanRoots(
+        { CREWHAUS_HARNESS_ROOT: named },
+        home,
+        root,
+        () => true,
+      );
+      expect([named, suggestions.map((s) => s.dir)]).toEqual([named, [resolve(home, "harnesses")]]);
+    }
+  });
+
   test("a configured demos checkout and harness root are offered too, de-duplicated", () => {
     const suggestions = suggestScanRoots(
       {

@@ -4,10 +4,10 @@
  * answers `{present, note, verb}` and writes nothing.
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { openBudgetLedger } from "@crewhaus/control-records/budget";
+import { budgetPaths, openBudgetLedger, periodOf } from "@crewhaus/control-records/budget";
 import {
   BUDGET_SIGNAL_TTL_MS,
   budgetPeriodOf,
@@ -53,6 +53,26 @@ describe("the harness signal", () => {
     expect(declaredBudgetPeriod(NO_PERIOD_SPEC)).toBeUndefined();
   });
 
+  test("a period that cannot be used, and a ledger not read whole, are not little spent", async () => {
+    const dir = harness();
+    const text = "budget:\n  period: {every: fortnight, usd: 10}\n";
+    expect(() => budgetUsedRatio(dir, text, NOW)).toThrow("cannot be read");
+    const def = declaredBudgetPeriod(PERIOD_SPEC) as NonNullable<
+      ReturnType<typeof declaredBudgetPeriod>
+    >;
+    const period = join(dir, budgetPaths(dir).budgetDir, periodOf(def, NOW).periodId);
+    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW)).toEqual({ ratio: 0, whole: true });
+    const ledger = openBudgetLedger(dir, def, { now: () => NOW });
+    await ledger.reserve({ id: "rsv_a", usdMicros: 6_000_000 });
+    await ledger.settle({ id: "rsv_a", usdMicros: 6_000_000 });
+    await ledger.reserve({ id: "rsv_b", usdMicros: 3_000_000 });
+    const at = (n: number) => budgetUsedRatio(dir, PERIOD_SPEC, NOW + n * BUDGET_SIGNAL_TTL_MS);
+    expect(at(1)).toEqual({ ratio: 0.9, whole: true });
+    // What was spent is; what was kept back may have been let go in the part that is missing.
+    mkdirSync(join(period, "000002.jsonl"));
+    expect(at(2)).toEqual({ ratio: 0.6, whole: false });
+  });
+
   test("(spent + reserved) / (cap + extensions) with a period, from a fold reused within its window", async () => {
     const dir = harness();
     const def = declaredBudgetPeriod(PERIOD_SPEC);
@@ -62,9 +82,9 @@ describe("the harness signal", () => {
     await ledger.settle({ id: "rsv_a", usdMicros: 1_000_000 });
     await ledger.reserve({ id: "rsv_b", usdMicros: 3_000_000 });
     const before = budgetSignalFolds();
-    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW)).toBeCloseTo(0.4);
+    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW)).toEqual({ ratio: 0.4, whole: true });
     // A second poll inside the window reads the cache; one past it folds again.
-    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW + 1)).toBeCloseTo(0.4);
+    expect(budgetUsedRatio(dir, PERIOD_SPEC, NOW + 1)).toEqual({ ratio: 0.4, whole: true });
     expect(budgetSignalFolds()).toBe(before + 1);
     budgetUsedRatio(dir, PERIOD_SPEC, NOW + BUDGET_SIGNAL_TTL_MS);
     expect(budgetSignalFolds()).toBe(before + 2);

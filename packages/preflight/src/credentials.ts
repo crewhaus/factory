@@ -66,16 +66,26 @@ export function anthropicAuthMode(env: PreflightEnv): "oauth" | "api-key" | "non
  * profile whose own model is a compile-time sentinel).
  */
 export function extractSpecModel(yamlText: string): string | undefined {
+  return readSpecModel(yamlText).model;
+}
+
+/**
+ * {@link extractSpecModel}, and whether the text is a spec at all. One that names no model is;
+ * one that does not parse says nothing about the model its harness uses.
+ */
+export function readSpecModel(yamlText: string): {
+  readonly parsed: boolean;
+  readonly model?: string;
+} {
+  let spec: { agent?: { model?: unknown }; models?: Record<string, { model?: unknown }> };
   try {
-    const spec = parseSpec(yamlText) as unknown as {
-      agent?: { model?: unknown };
-      models?: Record<string, { model?: unknown }>;
-    };
-    const m = resolveProfileRef(spec.agent?.model, spec.models);
-    return typeof m === "string" && m.length > 0 && !isModelSentinel(m) ? m : undefined;
+    spec = parseSpec(yamlText) as unknown as typeof spec;
   } catch {
-    return undefined;
+    return { parsed: false };
   }
+  const m = resolveProfileRef(spec.agent?.model, spec.models);
+  const names = typeof m === "string" && m.length > 0 && !isModelSentinel(m);
+  return { parsed: true, ...(names ? { model: m } : {}) };
 }
 
 /** The compile-time sentinels a slot may carry instead of a grammar string. */

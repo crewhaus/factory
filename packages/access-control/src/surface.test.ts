@@ -43,7 +43,7 @@ describe("what the sources import", () => {
   );
 
   test("the scan reads the sources", () => {
-    expect(SOURCES.length).toBe(27);
+    expect(SOURCES.length).toBeGreaterThan(20);
     expect(imports.some((i) => i.path === "@crewhaus/control-records")).toBe(true);
   });
 

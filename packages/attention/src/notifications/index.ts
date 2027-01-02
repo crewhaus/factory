@@ -21,6 +21,7 @@ export {
   OS_NOTIFICATION_TITLE,
   RUNS_UNREADABLE,
   type QuietHours,
+  SPEC_KINDS,
   STATE_KEYED_KINDS,
   WEBHOOK_TIMEOUT_MS,
   type WebhookFields,
