@@ -845,6 +845,78 @@ describe("operator authorship, status-only archive and guarded signals", () => {
     expect(parseArticle(good).author).toEqual({ kind: "operator", via: "hangar", cmd: "cmd_1" });
   });
 
+  describe("an article that says a conversation wrote it, and not which", () => {
+    const LOST = [
+      "createdBy:\n  sessionId: 7",
+      "createdBy:\n  agentIdentity: role=writer",
+      "createdBy:",
+      "createdBy: someone",
+      "createdBy: []",
+      "createdBy: {}",
+    ];
+    const named = { sessionId: "sess_0123456789abcdef" };
+    /** A store with one article, with this in place of its writer. */
+    async function lost(writer: string) {
+      const store = makeStore();
+      rmSync(store.path(), { recursive: true, force: true });
+      await store.write({ slug: "g", title: "G", body: "v1", createdBy: named });
+      const file = join(store.path(), "articles", "g.md");
+      const text = readFileSync(file, "utf-8");
+      writeFileSync(file, text.replace("createdBy:\n  sessionId: sess_0123456789abcdef", writer));
+      expect(readFileSync(file, "utf-8")).not.toBe(text);
+      return { store, file };
+    }
+
+    test("keeps saying so when it is frozen as an older version, and when its marks are set", async () => {
+      for (const writer of LOST) {
+        const { store, file } = await lost(writer);
+        const before = await store.get("g");
+        expect([writer, before?.writerLost, before?.createdBy]).toEqual([writer, true, undefined]);
+        await store.setSignals("g", { verified: true });
+        await store.setStatus("g", "archived");
+        expect(parseArticle(readFileSync(file, "utf-8")).writerLost).toBe(true);
+        await store.write({
+          slug: "g",
+          title: "G",
+          body: "a person's",
+          author: person,
+          expectedVersion: 1,
+        });
+        expect([writer, (await store.getVersion("g", 1))?.writerLost]).toEqual([writer, true]);
+        // A person's version is their own.
+        expect(await store.get("g")).not.toHaveProperty("writerLost");
+      }
+    });
+
+    test("goes on to the next version as a writer does, unless that one names its own", async () => {
+      const { store } = await lost("createdBy: {}");
+      await store.write({ slug: "g", title: "G", body: "v2", expectedVersion: 1 });
+      expect((await store.get("g"))?.writerLost).toBe(true);
+      await store.write({
+        slug: "g",
+        title: "G",
+        body: "v3",
+        createdBy: named,
+        expectedVersion: 2,
+      });
+      expect(await store.get("g")).toMatchObject({ version: 3, createdBy: named });
+      expect(await store.get("g")).not.toHaveProperty("writerLost");
+      expect((await store.getVersion("g", 2))?.writerLost).toBe(true);
+    });
+
+    test("no other article does, and it is written as it was read", async () => {
+      const store = makeStore();
+      await store.write({ slug: "g", title: "G", body: "one", createdBy: named });
+      await store.write({ slug: "h", title: "H", body: "two" });
+      await store.write({ slug: "i", title: "I", body: "three", author: person });
+      for (const slug of ["g", "h", "i"]) {
+        const raw = readFileSync(join(store.path(), "articles", `${slug}.md`), "utf-8");
+        expect(parseArticle(raw)).not.toHaveProperty("writerLost");
+        expect(serializeArticle(parseArticle(raw))).toBe(raw);
+      }
+    });
+  });
+
   test("a 0.8.0 reader reads an operator-written article whole, without author", async () => {
     const store = makeStore();
     await store.write({ slug: "f", title: "F", body: "person text", author: person, tags: ["k"] });

@@ -1,8 +1,17 @@
 /** Whether what a run in progress holds may come from a person's records, by what is on record. */
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { mintId, mintRunId } from "@crewhaus/control-contract";
+import { _setIoTapForTest } from "./io";
 import { append } from "./ledger";
 import { controlPaths, runsLedger } from "./paths";
 import { appendTouchedRow } from "./people";
@@ -227,6 +236,208 @@ describe("a sub-agent's conversation, carried on as one of its own", () => {
     expect(asks({ run: child, parent: talk })).toBe(false);
     appendFileSync(join(h.sessionRoot, `${inner}.jsonl`), '{"kind":"run_stamp","payload":{"ru\n');
     expect(h.asks([now], [inner])).toBe(true);
+  });
+});
+
+describe("a conversation whose own log does not say how it began", () => {
+  type Line = { readonly kind: string; readonly payload: Readonly<Record<string, unknown>> };
+  const message: Line = { kind: "user_message", payload: { content: "go on" } };
+  const stamp = (run: string, parent?: string): Line => ({
+    kind: "run_stamp",
+    payload: { run, ...(parent !== undefined ? { parent } : {}) },
+  });
+  const start = (session: string, run?: string): Line => ({
+    kind: "sub_agent_start",
+    payload: { childSessionId: session, ...(run !== undefined ? { childRunId: run } : {}) },
+  });
+  const write = (h: ReturnType<typeof harness>, session: string, ...lines: Line[]): void => {
+    const ts = new Date(START).toISOString();
+    writeFileSync(
+      join(h.sessionRoot, `${session}.jsonl`),
+      lines.map((line) => `${JSON.stringify({ ts, ...line })}\n`).join(""),
+    );
+  };
+
+  for (const stamped of [true, false]) {
+    for (const above of [true, false]) {
+      const name = `${above ? "a message above its first stamp" : "no stamp at all"}, its starter's log ${stamped ? "with" : "without"} stamps`;
+      test(`goes by what started it, at any depth: ${name}`, () => {
+        for (const marked of [false, true]) {
+          for (const depth of [1, 2]) {
+            const h = harness();
+            // Another conversation's mark says nothing of it.
+            h.run({ ...MARK, session: h.session() });
+            const [outer, middle, inner] = [h.session(), h.session(), h.session()];
+            const top = h.run({ session: outer, ...(marked ? MARK : {}) });
+            const between = h.sub();
+            const child = h.sub();
+            const of = (run: string): Line[] => (stamped ? [stamp(run)] : []);
+            if (depth === 1) write(h, outer, ...of(top), message, start(inner, child));
+            else {
+              write(h, outer, ...of(top), message, start(middle, between));
+              write(h, middle, message, ...of(between), start(inner, child));
+            }
+            const now = h.run({ session: inner });
+            write(h, inner, message, ...(above ? [stamp(now)] : []));
+            expect([marked, depth, h.asks([now], [inner])]).toEqual([marked, depth, marked]);
+            // Any log may hold another start of it, so all of them have to be read.
+            const other = h.log(h.session());
+            appendFileSync(join(h.sessionRoot, `${other}.jsonl`), '{"kind":"run_stamp","payl\n');
+            expect([marked, depth, h.asks([now], [inner])]).toEqual([marked, depth, true]);
+          }
+        }
+      });
+    }
+  }
+
+  test("goes by what its starter's conversation held by then, and not by what came after", () => {
+    for (const [before, after] of [
+      [MARK, {}],
+      [{}, MARK],
+    ]) {
+      const h = harness();
+      const [outer, inner] = [h.session(), h.session()];
+      h.run({ session: outer, ...before });
+      const child = h.sub();
+      h.run({ session: outer, ...after });
+      write(h, outer, message, start(inner, child));
+      write(h, inner, message);
+      expect(h.asks([h.run({ session: inner })], [inner])).toBe(before === MARK);
+    }
+  });
+
+  test("a start that names no run of its own is asked of its conversation, whenever that was", () => {
+    for (const marked of [false, true]) {
+      for (const stamped of [false, true]) {
+        const h = harness();
+        h.run({ ...MARK, session: h.session() });
+        const [outer, inner] = [h.session(), h.session()];
+        const top = h.run({ session: outer });
+        write(h, outer, ...(stamped ? [stamp(top)] : []), message, start(inner));
+        write(h, inner, message);
+        const now = h.run({ session: inner });
+        h.run({ session: outer, ...(marked ? MARK : {}) });
+        expect([marked, stamped, h.asks([now], [inner])]).toEqual([marked, stamped, marked]);
+      }
+    }
+  });
+
+  test("is marked when no run is known of the conversation that started it, or two started each other", () => {
+    const h = harness();
+    const [outer, inner, now] = [h.session(), h.session(), h.run()];
+    write(h, inner, message);
+    expect(h.asks([now], [inner])).toBe(false);
+    for (const child of [h.sub(), undefined]) {
+      write(h, outer, message, start(inner, child));
+      expect([child, h.asks([now], [inner])]).toEqual([child, true]);
+    }
+    write(h, inner, message, start(outer));
+    expect(h.asks([now], [inner])).toBe(true);
+  });
+
+  test("a sub-agent of a later run of it goes by it too: one whose first stamp is cut short can't be told", () => {
+    const h = harness();
+    const [outer, middle, inner] = [h.session(), h.session(), h.session()];
+    const top = h.run({ ...MARK, session: outer });
+    const first = h.sub();
+    const later = h.run({ session: middle });
+    const child = h.sub();
+    const now = h.run({ session: inner });
+    write(h, outer, stamp(top), start(middle, first));
+    write(h, middle, stamp(later), start(inner, child));
+    const rest = readFileSync(join(h.sessionRoot, `${middle}.jsonl`), "utf8");
+    writeFileSync(
+      join(h.sessionRoot, `${middle}.jsonl`),
+      `{"kind":"run_stamp","payload":{"run":"${first}\n${rest}`,
+    );
+    write(h, inner, stamp(child, later), stamp(now));
+    expect(h.asks([now], [inner])).toBe(true);
+  });
+
+  test("goes by the conversation the line that started it is in, whatever run that line stands under", () => {
+    for (const marked of [false, true]) {
+      // With a stamp of its own that names its starter, and by the line alone.
+      for (const stamped of [false, true]) {
+        const h = harness();
+        h.run({ ...MARK, session: h.session() });
+        const [outer, middle, inner] = [h.session(), h.session(), h.session()];
+        const top = h.run({ session: outer });
+        const between = h.sub();
+        // A run that left no stamp carried the sub-agent's conversation on, and started another.
+        h.run({ session: middle, ...(marked ? MARK : {}) });
+        const child = h.sub();
+        const now = h.run({ session: inner });
+        write(h, outer, stamp(top), message, start(middle, between));
+        write(h, middle, stamp(between, top), message, start(inner, child));
+        write(h, inner, ...(stamped ? [stamp(child, between)] : []), message);
+        expect([marked, stamped, h.asks([now], [inner])]).toEqual([marked, stamped, marked]);
+      }
+    }
+  });
+
+  test("also when the rows of the run that line stands under name another conversation", () => {
+    for (const marked of [false, true]) {
+      const h = harness();
+      h.run({ ...MARK, session: h.session() });
+      const [outer, other, inner] = [h.session(), h.session(), h.session()];
+      const by = h.run({ session: other });
+      // It left no stamp in the conversation the line is in.
+      h.run({ session: outer, ...(marked ? MARK : {}) });
+      const child = h.sub();
+      const now = h.run({ session: inner });
+      write(h, outer, stamp(by), message, start(inner, child));
+      write(h, inner, message);
+      expect([marked, h.asks([now], [inner])]).toEqual([marked, marked]);
+    }
+  });
+
+  test("is marked when a later stamp of its own log can't be read, however it began", () => {
+    const h = harness();
+    h.run({ ...MARK, session: h.session() });
+    const [session, now] = [h.session(), h.run()];
+    write(h, session, stamp(now), message);
+    expect(h.asks([now], [session])).toBe(false);
+    appendFileSync(join(h.sessionRoot, `${session}.jsonl`), '{"kind":"run_stamp","payl\n');
+    expect(h.asks([now], [session])).toBe(true);
+  });
+
+  /** The logs a question opened, by conversation. */
+  const opened = (ask: () => void): string[] => {
+    const logs = new Set<string>();
+    _setIoTapForTest({
+      open: (given) => {
+        const id = /(sess_[0-9a-f]{16})\.jsonl$/.exec(given)?.[1];
+        if (id !== undefined) logs.add(id);
+      },
+    });
+    try {
+      ask();
+    } finally {
+      _setIoTapForTest(undefined);
+    }
+    return [...logs];
+  };
+
+  test("no other log is opened for one that begins with a stamp, or whose run says that nothing started it", () => {
+    const h = harness();
+    h.run({ ...MARK, session: h.session() });
+    const [session, other, now] = [h.session(), h.session(), h.run()];
+    write(h, other, message);
+    for (const [lines, answer] of [
+      [[stamp(now)], false],
+      [[stamp(now, "fedrun_abc1")], false],
+      // A run without a row is marked, whatever its stamp says.
+      [[stamp(mintRunId()), stamp(now)], true],
+    ] as const) {
+      write(h, session, ...lines, message);
+      let said: boolean | undefined;
+      const logs = opened(() => {
+        said = h.asks([now], [session]);
+      });
+      expect([said, logs]).toEqual([answer, [session]]);
+    }
+    write(h, session, message, stamp(now));
+    expect(opened(() => h.asks([now], [session]))).toContain(other);
   });
 });
 

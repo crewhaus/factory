@@ -1349,6 +1349,40 @@ describe("what a page and a list cost", () => {
     expect(grows).toBeLessThan(IN_PROPORTION);
   }, 60_000);
 
+  test.each([false, true])(
+    "grows with the executions one conversation ran in: kept %p",
+    async (kept) => {
+      const grows = await growth((turns) => {
+        const ids = Array.from(
+          { length: turns },
+          (_, i) => `run_${(0xb000 + i).toString(16).padStart(16, "0")}`,
+        );
+        const runs = ids.map((execution) => ({ id: mintRunId(), session: TALK, execution }));
+        const marks = harness(
+          runs,
+          { [TALK]: [...runs.map(({ id }) => stamp(id)), said] },
+          kept ? TALK : undefined,
+        );
+        const rows = ids.map(
+          (runId): RunLedgerEntry => ({
+            runId,
+            kind: "job",
+            argv: ["crewhaus", "run", "crewhaus.yaml", "--resume", TALK],
+            startedAt: AT,
+            sessionId: TALK,
+            logFile: `logs/${runId}.log`,
+          }),
+        );
+        return () => {
+          const hidden = runRowsShown(rows, marks).map((each) => each.hidden?.[0]);
+          expect([...new Set(hidden)]).toEqual([kept ? "people" : undefined]);
+        };
+      }, 60);
+      expect(grows).toBeLessThan(IN_PROPORTION);
+    },
+    60_000,
+  );
+
   test.each(cases)(
     "grows with the sub-agents one conversation started: kept $kept, their pages $asPage",
     async ({ kept, asPage }) => {
@@ -1536,12 +1570,7 @@ test("only the people check places a conversation itself", () => {
     asks.flatMap(([rel, text]) => ((text as string).includes(word) ? [rel] : [])).sort();
   expect(naming("touchedKeptBeforePlacing")).toEqual(["people-marks.ts", "sessions.ts"]);
   // Who else asks what the records say of a conversation goes through `touchedKept`.
-  expect(naming("touchedKept(")).toEqual([
-    "inspect.ts",
-    "people-marks.ts",
-    "sessions.ts",
-    "v1/runs.ts",
-  ]);
+  expect(naming("touchedKept(")).toEqual(["inspect.ts", "people-marks.ts", "sessions.ts"]);
 });
 
 test("an answer that has something else to note says both", async () => {
@@ -1687,6 +1716,22 @@ describe("the row of an execution", () => {
     expect(runRowsShown([loud], marks)[0]).toBe(loud);
     expect(before).toEqual({ ...unsaid, ...bare });
     expect(both).toEqual({ ...plain, hidden: ["people"] });
+    // A command that is no list of words is shown whole or not at all.
+    const odd = (runId: string, session: string, argv: unknown) => {
+      const entry = { ...entryOf(runId, session), argv } as unknown as RunLedgerEntry;
+      return { entry, shown: runRowsShown([entry], marks)[0] };
+    };
+    for (const argv of ["crewhaus run a --prompt hello", { 1: "--prompt", 2: "hello" }, 7]) {
+      const { entry, shown } = odd(LATER, PLAIN, argv);
+      const { sessionId: _, ...left } = entry;
+      expect(shown).toEqual({ ...left, argv: [], hidden: ["people"] });
+      const other = odd(OTHER, PLAIN, argv);
+      expect(other.shown).toBe(other.entry);
+    }
+    for (const argv of [`crewhaus run --resume ${MARKED}`, { 1: "--resume", 2: MARKED }]) {
+      const { shown } = odd(OTHER, PLAIN, argv);
+      expect(shown).toEqual({ ...plain, argv: [], hidden: ["people"] });
+    }
     expect(output).toEqual({ ...rest, ...bare, runId: LATER, logFile: `logs/${LATER}.log` });
   });
 
@@ -1716,8 +1761,9 @@ describe("the row of an execution", () => {
       }) as unknown as SupervisorSnapshot;
     const live = liveExecutionShown(deps, undefined, HRN, dir, FIRST);
     for (let i = 0; i < 3; i += 1) {
+      // It ran a conversation a marked run was in, so what it printed is kept too.
       const first = live.snapshot(frame(FIRST, MARKED));
-      expect([first.sessionId, first.forensics?.tail.length]).toEqual([undefined, 1]);
+      expect([first.sessionId, first.forensics?.tail]).toEqual([undefined, []]);
       const later = live.snapshot(frame(LATER, MARKED));
       expect([later.sessionId, later.forensics?.tail]).toEqual([undefined, []]);
       expect(live.snapshot(frame(OTHER, PLAIN))).toEqual(frame(OTHER, PLAIN));

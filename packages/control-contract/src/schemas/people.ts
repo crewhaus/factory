@@ -247,6 +247,7 @@ export const erasurePlan = z
           hrn: z.string().regex(HARNESS_ID_RE).optional(),
           harness: z.string().min(1).max(200).optional(),
           sessions: z.array(sessionId).optional(),
+          articles: z.array(z.string()).optional(),
         })
         .passthrough(),
     ),

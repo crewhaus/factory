@@ -1368,6 +1368,11 @@ function residueLine(residue: ErasureResidue, erased: boolean): string {
       return "  notes from earlier consolidations that quote it, until newer ones replace them";
     case "unread-stores":
       return `  a place a copy may be that could not be read. ${erased ? "Look there by hand." : "Fix it, then run this again."}`;
+    case "unnamed-writers": {
+      const { articles = [], hrn = "it was used in" } = residue;
+      const named = articles.length > 0 ? `: ${firstOf(articles)}` : "";
+      return `  articles in the harness ${hrn} with a version that doesn't say which conversation wrote it${named}. Whether it is from this profile can't be told. If it is, ${erased ? "remove it there by hand" : "remove it there"}.`;
+    }
     case "shared-elsewhere":
       return "  a shared store kept somewhere else: erase it there with crewhaus knowledge erase --shared <dir>";
     case "shared-unconfirmed":

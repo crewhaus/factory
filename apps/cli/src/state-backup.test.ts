@@ -28,6 +28,8 @@ import {
   isBackupManifest,
   isExcluded,
   isSqliteHeader,
+  mergeAllFromArchive,
+  mergeFeedbackFromArchive,
   parseExcludeGlobs,
   planAdditiveMerge,
   planFeedbackMerge,
@@ -718,6 +720,33 @@ describe("crewhaus state restore --merge all", () => {
       );
     }
   }, 90_000);
+
+  test.skipIf(process.platform === "win32")(
+    "an archive in which nobody used a profile notes nothing of who did, wherever its links lead",
+    async () => {
+      const packed = join(tmp, "packed");
+      mkdirSync(join(packed, "feedback"), { recursive: true });
+      mkdirSync(join(packed, "memories"));
+      symlinkSync(join(tmp, "nowhere"), join(packed, "sessions"));
+      writeFileSync(join(packed, "feedback", "web.jsonl"), `${JSON.stringify(record())}\n`);
+      writeFileSync(join(packed, "memories", "new.md"), "from archive\n");
+      const archiveFile = join(tmp, "packed.tar.gz");
+      const tar = Bun.spawn(["tar", "-czf", archiveFile, "-C", packed, "."], { stderr: "pipe" });
+      expect(await tar.exited).toBe(0);
+      for (const merge of [mergeFeedbackFromArchive, mergeAllFromArchive]) {
+        const dest = join(tmp, merge.name);
+        seedHarness(dest);
+        const { warnings } = await merge({ archiveFile, intoDir: dest });
+        expect([merge.name, warnings]).toEqual([merge.name, []]);
+        const stateDir = join(dest, ".crewhaus");
+        expect(existsSync(join(stateDir, "run", "control", "people"))).toBe(false);
+        const out = join(tmp, `${merge.name}.tar.gz`);
+        await createStateBackup({ stateDir, outFile: out, crewhausVersion: "t" });
+        expect(await tarEntries(out)).toContain(`sessions/${SESSION_ID}.jsonl`);
+      }
+    },
+    20_000,
+  ); // five archives
 
   test("copies only files absent locally and reports skips", async () => {
     const harness = join(tmp, "src");

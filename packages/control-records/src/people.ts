@@ -9,6 +9,7 @@
  * First consumers: the person erasure, which removes what these conversations left, and the
  * readers that keep them out of anything shared or derived.
  */
+import { createHash } from "node:crypto";
 import {
   constants,
   accessSync,
@@ -63,6 +64,8 @@ const LOG_CHUNK_BYTES = 1024 * 1024;
 const KEPT_LOGS = 8192;
 const KEPT_LOG_LINES = 10_000;
 const KEPT_LINES = 500_000;
+/** How many beginnings of a log are kept: more than the runs a harness's index holds. */
+const KEPT_BEGINNINGS = 32_768;
 /** The most kept of summaries that the last question was not about, each and each run of it one. */
 const KEPT_SUMMARIES = 100_000;
 
@@ -291,7 +294,9 @@ function readTouchedRows(root: string, layout: TouchedLayout): TouchedRows {
  * The conversations of this harness that used a profile, with `grants` (when given) the only
  * grants that count, and the conversations their runs started: by the run ledger's `parent`
  * links, by the `sub_agent_start` lines of their logs, and by the `run_stamp` lines in the
- * logs of what they started. `layout: "state"` reads a state directory (`.crewhaus/`, or an
+ * logs of what they started. Who else ran in such a conversation is said by the
+ * `sub_agent_start` lines of every log: the conversation such a line is in is not one of them for
+ * that, and a damaged line in its log counts only where it is. `layout: "state"` reads a state directory (`.crewhaus/`, or an
  * archived copy of one) instead of a harness directory. `sessions` are conversations already
  * known to have used one: what they started, and their runs, are found with them. Never
  * writes.
@@ -379,6 +384,10 @@ function readTouched(
     const by = parents.has(id) ? parents.get(id) : new Set<string>();
     parents.set(id, parent === undefined ? undefined : by?.add(parent));
   };
+  /** What a stamp says of it; the line that started a run adds only what no record said yet. */
+  const stampSaid = (run: string, { parent, byLine }: LoggedStamp): void => {
+    if (byLine !== true || (parent !== undefined && !parents.has(run))) startSaid(run, parent);
+  };
   /** The newest time on a conversation's rows, and on the runs and starts that date it. */
   const rowTimes = new Map<string, number>();
   const dated = new Map<string, number>();
@@ -405,6 +414,7 @@ function readTouched(
     : {
         found: [],
         stamps: new Map<string, LoggedStamp[]>(),
+        children: [],
         damaged: new Map<string, { readonly first: boolean }>(),
         odd: new Set<string>(),
         unread: 0,
@@ -457,6 +467,26 @@ function readTouched(
       stamps.push({ run, ...own, at: Number.NaN, below: false });
       projected.stamps.set(session, stamps);
     }
+  }
+  const byChild = new Map<string, LoggedChild[]>();
+  for (const child of projected.children) {
+    const held = byChild.get(child.session);
+    if (held === undefined) byChild.set(child.session, [child]);
+    else held.push(child);
+  }
+  // A line in any log that starts a sub-agent says who ran in that sub-agent's conversation.
+  for (const [session, lines] of byChild) {
+    const stamps = projected.stamps.get(session) ?? [];
+    const known = new Set(
+      stamps.flatMap(({ run, parent }) => [startKey(run, parent), startKey(run, undefined)]),
+    );
+    for (const { run, parent, at } of lines) {
+      // Its own log or its summary says the same.
+      if (known.has(startKey(run, parent))) continue;
+      const by = parent !== undefined ? { parent } : {};
+      stamps.push({ run, ...by, at, below: false, byLine: true });
+    }
+    projected.stamps.set(session, stamps);
   }
 
   // The run rows, newest first: each run's conversation and the run that started it.
@@ -514,7 +544,8 @@ function readTouched(
       const first = firstOf(session);
       if (carried.get(session) === first) continue;
       carried.set(session, first);
-      for (const { run, parent, at, below } of projected.stamps.get(session) ?? []) {
+      for (const stamp of projected.stamps.get(session) ?? []) {
+        const { run, at, below } = stamp;
         // Not a number is no time before the first use.
         if (!below && at < first) continue;
         if (run === undefined) {
@@ -525,7 +556,7 @@ function readTouched(
         runs.add(run);
         const since = at > first ? at : first;
         used.set(run, Math.min(used.get(run) ?? since, since));
-        startSaid(run, parent);
+        stampSaid(run, stamp);
       }
     }
   };
@@ -547,9 +578,10 @@ function readTouched(
     };
     for (const { id, parent, session } of rows) follow(id, parent, session);
     for (const [session, stamps] of projected.stamps) {
-      for (const { run, parent, at } of stamps) {
+      for (const stamp of stamps) {
+        const { run, parent, at } = stamp;
         if (!follow(run, parent, session)) continue;
-        if (run !== undefined) startSaid(run, parent);
+        if (run !== undefined) stampSaid(run, stamp);
         if (started.has(session)) newer(dated, session, at);
       }
     }
@@ -889,6 +921,16 @@ function mayBeThere(path: string): boolean {
 }
 
 /**
+ * Whether {@link PEOPLE_MARKER} is in a session folder, or that can't be told: a folder that
+ * can't be looked in may be marked. One that is not there is not, and a link that leads nowhere
+ * is none. Opens nothing.
+ *
+ * First consumer: a work item adopted from a goal, for the harness the goal is of.
+ */
+export const mayBeMarkedFolder = (folder: string): boolean =>
+  mayBeThere(join(folder, PEOPLE_MARKER));
+
+/**
  * Whether a folder is there and what it holds can't be listed: a link that leads to nothing
  * is one too, since what it led to is somewhere else. Opens nothing.
  */
@@ -979,6 +1021,21 @@ type LoggedStamp = {
   readonly at: number;
   /** Whether a use of a profile stands above it. */
   readonly below: boolean;
+  /**
+   * Said by the line that started the run, in the log of the conversation that did, and not by a
+   * stamp: one that names no `parent` says nothing of what started it.
+   */
+  readonly byLine?: true;
+};
+
+/** One `sub_agent_start` line that names the sub-agent's run and its conversation. */
+type LoggedChild = {
+  readonly session: string;
+  readonly run: string;
+  /** The run of the nearest stamp above the line; absent when none is, or none can be read. */
+  readonly parent?: string;
+  /** When, in epoch milliseconds, the newest of its lines; not a number when that can't be read. */
+  readonly at: number;
 };
 
 /** One line of a log that a reader here goes by: ids, times and numbers, never a word of it. */
@@ -1135,8 +1192,11 @@ const useKey = (session: string, grant: string, rev: unknown): string =>
  * `run_stamp` line of its log: only the reader knows which conversations are touched, and
  * since when; `damaged` are those with one that can't be read or names no run, each with whether
  * one stands before the first stamp of a log that does, and `odd` those with one that names a
- * start which is no run's id. Bounded like the child walk: past {@link TOUCHED_LOGS}
- * logs, or a log past its byte cap, the answer is `truncated`. Reads only, with no link followed.
+ * start which is no run's id. `children` are the runs and the conversations of the sub-agents
+ * the logs say they started, each once, whoever started it; a damaged line that may be one
+ * counts for a touched conversation alone ({@link childSessionsOf}). Bounded like the child walk:
+ * past {@link TOUCHED_LOGS} logs, or a log past its byte cap, the answer is `truncated`. Reads
+ * only, with no link followed.
  */
 function projectedSessions(
   sessionRoot: SessionRoots,
@@ -1144,6 +1204,7 @@ function projectedSessions(
 ): {
   readonly found: readonly LoggedUse[];
   readonly stamps: Map<string, LoggedStamp[]>;
+  readonly children: readonly LoggedChild[];
   readonly damaged: ReadonlyMap<string, { readonly first: boolean }>;
   readonly odd: ReadonlySet<string>;
   readonly unread: number;
@@ -1154,6 +1215,7 @@ function projectedSessions(
   const damaged = new Map<string, { readonly first: boolean }>();
   const odd = new Set<string>();
   const stamps = new Map<string, LoggedStamp[]>();
+  const children = new Map<string, LoggedChild>();
   let { unread, truncated } = logs;
   for (const { root, id: session } of logs.logs) {
     let running: string | undefined;
@@ -1199,13 +1261,23 @@ function projectedSessions(
           ...(grant !== undefined ? { grant } : {}),
           rev,
         });
+      } else if (line.run !== undefined && line.session !== undefined) {
+        const { run, session: child, at } = line;
+        const key = JSON.stringify([child, run, running ?? null]);
+        children.set(key, {
+          session: child,
+          run,
+          ...(running !== undefined ? { parent: running } : {}),
+          // A time that can't be read stays one that isn't.
+          at: Math.max(children.get(key)?.at ?? at, at),
+        });
       }
     }
     unread += said.unread;
     truncated ||= said.truncated;
     found.push(...uses.values());
   }
-  return { found, stamps, damaged, odd, unread, truncated };
+  return { found, stamps, children: [...children.values()], damaged, odd, unread, truncated };
 }
 
 /** One line of a log that says who runs in it, or whom it started: only ids of their shape. */
@@ -1333,7 +1405,7 @@ export const isOwnRunId = (value: unknown): value is string =>
  * that holds a rating alone, says nothing of who started the conversation. A summary that names
  * no runs adds nothing; one that can't be read whole counts `unread`, and past
  * {@link SUMMARIES_READ} of them, or {@link SUMMARIES_MAX_BYTES} in all, the answer is
- * `truncated`.
+ * `truncated`. A log or a summary that is the file it was when it was last read is not opened.
  *
  * First consumer: Home's people check, which decides what a sub-agent wrote by the run that
  * started it. {@link readTouchedSessions} goes by the same reading of each log.
@@ -1402,6 +1474,29 @@ export function runStartersIn(
     }
   }
   return { starts, stamps, ranIn, unread, truncated };
+}
+
+/**
+ * The logs and the saved summaries that {@link runStartersIn} reads for the same folders, as they
+ * are now: by name, and each as the file it is. Another answer means that one was added, removed
+ * or changed. Opens none of them.
+ *
+ * First consumer: Home's people check, for how long a feed that is open may go by what it read.
+ */
+export function starterFilesIn(
+  sessionRoot: SessionRoots,
+  options: { readonly summaries?: SessionRoots } = {},
+): string {
+  const { logs, ...found } = sessionLogsIn(sessionRoot);
+  const { saved, unread } = savedIn(options.summaries ?? [], new Set());
+  const files = createHash("sha256").update(JSON.stringify([found, unread]));
+  const add = (folder: string, name: string): void => {
+    const path = resolve(folder, name);
+    files.update(`\n${JSON.stringify([path, fileIdentity(path) ?? null])}`);
+  };
+  for (const { root, id } of logs) add(root, `${id}.jsonl`);
+  for (const { folder, session } of saved) add(folder, `${session}.json`);
+  return files.digest("hex");
 }
 
 /** One entry of a saved summary's `runs`: `parent` is `""` for a start that names no run. */
@@ -1495,7 +1590,8 @@ function readSaved(
 /**
  * What the summaries in `folders` say of the runs of each conversation that is not in `told`,
  * and whether each could be read whole; `unread` counts the folders that could not be listed.
- * Past {@link SUMMARIES_READ} of them, or {@link SUMMARIES_MAX_BYTES}, it is `truncated`.
+ * Past {@link SUMMARIES_READ} of them, or {@link SUMMARIES_MAX_BYTES}, it is `truncated`. What
+ * one says is kept while it is the same file, as {@link summariesKept} keeps it.
  */
 function summariesIn(
   folders: SessionRoots,
@@ -1507,25 +1603,67 @@ function summariesIn(
 } {
   const { saved, unread } = savedIn(folders, told);
   const summaries: SavedRuns[] = [];
+  const asked = new Set<string>();
   let bytes = 0;
   for (const [i, { folder, session }] of saved.entries()) {
     if (i >= SUMMARIES_READ || bytes >= SUMMARIES_MAX_BYTES) {
+      letGoOfSummaries(asked);
       return { summaries, unread, truncated: true };
     }
-    const read = readSaved(folder, session);
+    const path = resolve(folder, `${session}.json`);
+    const read = summaryKept(path) ?? readSummary(folder, session);
     if (read === undefined) continue;
+    asked.add(path);
+    // One that is kept counts as well: the answer is the same, whatever was read before.
     bytes += read.bytes ?? 0;
     summaries.push({ session, ...read.said });
   }
+  letGoOfSummaries(asked);
   return { summaries, unread, truncated: false };
 }
 
-/** What a saved summary said of its runs, and the file it was then. */
-type KeptSummary = { readonly file: string; readonly said: ReturnType<typeof summaryRunsOf> };
+/** What a saved summary said of its runs, in how many bytes, and the file it was then. */
+type KeptSummary = {
+  readonly file: string;
+  readonly said: ReturnType<typeof summaryRunsOf>;
+  readonly bytes: number;
+};
 
 /** The summaries read before, by path, those the last question was about at the end. */
 const keptSummaries = new Map<string, KeptSummary>();
 let keptSummariesSize = 0;
+
+/** What is kept of a summary while it is the same file, moved to the end. */
+function summaryKept(path: string): KeptSummary | undefined {
+  const held = dropSummary(path);
+  if (held === undefined || held.file !== fileIdentity(path)) return undefined;
+  keepSummary(path, held);
+  return held;
+}
+
+/** {@link readSaved}, and keep it: one that could not be opened, or changed meanwhile, is not. */
+function readSummary(folder: string, session: string): ReturnType<typeof readSaved> {
+  const path = resolve(folder, `${session}.json`);
+  const file = fileIdentity(path);
+  const read = readSaved(folder, session);
+  if (read?.bytes !== undefined && file !== undefined && fileIdentity(path) === file) {
+    keepSummary(path, { file, said: read.said, bytes: read.bytes });
+  }
+  return read;
+}
+
+function keepSummary(path: string, held: KeptSummary): void {
+  keptSummaries.set(path, held);
+  keptSummariesSize += 1 + held.said.runs.length;
+}
+
+/** Let go of the longest unused summaries past {@link KEPT_SUMMARIES}, but those in `asked`. */
+function letGoOfSummaries(asked: ReadonlySet<string>): void {
+  for (const oldest of keptSummaries.keys()) {
+    if (keptSummariesSize <= KEPT_SUMMARIES || asked.has(oldest)) break;
+    dropSummary(oldest);
+  }
+}
 
 /** Take what is kept of a summary out, if anything is. */
 function dropSummary(path: string): KeptSummary | undefined {
@@ -1560,32 +1698,18 @@ function summariesKept(
   let bytes = 0;
   for (const { folder, session } of saved) {
     const path = resolve(folder, `${session}.json`);
-    const file = fileIdentity(path);
-    const kept = dropSummary(path);
-    let said = kept !== undefined && kept.file === file ? kept.said : undefined;
-    let same = said !== undefined;
-    if (said === undefined) {
-      if (bytes >= maxBytes) {
-        unreached.push(session);
-        continue;
-      }
-      const read = readSaved(folder, session);
-      if (read === undefined) continue;
-      bytes += read.bytes ?? 0;
-      said = read.said;
-      // One that could not be opened, or changed meanwhile, is asked again.
-      same = read.bytes !== undefined && fileIdentity(path) === file;
+    const kept = summaryKept(path);
+    if (kept === undefined && bytes >= maxBytes) {
+      unreached.push(session);
+      continue;
     }
-    summaries.push({ session, ...said });
-    if (file === undefined || !same) continue;
-    keptSummaries.set(path, { file, said });
-    keptSummariesSize += 1 + said.runs.length;
+    const read = kept ?? readSummary(folder, session);
+    if (read === undefined) continue;
+    if (kept === undefined) bytes += read.bytes ?? 0;
     asked.add(path);
+    summaries.push({ session, ...read.said });
   }
-  for (const oldest of keptSummaries.keys()) {
-    if (keptSummariesSize <= KEPT_SUMMARIES || asked.has(oldest)) break;
-    dropSummary(oldest);
-  }
+  letGoOfSummaries(asked);
   return { summaries, unreached, unread };
 }
 
@@ -1607,34 +1731,115 @@ export function startedByNothing(
   if (!SESSION_ID_RE.test(session)) return false;
   let opens = false;
   for (const root of rootsIn(sessionRoot)) {
-    let first: boolean | undefined;
-    const scanned = scanLog(root, `${session}.jsonl`, [""], ({ kind, payload }) => {
-      if (kind === "run_stamp") {
-        const { run, parent } = (payload ?? {}) as Readonly<Record<string, unknown>>;
-        first = isOwnRunId(run) && (parent === undefined || (isOwnRunId(parent) && isJob(parent)));
-      } else if (kind === "user_message" || kind === "assistant_message") first = false;
-      return first !== undefined;
-    });
-    if (scanned.unread > 0 || first === false) return false;
-    opens ||= first === true;
+    const {
+      with: first,
+      stamp: { run, parent } = {},
+      whole,
+    } = beginningOf(root, session);
+    if (!whole) return false;
+    if (first === undefined) continue;
+    const isFirst = parent === undefined || (isOwnRunId(parent) && isJob(parent));
+    if (first === "message" || !isOwnRunId(run) || !isFirst) return false;
+    opens = true;
   }
   return opens;
 }
 
+type Beginning = {
+  readonly with?: "stamp" | "message";
+  /** What the stamp names as its own run, and as the one that started it. */
+  readonly stamp?: { readonly run?: unknown; readonly parent?: unknown };
+  readonly whole: boolean;
+};
+
+/** The beginnings read before, the least recently used first, each with the file it was then. */
+const keptBeginnings = new Map<string, { readonly file: string; readonly said: Beginning }>();
+
 /**
- * Each run a conversation's own log has a stamp of, with the run the stamp names as the one
- * that started it, and whether the log could be read whole. No log at all has no stamp.
+ * What one log begins with: a run's stamp, or a message; neither when it has none, or is not
+ * there. `whole` is false when a line above that, or the log, can't be read. Nothing below is.
+ * Kept as {@link linesOf} keeps a log: it is opened again only when it is another file than it was.
+ */
+function beginningOf(sessionRoot: string, session: string): Beginning {
+  const path = resolve(sessionRoot, `${session}.jsonl`);
+  const file = fileIdentity(path);
+  const kept = keptBeginnings.get(path);
+  keptBeginnings.delete(path);
+  const isSame = kept !== undefined && kept.file === file;
+  const { said, isRead } = isSame
+    ? { said: kept.said, isRead: true }
+    : readBeginning(sessionRoot, session);
+  // One that changed while it was read, or could not be read, is asked again.
+  if (file !== undefined && (isSame || (isRead && fileIdentity(path) === file))) {
+    keptBeginnings.set(path, { file, said });
+    const [oldest] = keptBeginnings.keys();
+    const isOver = keptBeginnings.size > KEPT_BEGINNINGS;
+    if (isOver && oldest !== undefined) keptBeginnings.delete(oldest);
+  }
+  return said;
+}
+
+/** {@link beginningOf}, read from the log. `isRead`: whether the log itself could be. */
+function readBeginning(
+  sessionRoot: string,
+  session: string,
+): { readonly said: Beginning; readonly isRead: boolean } {
+  let isCut = false;
+  const found: { with?: "stamp" | "message"; stamp?: Beginning["stamp"] } = {};
+  const { unread, truncated } = scanLog(
+    sessionRoot,
+    `${session}.jsonl`,
+    [""],
+    ({ kind, payload }) => {
+      if (kind === "run_stamp") {
+        found.with = "stamp";
+        const { run, parent } = (payload ?? {}) as Readonly<Record<string, unknown>>;
+        found.stamp = { run, parent };
+      } else if (kind === "user_message" || kind === "assistant_message") found.with = "message";
+      return found.with !== undefined;
+    },
+    () => {
+      isCut = true;
+      return true;
+    },
+  );
+  const isRead = unread === 0;
+  return { said: { ...found, whole: isRead && !isCut && !truncated }, isRead };
+}
+
+/**
+ * Whether a conversation's own log says how it began: with a run's stamp, whatever that names,
+ * above any message. Reads its beginning only.
  *
  * First consumer: the reading of what a run in progress holds (`./run-people`).
+ */
+export function saysHowItBegan(sessionRoot: string, session: string): boolean {
+  const { with: first, whole } = beginningOf(sessionRoot, session);
+  return whole && first === "stamp";
+}
+
+/** One stamp of a conversation's own log that names its run. */
+export type StartInLog = {
+  readonly run: string;
+  /** The run it names as the one that started that run, when that is one of this harness. */
+  readonly parent?: string;
+  /** Whether it says that nothing started that run: it names none, and nothing in its place. */
+  readonly first: boolean;
+};
+
+/**
+ * Each run a conversation's own log has a stamp of, with the run the stamp names as the one
+ * that started it, and whether the log could be read whole. No log at all has no stamp. One with
+ * no `parent` that is not `first` names a start that is no run of this harness.
+ *
+ * First consumers: the reading of what a run in progress holds (`./run-people`), and Home's
+ * people check, for a conversation that a scan of every log did not get to.
  */
 export function startsInLog(
   sessionRoot: string,
   session: string,
-): {
-  readonly stamps: readonly { readonly run: string; readonly parent?: string }[];
-  readonly whole: boolean;
-} {
-  const stamps: { readonly run: string; readonly parent?: string }[] = [];
+): { readonly stamps: readonly StartInLog[]; readonly whole: boolean } {
+  const stamps: StartInLog[] = [];
   const { unread, truncated, damagedStamps } = scanStarts(
     sessionRoot,
     `${session}.jsonl`,
@@ -1643,6 +1848,7 @@ export function startsInLog(
       stamps.push({
         run: line.run,
         ...(line.parent !== undefined ? { parent: line.parent } : {}),
+        first: line.first,
       });
     },
   );

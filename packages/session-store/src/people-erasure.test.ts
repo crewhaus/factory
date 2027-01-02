@@ -30,6 +30,7 @@ import {
   summarizeSessionIntoIndex,
   supersedeErasedApprovals,
   touchedForSummaries,
+  touchedSummaries,
 } from "./index";
 import {
   ALLOW,
@@ -266,6 +267,41 @@ describe("summaries of several conversations", () => {
     const log = join(sessions, `${CHILD}.jsonl`);
     expect(summarizeSessionIntoIndex(CHILD, log, index, now, { touched })).toBeUndefined();
   });
+});
+
+test("a conversation started by a later run of a touched one's sub-agent is left out, whichever log says who ran there", () => {
+  const { crewhaus, sessions } = harness();
+  const index = join(crewhaus, "sessions-index");
+  const [SUB, NEXT] = ["sess_00000000000000c3", "sess_00000000000000d4"];
+  const [first, again, next] = [mintRunId(), mintRunId(), mintRunId()];
+  const plain = { kind: "user_message", payload: { content: MARKER } };
+  const start = (run: string) => ({
+    kind: "sub_agent_start",
+    payload: { name: "h", childSessionId: SUB, childRunId: run },
+  });
+  const write = (id: string, ...lines: unknown[]) =>
+    writeFileSync(
+      join(sessions, `${id}.jsonl`),
+      lines.map((line) => `${JSON.stringify(line)}\n`).join(""),
+    );
+  // The sub-agent's own log is gone. Another conversation's log says who carried it on.
+  write(TOUCHED, plain, start(first));
+  write(OTHER, plain, start(again));
+  write(NEXT, { kind: "run_stamp", payload: { run: next, parent: again } }, plain);
+  mkdirSync(join(crewhaus, "run", "control", "people"), { recursive: true });
+  writeFileSync(
+    join(crewhaus, "run", "control", "people", "touched.jsonl"),
+    `${JSON.stringify({ v: 1, at: "2026-11-20T00:00:00.000Z", session: TOUCHED })}\n`,
+  );
+  const summary = (id: string) =>
+    summarizeSessionIntoIndex(id, join(sessions, `${id}.jsonl`), index);
+  expect(summary(NEXT)).toBeUndefined();
+  expect(existsSync(join(index, `${NEXT}.json`))).toBe(false);
+  expect(summary(OTHER)).toBeDefined();
+  // Nor does session recall take one that was saved before.
+  const saved = [NEXT, OTHER].map((id) => ({ sessions: [id], summary: { sessionId: id } }));
+  const { undetermined, leftOut } = touchedSummaries(index, sessions, saved);
+  expect([undetermined, ...saved.map(leftOut)]).toEqual([false, true, false]);
 });
 
 describe("whether a harness holds people records", () => {

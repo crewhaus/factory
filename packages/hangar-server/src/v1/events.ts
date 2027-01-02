@@ -580,13 +580,16 @@ async function canonicalRunStream(
     vouched = marks.vouched(runId);
     if (vouched) marked = moreSensitive(marked, marks.mark(runId));
   };
-  // Whether the run's conversation used private profile notes; sticky, as a mark is. Asked
-  // for its trace only: a row holds a state and a failure class, and goes by the mark alone.
+  // Whether what the run wrote is kept, by the conversation it carried on and by what started
+  // that, asked with no access: a frame kept this way is released to no one. Sticky once it
+  // used private profile notes, as a mark is; a mark of another run may be one the model has
+  // not caught up with. Asked for its trace only: a row holds a state and a failure class, and
+  // goes by the run's own mark alone.
   let touched = false;
   const traceTouched = (): boolean => {
     if (touched) return true;
     look();
-    const why = marks?.touched(runId);
+    const why = marks?.ranFor(runId, new Map());
     touched = why === "touched";
     return why !== undefined;
   };

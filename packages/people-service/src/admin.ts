@@ -1693,6 +1693,15 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
   // Erasure
   // -------------------------------------------------------------------------
 
+  /** A line the mark kept, with the articles the dry run before it named for the same harness. */
+  const withArticles = (
+    line: ErasureResidue,
+    planned: readonly ErasureResidue[],
+  ): ErasureResidue => {
+    const same = planned.find(({ code, hrn }) => code === line.code && hrn === line.hrn);
+    return same?.articles !== undefined ? { ...line, articles: same.articles } : line;
+  };
+
   const residueOf = (
     person: string,
     custody: VaultCustody,
@@ -1887,7 +1896,8 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
               vault.row(person)?.erasure ?? marked,
             );
             // What stays may have changed on the way: the mark has it, and so will the record.
-            const residue = vault.row(person)?.erasure?.residue ?? marked.residue;
+            const stays = vault.row(person)?.erasure?.residue ?? marked.residue;
+            const residue = stays.map((line) => withArticles(line, plan?.residue ?? []));
             const outcome = await vault.write(async (w) => w.eraseMarked(person));
             const rotated = outcome.rotation !== "skipped" && outcome.rotation.rotated;
             return {
@@ -1973,7 +1983,8 @@ export function createPeopleAdmin(options: PeopleAdminOptions) {
         kekTarget: status.custody === "environment" ? status.kekVersion : status.kekVersion + 1,
         inventoryDigest: plan.inventoryDigest,
         removed: plan.counts,
-        residue: plan.residue,
+        // An article may be named for the person, and the mark is kept as the record of this.
+        residue: plan.residue.map(({ articles: _, ...line }) => line),
         planDigest: plan.planDigest,
         reach: reachOf(plan),
         stores: plan.stores,

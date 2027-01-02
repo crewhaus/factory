@@ -1,3 +1,4 @@
+import { SESSION_ID_RE } from "@crewhaus/control-contract";
 /** The local wiki: articles, their kept versions, and who wrote each. */
 import { type KnowledgeItem, formatKnowledgeId } from "@crewhaus/control-contract/knowledge";
 import { controlPaths } from "@crewhaus/control-records";
@@ -72,15 +73,20 @@ function articleOrigin(article: WikiArticle): KnowledgeItem["origin"] {
  * Whether an article's version was written in a conversation that used a person's profile: it
  * is that person's data. The current one is an item with no text, an older one is in no item's
  * history, and neither door that rolls an article back takes it as a new version. When which
- * conversations did can't be told, every version that names one is.
+ * conversations did can't be told, every version that names one is. One that says that a
+ * conversation wrote it and not which (`writerLost`, or an id that is no session's) counts as
+ * one where any conversation did.
  *
- * First consumers: the item model, and both doors that roll an article back.
+ * First consumers: the item model, both doors that roll an article back, and Home's list of an
+ * article's older versions.
  */
 export function writtenWithProfile(
   read: HarnessRead,
-  { createdBy }: Pick<WikiArticle, "createdBy">,
+  { createdBy, writerLost }: Pick<WikiArticle, "createdBy" | "writerLost">,
 ): boolean {
-  return createdBy !== undefined && read.touchedSessions().has(createdBy.sessionId);
+  if (createdBy === undefined) return writerLost === true && read.touchedSessions().any;
+  const { has, any } = read.touchedSessions();
+  return SESSION_ID_RE.test(createdBy.sessionId) ? has(createdBy.sessionId) : any;
 }
 
 /** The newest of these versions, oldest first, that a rollback may take. */
@@ -247,7 +253,7 @@ export const wikiAdapter: KnowledgeAdapter = {
     for (const n of versionsOf(read, at.rel, id.localId)) {
       try {
         const article = await at.store.getVersion(id.localId, n);
-        if (article !== null) out.push(entryOf(article));
+        if (article !== null && !writtenWithProfile(read, article)) out.push(entryOf(article));
       } catch {
         read.note("unreadable", "wiki", "A version could not be read, so it is left out.");
       }

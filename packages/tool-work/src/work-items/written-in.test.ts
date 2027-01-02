@@ -5,6 +5,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -178,7 +179,13 @@ describe("a goal a person adopts", () => {
     logs: readonly string[] | undefined = [join(dir, ".crewhaus", "sessions")],
   ): Promise<WorkRevision> => {
     const store = openWorkStore(dir);
-    const read = continuityGoalSource(dir, "notes", "goal-0001", () => logs);
+    const read = continuityGoalSource(
+      dir,
+      "notes",
+      "goal-0001",
+      () => logs,
+      () => [],
+    );
     const item = ok(await store.adopt({ kind: "continuity-goal", ref: "goal-0001" }, read, PERSON));
     return raw(dir, item.id, 1);
   };
@@ -198,7 +205,13 @@ describe("a goal a person adopts", () => {
   test("names one that writes the goals while they are read, and one that is cleared then", async () => {
     const dir = harness();
     await writingAs(A, () => goals(dir).writeGoal({ title: "g" }));
-    const reading = continuityGoalSource(dir, "notes", "goal-0001", () => [])();
+    const reading = continuityGoalSource(
+      dir,
+      "notes",
+      "goal-0001",
+      () => [],
+      () => [],
+    )();
     // The goals are read by now, and made anew before the answer is given.
     const row = { v: 1, file: "goals", session: B, new: true };
     appendFileSync(join(goals(dir).dir(), "writers.jsonl"), `${JSON.stringify(row)}\n`);
@@ -286,7 +299,13 @@ describe("a goal a person adopts", () => {
       await goals(dir).writeGoal({ title: "g" });
       prepare(dir);
       const store = openWorkStore(dir);
-      const read = continuityGoalSource(dir, "notes", "goal-0001", () => undefined);
+      const read = continuityGoalSource(
+        dir,
+        "notes",
+        "goal-0001",
+        () => undefined,
+        () => [],
+      );
       const from = { kind: "continuity-goal", ref: "goal-0001" } as const;
       const item = ok(await store.adopt(from, read, PERSON));
       const by = isLost ? { title: [UNNAMED], source: [UNNAMED] } : undefined;
@@ -294,6 +313,71 @@ describe("a goal a person adopts", () => {
     }
   });
 });
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "a goal nobody is on record for goes by the folder a setting names, and by one that can't be looked in",
+  async () => {
+    const usualOf = (dir: string) => join(dir, ".crewhaus", "sessions");
+    /** The usual folder leads nowhere, and no record is left of who used a profile. */
+    const nowhere = (dir: string) => symlinkSync(join(dir, "gone"), usualOf(dir));
+    const cases: readonly (readonly [string, (dir: string) => string, boolean])[] = [
+      [
+        "the mark is in the folder a setting names",
+        (dir) => {
+          nowhere(dir);
+          mkdirSync(join(dir, "chats"));
+          writeFileSync(join(dir, "chats", ".people"), "");
+          return join(dir, "chats");
+        },
+        true,
+      ],
+      [
+        "that folder has none",
+        (dir) => {
+          nowhere(dir);
+          mkdirSync(join(dir, "chats"));
+          return join(dir, "chats");
+        },
+        false,
+      ],
+      [
+        "that folder is not there",
+        (dir) => {
+          nowhere(dir);
+          return join(dir, "chats");
+        },
+        false,
+      ],
+      [
+        "the usual folder can't be looked in",
+        (dir) => {
+          mkdirSync(usualOf(dir), { mode: 0o000 });
+          return harness();
+        },
+        true,
+      ],
+    ];
+    for (const [name, prepare, isLost] of cases) {
+      const dir = harness();
+      const store = createContinuityStore({
+        specName: "notes",
+        rootDir: join(dir, ".crewhaus", "state"),
+      });
+      await store.writeGoal({ title: "g" });
+      const named = prepare(dir);
+      try {
+        const places = () => [named, usualOf(dir)];
+        const read = continuityGoalSource(dir, "notes", "goal-0001", () => undefined, places);
+        const from = { kind: "continuity-goal", ref: "goal-0001" } as const;
+        const item = ok(await openWorkStore(dir).adopt(from, read, PERSON));
+        const by = isLost ? { title: [UNNAMED], source: [UNNAMED] } : undefined;
+        expect([name, raw(dir, item.id, 1).writtenIn]).toEqual([name, by]);
+      } finally {
+        if (name.startsWith("the usual")) chmodSync(usualOf(dir), 0o700);
+      }
+    }
+  },
+);
 
 describe("a revision without the words of some conversations", () => {
   test("loses them in each revision that has them, whoever edited them, and keeps another's", async () => {

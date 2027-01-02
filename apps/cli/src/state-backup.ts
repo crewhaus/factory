@@ -109,6 +109,7 @@ import {
   leaveOutConversationLines,
   peopleArtifactsIn,
   removePeopleArtifacts,
+  stateHoldsPeople,
   touchedForCopy,
 } from "@crewhaus/harness-lifecycle";
 import { leaveOutConversations, unreadForConversations } from "@crewhaus/knowledge-index/erasure";
@@ -1178,10 +1179,12 @@ export type RestoreResult = {
  * place, so a half-extracted archive can never corrupt existing state, and
  * restored file bytes are exactly the archived bytes (tar preserves them;
  * nothing is rewritten). Where the archive keeps what conversations that used
- * a person's profile saved, and not every record a copy is filtered by, two
+ * a person's profile saved, and not every record a copy is filtered by, three
  * things are added: the line in `touched.jsonl` that it can't be told which
- * ones did, where the archive's own file doesn't say so already, and the mark
- * in the session folder, where it isn't there. `filesRestored` counts neither.
+ * ones did, where the archive's own file doesn't say so already; a row there for
+ * each conversation or run of the archive that used a profile, or may have, and
+ * that no row names; and the mark in the session folder, where it isn't there.
+ * `filesRestored` counts none of them.
  */
 export async function restoreStateArchive(opts: RestoreOptions): Promise<RestoreResult> {
   const archiveFile = resolve(opts.archiveFile);
@@ -1320,7 +1323,9 @@ export async function mergeFeedbackFromArchive(
       const isMissing = lacksTouched(readExtractedManifest(temp, []), walkFiles(temp).files);
       await noteTouched(resolve(opts.intoDir), temp, { isMissing });
       // One conversation that can't be placed is noted by its id, and the others can still be told.
-      const isUntold = touchedInHarness(temp, [join(temp, "sessions")], "state").undetermined;
+      const isUntold =
+        stateHoldsPeople(temp) &&
+        touchedInHarness(temp, [join(temp, "sessions")], "state").undetermined;
       if (isMissing || isUntold) warnings.push(UNTOLD_WARNING);
       const feedbackDir = join(stateDir, "feedback");
       mkdirSync(feedbackDir, { recursive: true });
@@ -1435,13 +1440,15 @@ const UNTOLD_WARNING =
 /**
  * Note here which conversations of an archive used a person's profile, before anything of it is
  * brought in, or that it can't be told where the archive lacks a record of it (`isMissing`).
- * Throws when that can't be written.
+ * Of an archive that holds no people records and lacks none there is nothing to note, and nothing
+ * is made here. Throws when that can't be written.
  */
 async function noteTouched(
   intoDir: string,
   extracted: string,
   { isMissing, undone = "merged" }: { readonly isMissing: boolean; readonly undone?: string },
 ): Promise<void> {
+  if (!isMissing && !stateHoldsPeople(extracted)) return;
   mkdirSync(intoDir, { recursive: true });
   if (await appendTouchedFrom(intoDir, extracted, { isMissing })) return;
   throw new StateBackupError(

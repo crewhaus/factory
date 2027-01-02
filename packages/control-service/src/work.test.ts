@@ -7,7 +7,7 @@
  * run's own loop resumes as the item once the supervisor holds its root.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createContinuityStore } from "@crewhaus/continuity-store";
 import { type CommandReceipt, mintId, mintRunId } from "@crewhaus/control-contract";
@@ -209,14 +209,17 @@ describe("each work command writes one receipt and one line naming it", () => {
   });
 
   test("an adopted goal nobody is on record for is asked about in every folder the harness keeps logs in", async () => {
-    for (const [chats, isMarked, isHeld] of [
+    for (const [chats, isMarked, isHeld, usual] of [
       ["chats", false, false],
       ["chats", true, true],
       // One outside the harness that isn't there can't be asked: a person's own goal stays theirs
       // where no profile was ever used.
       ["../elsewhere/chats", false, false],
       ["../elsewhere/chats", true, true],
-    ] as const) {
+      // The usual folder leads nowhere, so which folders hold its logs can't be told.
+      ["chats", true, true, "gone"],
+      ["chats", false, false, "gone"],
+    ] as readonly (readonly [string, boolean, boolean, string?])[]) {
       const r = rig();
       const goal = await createContinuityStore({
         specName: "notes",
@@ -227,6 +230,9 @@ describe("each work command writes one receipt and one line naming it", () => {
       const marked = chats === "chats" ? "chats" : ".crewhaus/sessions";
       mkdirSync(join(r.harness, marked), { recursive: true });
       if (isMarked) writeFileSync(join(r.harness, marked, ".people"), "");
+      if (usual !== undefined) {
+        symlinkSync(join(r.harness, usual), join(r.harness, ".crewhaus", "sessions"));
+      }
       const plan = workCommands().adopt(
         { ...headOf(r), specName: "notes" },
         PERSON,

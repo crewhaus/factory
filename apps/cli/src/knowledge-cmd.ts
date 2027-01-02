@@ -759,6 +759,8 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
     "A place a copy may be that could not be read: a harness's facts, or a shared store. Fix it, then run this again.",
   "unread-here":
     "Part of what this harness keeps could not be looked in: its trash, working memory, conversation summaries, articles or facts are behind a link or can't be read. Fix it, then run this again.",
+  "unnamed-writers":
+    "Articles with a version that doesn't say which conversation wrote it, so whether it is from one of these can't be told. Read them, and delete what is.",
   "shared-elsewhere":
     "A shared store that knowledge sync was pointed at with --shared or CREWHAUS_SHARED_DIR is not known here. Name it with --shared <dir> to delete the copies there too.",
   "shared-unconfirmed":
@@ -771,7 +773,8 @@ const RESIDUE_WORDS: Readonly<Record<ErasureResidue["code"], string>> = {
 
 /** One residue line, with the harness it names. */
 function residueWords(left: ErasureResidue): string {
-  return `  ${RESIDUE_WORDS[left.code]}${left.harness !== undefined ? ` (${left.harness})` : ""}${left.until !== undefined ? ` Kept until ${day(left.until)}.` : ""}`;
+  const articles = left.articles !== undefined ? ` (${left.articles.join(", ")})` : "";
+  return `  ${RESIDUE_WORDS[left.code]}${articles}${left.harness !== undefined ? ` (${left.harness})` : ""}${left.until !== undefined ? ` Kept until ${day(left.until)}.` : ""}`;
 }
 
 /** How much of a plan's digest the dry run prints, and `--expect` takes. */
@@ -896,8 +899,8 @@ async function erase(here: Here, args: ParsedArgs, io: KnowledgeCmdIo): Promise<
     for (const [store, count] of Object.entries(done.receipt.counts)) {
       io.stdout(`  ${counted(store, count)}`);
     }
-    if (done.receipt.residue.length > 0) io.stdout("Still there:");
-    for (const left of done.receipt.residue) io.stdout(residueWords(left));
+    if (done.residue.length > 0) io.stdout("Still there:");
+    for (const left of done.residue) io.stdout(residueWords(left));
     io.stdout("A record that something was deleted is kept, without the content.");
     for (const { kind, status, note } of done.receipt.effects) {
       if (status !== "failed") continue;

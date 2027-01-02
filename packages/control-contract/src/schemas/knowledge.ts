@@ -438,10 +438,19 @@ const erased = {
   includeSources: z.boolean().optional(),
 };
 export const knowledgeErasePlanRequest = z.object(erased).strict();
+const eraseResidue = z.array(
+  z
+    .object({
+      code: z.string(),
+      until: z.string().optional(),
+      articles: z.array(z.string()).optional(),
+    })
+    .passthrough(),
+);
 export const knowledgeErasePlan = z
   .object({
     targets: z.array(z.object({ store: z.string(), count }).passthrough()),
-    residue: z.array(z.object({ code: z.string(), until: z.string().optional() }).passthrough()),
+    residue: eraseResidue,
     refusals: z.array(z.object({ item: z.string(), reason: z.string() }).passthrough()),
     digest,
   })
@@ -457,6 +466,7 @@ export const knowledgeChanged = z
     version: count.optional(),
     stamp: z.string().optional(),
     removed: z.record(count).optional(),
+    residue: eraseResidue.optional(),
   })
   .passthrough();
 

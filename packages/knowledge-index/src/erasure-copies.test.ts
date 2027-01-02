@@ -235,6 +235,42 @@ describe("a copy of a state directory", () => {
     expect(readFileSync(join(copy, "memories", "bot.jsonl"), "utf8")).toContain("said hello");
   });
 
+  test("keeps no version of an article that doesn't say who wrote it, and the one before it stands", async () => {
+    const { copy } = await copied();
+    const articles = wiki(join(copy, ".."), "bot", COPY);
+    const slug = `terms-${PLAIN.toLowerCase()}`;
+    const file = join(articles.path(), "articles", `${slug}.md`);
+    const text = readFileSync(file, "utf8");
+    writeFileSync(file, text.replace(/createdBy:\n {2}sessionId: .*/, "createdBy:"));
+    expect(readFileSync(file, "utf8")).not.toBe(text);
+    const body = async () => (await articles.get(slug))?.body;
+    // Where nobody used a profile there is nothing to go by it for.
+    expect(await leaveOutConversations(copy, usedBy())).toEqual(NOTHING);
+    expect(await body()).toBe(`${PLAIN} pays late.`);
+    const left = await leaveOutConversations(copy, usedBy(SESS));
+    expect([left.wikiVersions, left.unread]).toEqual([3, 0]);
+    expect(await body()).toBe("Ten days.");
+    expect(holding(join(copy, "wiki"), `${PLAIN} pays late`)).toEqual([]);
+    // Another conversation's in a customer's wiki stays.
+    expect(holding(join(copy, "tenants", "acme", "wiki"), `${PLAIN} pays late`)).toHaveLength(1);
+  });
+
+  test("a record made after a torn last line was taken out is one of its own", async () => {
+    const { copy, dir } = await copied();
+    const file = join(copy, "memories", "bot.jsonl");
+    appendFileSync(file, '{"id":"mem_torn","text":"half a');
+    // A conversation with no fact here: nothing else of the file is written.
+    const left = await leaveOutConversations(copy, usedBy("sess_00000000000000ff"));
+    expect(left.unreadPlaces).toEqual(["memories/bot.jsonl"]);
+    expect(readFileSync(file, "utf8")).toEndWith("\n");
+    const facts = memories(dir, "bot", COPY);
+    const before = (await facts.list()).map(({ entry }) => entry.text);
+    expect(before.length).toBeGreaterThan(0);
+    await facts.remember("said after");
+    const after = (await facts.list()).map(({ entry }) => entry.text);
+    expect(after.sort()).toEqual([...before, "said after"].sort());
+  });
+
   test("with no such conversation, is written nowhere", async () => {
     const { copy } = await copied();
     const before = snapshot(copy);

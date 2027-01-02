@@ -18,10 +18,12 @@ import type { LedgerRecord } from "./ledger";
 import { classifyLine, scanForward } from "./lines";
 import { type Ledger, runsLedger } from "./paths";
 import {
+  type RunStart,
   type RunStarters,
   holdsPeopleRecords,
   readTouchedConversation,
   runStartersIn,
+  saysHowItBegan,
   startsInLog,
 } from "./people";
 import { openSegment, retainedSegments } from "./segments";
@@ -92,8 +94,10 @@ type RunRows = {
 /**
  * When a run was minted, by its id: its rows are written after that, so a line that can't be
  * read may be about it from then on. Any time at all for an id that holds none.
+ *
+ * First consumers: the reading below, and Home's people check, for a run that has no rows.
  */
-function mintedAt(id: string): number {
+export function mintedAt(id: string): number {
   if (!CANONICAL_RUN_ID_RE.test(id)) return Number.NEGATIVE_INFINITY;
   return [...id.slice(4, 14)].reduce((ms, char) => ms * 32 + CROCKFORD.indexOf(char), 0);
 }
@@ -168,7 +172,10 @@ function anyMark(ledger: Ledger): boolean | undefined {
  *
  * One of them that no row tells about counts as marked, but for `run.own` and for a
  * sub-agent's run, which never has a row: the session logs say what started it. It holds what
- * the run that started it held, so that one is asked, with what its conversation held by then.
+ * the run that started it held, so that one is asked, with what its conversation held by then;
+ * the conversation the line that started it is in is asked too, and answers alone for a line
+ * under no run. A conversation whose own log does not say how it began is looked up in those of
+ * the others: a sub-agent's conversation that is carried on has what its first run left there.
  * A line of the ledger that can't be read counts only where it may be about one of them.
  *
  * On a harness that holds no people records and no marked run the answer is no, and nothing
@@ -191,37 +198,123 @@ export function runMayHoldPeople(harnessDir: string, run: RunInProgress): boolea
     const rows = rowsOf(ledger);
     if (rows === undefined) return true;
     if (!held && rows.marked.size === 0) return false;
+    let logs: RunStarters | undefined;
+    /** What every log says of who started what; `undefined` when they can't be read whole. */
+    const starters = (): RunStarters | undefined => {
+      logs ??= runStartersIn(sessionRoot);
+      return logs.unread > 0 || logs.truncated ? undefined : logs;
+    };
+    let subAgents: ReadonlyMap<string, readonly string[]> | undefined;
+    /** The runs a line in some log says ran in a conversation, as a sub-agent's. */
+    const subAgentsOf = (session: string, { ranIn }: RunStarters): readonly string[] => {
+      if (subAgents === undefined) {
+        const runsIn = new Map<string, string[]>();
+        for (const [id, in_] of ranIn) {
+          for (const each of in_) {
+            const held = runsIn.get(each);
+            if (held === undefined) runsIn.set(each, [id]);
+            else held.push(id);
+          }
+        }
+        subAgents = runsIn;
+      }
+      return subAgents.get(session) ?? [];
+    };
     const reached = new Set([...run.own, ...run.from]);
+    /** The runs whose own stamp, in a log read here, says that nothing started them. */
+    const startedAlone = new Set<string>();
+    /** By a run that has a stamp in a log read here: the conversations of those logs. */
+    const stampedIn = new Map<string, Set<string>>();
     /** By a run: the run a stamp in a log read here names as the one that started it. */
     const started = new Map<string, string>();
-    /** Reach the runs of a conversation, up to a time. False when its log can't be read whole. */
-    const reachThose = (session: string, until = Number.POSITIVE_INFINITY): boolean => {
-      for (const id of rows.bySession.get(session) ?? [])
-        if (mintedAt(id) <= until) reached.add(id);
-      const log = startsInLog(sessionRoot, session);
-      for (const { run: id, parent } of log.stamps) {
+    const startOf = ({ run: by, session }: RunStart): string => `${by ?? ""} ${session}`;
+    const beginnings = new Map<string, boolean>();
+    /** Whether a conversation's own log says how it began; its beginning is read once. */
+    const beganSaid = (session: string): boolean => {
+      const said = beginnings.get(session) ?? saysHowItBegan(sessionRoot, session);
+      beginnings.set(session, said);
+      return said;
+    };
+    /**
+     * Reach the runs of a conversation, up to a time, and what it came from. `told`: whether its
+     * log could be read whole, and how it began, told by it or by the log that started it.
+     * `known`: whether any run was in it by then, or any record says what started it.
+     */
+    const reachThose = (
+      session: string,
+      until = Number.POSITIVE_INFINITY,
+    ): { readonly told: boolean; readonly known: boolean } => {
+      let known = false;
+      const reach = (id: string): boolean => {
+        if (mintedAt(id) > until) return false;
+        known = true;
         // What the run in progress came from is named where it runs.
-        if (run.own.includes(id) || mintedAt(id) > until) continue;
+        if (run.own.includes(id)) return false;
         reached.add(id);
+        return true;
+      };
+      for (const id of rows.bySession.get(session) ?? []) reach(id);
+      const log = startsInLog(sessionRoot, session);
+      for (const { run: id, parent, first } of log.stamps) {
+        if (mintedAt(id) <= until) {
+          const held = stampedIn.get(id);
+          if (held === undefined) stampedIn.set(id, new Set([session]));
+          else held.add(session);
+        }
+        if (!reach(id)) continue;
+        if (first) startedAlone.add(id);
         if (parent === undefined) continue;
         reached.add(parent);
         started.set(id, parent);
       }
-      return log.whole;
+      if (!log.whole) return { told: false, known };
+      if (beganSaid(session)) return { told: true, known };
+      const all = starters();
+      if (all === undefined) return { told: false, known };
+      const theirs = subAgentsOf(session, all);
+      for (const id of theirs) reach(id);
+      // A line that names no run of its own says no time: what started it is asked whenever.
+      const named = new Set(theirs.flatMap((id) => (all.starts.get(id) ?? []).map(startOf)));
+      const unnamed = (all.starts.get(session) ?? []).filter((by) => !named.has(startOf(by)));
+      return {
+        told: unnamed.every(reachStart),
+        known: known || unnamed.length > 0,
+      };
     };
-    if (!sessions.every((each) => reachThose(each))) return true;
-    let logs: RunStarters | undefined;
-    /** The runs that started a run no row tells about; `undefined` when that can't be told. */
-    const startersOf = (id: string): readonly string[] | undefined => {
+    const startsReached = new Map<string, boolean>();
+    /** Reach what started a conversation at a time no record says: all its starter's holds. */
+    const reachStart = (by: RunStart): boolean => {
+      const key = startOf(by);
+      const before = startsReached.get(key);
+      if (before !== undefined) return before;
+      // Two that started each other can't be told.
+      startsReached.set(key, false);
+      if (by.run !== undefined) reached.add(by.run);
+      const { told, known } = reachThose(by.session);
+      const answer = told && (known || by.run !== undefined);
+      startsReached.set(key, answer);
+      return answer;
+    };
+    if (!sessions.every((each) => reachThose(each).told)) return true;
+    /** What started a run no row tells about; `undefined` when that can't be told. */
+    const startersOf = (id: string): readonly Partial<RunStart>[] | undefined => {
       // An id that holds no time places its run nowhere in a conversation.
       if (!CANONICAL_RUN_ID_RE.test(id)) return undefined;
       const named = started.get(id);
-      if (named !== undefined) return [named];
-      logs ??= runStartersIn(sessionRoot);
-      if (logs.unread > 0 || logs.truncated) return undefined;
-      const by = (logs.starts.get(id) ?? []).map((start) => start.run);
-      const runs = [...new Set(by.filter((each) => each !== undefined))];
-      return runs.length > 0 && !by.includes(undefined) ? runs : undefined;
+      if (named !== undefined) return [{ run: named }];
+      // No log is read to ask for more; a line of one that was read all the same counts.
+      if (startedAlone.has(id) && logs === undefined) return undefined;
+      return starters()?.starts.get(id);
+    };
+    /**
+     * The conversations a run no row tells about ran in: as a log read here says, else as any log
+     * does. None when that can't be told.
+     */
+    const ranIn = (id: string): readonly string[] => {
+      const here = stampedIn.get(id);
+      if (here !== undefined) return [...here];
+      const all = starters();
+      return [...(all?.stamps.get(id)?.sessions ?? []), ...(all?.ranIn.get(id) ?? [])];
     };
     const told = new Map<string, boolean>();
     /**
@@ -232,12 +325,21 @@ export function runMayHoldPeople(harnessDir: string, run: RunInProgress): boolea
       const known = told.get(id);
       if (known !== undefined) return known;
       told.set(id, false);
-      const all = startersOf(id)?.every((by) => {
+      const all = startersOf(id)?.every(({ run: by, session }) => {
+        const reachBy = (each: string): boolean => {
+          const those = reachThose(each, mintedAt(id));
+          return those.told && those.known;
+        };
+        // The conversation the line is in answers, as it was by then: what ran there last may
+        // have left no stamp above the line, or there is none at all.
+        if (session !== undefined && !reachBy(session)) return false;
+        if (by === undefined) return session !== undefined;
         reached.add(by);
-        if (!rows.first.has(by)) return reachStarters(by);
+        // One with no row carried on what was in its own conversation by then, too.
+        if (!rows.first.has(by)) return ranIn(by).every(reachBy) && reachStarters(by);
         // A job's root holds no conversation: what it started is a loop, which has rows.
         const talks = [...(rows.sessions.get(by) ?? [])];
-        return talks.length > 0 && talks.every((each) => reachThose(each, mintedAt(id)));
+        return talks.length > 0 && talks.every((each) => reachThose(each, mintedAt(id)).told);
       });
       told.set(id, all === true);
       return all === true;
